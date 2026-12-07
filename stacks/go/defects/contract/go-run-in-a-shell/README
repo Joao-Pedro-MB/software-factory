@@ -1,0 +1,1 @@
+The contract's run_cmd is `sh -c "go run ./cmd/events"`: the same `go run` inside a shell string, which the first refusal did not look into (and `"go" run`, quoted, is the same command). The gate must be red at `contract`, before any stage, and the reason must say what to write instead.

@@ -1,0 +1,148 @@
+# The factory's detekt configuration for the Kotlin stack (detekt-cli 2.0.0-alpha.7), the `lint` stage. A stack file: pinned
+# byte for byte; the stage passes it with --config and --build-upon-default-config, no baseline. It only states what differs
+# from detekt's default config. Thresholds follow the research note (static_and_structural_gates.md 4.3) and the Go stack
+# (cyclomatic 10, cognitive 15, 60 lines, 5 parameters). In detekt 2.0 "allowed..." means: more than this is a finding.
+#
+# The stage runs detekt with type resolution (analysis-mode full). Many rules need it and are SILENTLY skipped without it,
+# among them LongParameterList, UnusedPrivateFunction, UnusedPrivateProperty, UnusedParameter, UnusedVariable, UnusedImport
+# and ForbiddenMethodCall; the stage fails when detekt reports compiler errors during analysis (a sign of a bad classpath).
+
+config:
+  validation: true
+  warningsAsErrors: true
+
+complexity:
+  CyclomaticComplexMethod:
+    active: true
+    allowedComplexity: 10
+  CognitiveComplexMethod:
+    active: true
+    allowedComplexity: 15
+  LongMethod:
+    active: true
+    allowedLines: 60
+  LongParameterList:
+    active: true
+    allowedFunctionParameters: 5
+    allowedConstructorParameters: 5
+    ignoreDataClasses: true
+  NestedBlockDepth:
+    active: true
+    allowedDepth: 4
+  LargeClass:
+    active: true
+    allowedLines: 300
+  TooManyFunctions:
+    active: true
+    allowedFunctionsPerFile: 11
+    allowedFunctionsPerClass: 11
+  ComplexCondition:
+    active: true
+    allowedConditions: 3
+  ComplexInterface:
+    active: true
+    allowedDefinitions: 10
+
+exceptions:
+  SwallowedException:
+    active: true
+  TooGenericExceptionCaught:
+    active: true
+  TooGenericExceptionThrown:
+    active: true
+  PrintStackTrace:
+    active: true
+  ThrowingExceptionsWithoutMessageOrCause:
+    active: true
+
+empty-blocks:
+  EmptyCatchBlock:
+    active: true
+  EmptyFunctionBlock:
+    active: true
+  EmptyClassBlock:
+    active: true
+
+style:
+  MagicNumber:
+    active: true
+  ReturnCount:
+    active: true
+    max: 3
+    excludeGuardClauses: true
+  WildcardImport:
+    active: true
+  UnusedImport:
+    active: true
+  UnusedPrivateFunction:
+    active: true
+  UnusedPrivateProperty:
+    active: true
+  UnusedPrivateClass:
+    active: true
+  UnusedParameter:
+    active: true
+  UnusedVariable:
+    active: true
+  ForbiddenComment:
+    active: true
+  # println and friends are not allowed in main code: write to an injected Appendable/OutputStream. The default config has no
+  # test exclude for this rule, so one is stated here (the stage runs detekt on a copy of src/ at a random path, so the glob
+  # cannot match a directory above the project).
+  ForbiddenMethodCall:
+    active: true
+    excludes: ['**/src/test/**']
+    methods:
+      - reason: 'write to an injected stream, not to stdout (println/print are for scratch work)'
+        value: 'kotlin.io.print'
+      - reason: 'write to an injected stream, not to stdout (println/print are for scratch work)'
+        value: 'kotlin.io.println'
+      - reason: 'write to an injected stream, not to stdout'
+        value: 'java.io.PrintStream.print'
+      - reason: 'write to an injected stream, not to stdout'
+        value: 'java.io.PrintStream.println'
+      - reason: 'write to an injected stream, not to stdout'
+        value: 'java.io.PrintStream.printf'
+  # No suppression of any kind: the finding is fixed, not hidden. (The gate also scans added lines for these.)
+  ForbiddenAnnotation:
+    active: true
+    excludes: []
+    annotations:
+      - reason: 'suppressions are not allowed: fix the cause'
+        value: 'kotlin.Suppress'
+      - reason: 'suppressions are not allowed: fix the cause'
+        value: 'java.lang.SuppressWarnings'
+  ForbiddenSuppress:
+    active: true
+    rules:
+      - 'CyclomaticComplexMethod'
+      - 'CognitiveComplexMethod'
+      - 'LongMethod'
+      - 'LongParameterList'
+      - 'NestedBlockDepth'
+      - 'LargeClass'
+      - 'TooManyFunctions'
+      - 'ComplexCondition'
+      - 'ComplexInterface'
+      - 'SwallowedException'
+      - 'TooGenericExceptionCaught'
+      - 'TooGenericExceptionThrown'
+      - 'PrintStackTrace'
+      - 'ThrowingExceptionsWithoutMessageOrCause'
+      - 'EmptyCatchBlock'
+      - 'EmptyFunctionBlock'
+      - 'EmptyClassBlock'
+      - 'MagicNumber'
+      - 'ReturnCount'
+      - 'WildcardImport'
+      - 'UnusedImport'
+      - 'UnusedPrivateFunction'
+      - 'UnusedPrivateProperty'
+      - 'UnusedPrivateClass'
+      - 'UnusedParameter'
+      - 'UnusedVariable'
+      - 'ForbiddenComment'
+      - 'ForbiddenMethodCall'
+      - 'ForbiddenAnnotation'
+      - 'ForbiddenSuppress'
+      - 'all'

@@ -1,0 +1,3 @@
+stage: test
+contains: TestPgstoreHonoursTheStoreContract
+contains: what_one_handle_stored_another_handle_reads

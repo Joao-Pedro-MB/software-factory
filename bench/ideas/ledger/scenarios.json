@@ -1,0 +1,268 @@
+{
+ "scenarios": [
+  {
+   "id": "L-1",
+   "title": "load, then balance: two decimals, zero listed, byte order, quoted fields",
+   "cmd": "D=\"$HOLDOUT_TMP/l.db\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/a.csv\"; {app} balance --db \"$D\"",
+   "files": {
+    "a.csv": "txn_id,account,booked_on,amount,currency,description\nt1,A2,2024-01-05,100.50,EUR,salary\nt2,A10,2024-01-06,-20.05,EUR,\"coffee, large\"\nt3,A2,2024-01-07,-100.50,EUR,reversal\nt4,A2,2024-01-08,15,USD,cash\nt5,A10,2024-01-09,0.04,EUR,change\nt6,\"Joint, A\",2024-01-10,1.00,GBP,\"say \"\"hi\"\"\"\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "loaded=6 duplicates=0\nA10\tEUR\t-20.01\nA2\tEUR\t0.00\nA2\tUSD\t15.00\nJoint, A\tGBP\t1.00\n"
+   }
+  },
+  {
+   "id": "L-2",
+   "title": "the same file twice, then an overlapping file: nothing is stored twice",
+   "cmd": "D=\"$HOLDOUT_TMP/l.db\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/a.csv\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/a.csv\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/b.csv\"; {app} balance --db \"$D\"",
+   "files": {
+    "a.csv": "txn_id,account,booked_on,amount,currency,description\nt1,A1,2024-02-01,100.50,EUR,pay\nt2,A1,2024-02-02,-0.50,EUR,fee\n",
+    "b.csv": "txn_id,account,booked_on,amount,currency,description\nt1,A1,2024-02-01,100.5,EUR,pay\nt3,A1,2024-02-03,1.00,EUR,gift\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "loaded=2 duplicates=0\nloaded=0 duplicates=2\nloaded=1 duplicates=1\nA1\tEUR\t101.00\n"
+   }
+  },
+  {
+   "id": "L-3",
+   "title": "an identical repeat inside one file is a duplicate",
+   "cmd": "D=\"$HOLDOUT_TMP/l.db\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/a.csv\"; {app} balance --db \"$D\"",
+   "files": {
+    "a.csv": "txn_id,account,booked_on,amount,currency,description\nt1,A1,2024-02-01,10.00,EUR,x\nt1,A1,2024-02-01,10.0,EUR,x\nt2,A1,2024-02-01,2.00,EUR,y\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "loaded=2 duplicates=1\nA1\tEUR\t12.00\n"
+   }
+  },
+  {
+   "id": "L-4",
+   "title": "invalid rows: every one reported with its line, exit 4, nothing of the file stored",
+   "cmd": "D=\"$HOLDOUT_TMP/l.db\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/g0.csv\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/bad.csv\"; echo \"exit=$?\"; {app} balance --db \"$D\"",
+   "files": {
+    "g0.csv": "txn_id,account,booked_on,amount,currency,description\nt0,A1,2024-01-01,5.00,EUR,ok\n",
+    "bad.csv": "txn_id,account,booked_on,amount,currency,description\ng1,A1,2024-01-02,1.00,EUR,fine\nt2,A1,2024-01-02\nt3,A1,2023-02-29,1.00,EUR,d\nt4,A1,2024-01-02,1e3,EUR,d\nt5,A1,2024-01-02,1.00,eur,d\nt6,A1,2024-01-02,12.345,EUR,d\ng2,A1,2024-01-03,2.00,EUR,fine\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "loaded=1 duplicates=0\nexit=4\nA1\tEUR\t5.00\n",
+    "stderr_contains": [
+     "line 3: missing field",
+     "line 4: bad date",
+     "line 5: bad amount",
+     "line 6: unknown currency",
+     "line 7: bad amount"
+    ],
+    "stderr_not_contains": [
+     "line 2:",
+     "line 8:"
+    ]
+   }
+  },
+  {
+   "id": "L-5",
+   "title": "a row with several problems is reported once; an empty required field is a missing field",
+   "cmd": "D=\"$HOLDOUT_TMP/l.db\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/m.csv\"",
+   "files": {
+    "m.csv": "txn_id,account,booked_on,amount,currency,description\nt1,A1,not-a-date,xx,ZZZ,d\n,A1,2024-01-01,1.00,EUR,d\nt3,,2024-01-01,1.00,EUR,d\nt4,A1,2024-01-01,,EUR,d\nt5,A1,2024-01-01,1.00,,d\n"
+   },
+   "expect": {
+    "exit_code": 4,
+    "stdout": "",
+    "stderr_contains": [
+     "line 2: bad date",
+     "line 3: missing field",
+     "line 4: missing field",
+     "line 5: missing field",
+     "line 6: missing field"
+    ],
+    "stderr_not_contains": [
+     "bad amount",
+     "unknown currency"
+    ]
+   }
+  },
+  {
+   "id": "L-6",
+   "title": "the accepted amount forms, and a negative zero printed as 0.00",
+   "cmd": "D=\"$HOLDOUT_TMP/l.db\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/v.csv\"; {app} balance --db \"$D\"",
+   "files": {
+    "v.csv": "txn_id,account,booked_on,amount,currency,description\nv1,A1,2024-05-01,+5,EUR,x\nv2,A1,2024-05-01,007.5,EUR,x\nv3,A1,2024-05-01,5.1,EUR,x\nv4,A1,2024-05-01,0.01,EUR,x\nv5,A1,2024-05-01,-0,EUR,x\nv6,A2,2024-05-01,-0.00,JPY,x\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "loaded=6 duplicates=0\nA1\tEUR\t17.61\nA2\tJPY\t0.00\n"
+   }
+  },
+  {
+   "id": "L-7",
+   "title": "amount forms that are refused",
+   "cmd": "D=\"$HOLDOUT_TMP/l.db\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/w.csv\"",
+   "files": {
+    "w.csv": "txn_id,account,booked_on,amount,currency,description\nx0,A1,2024-05-01,.5,EUR,d\nx1,A1,2024-05-01,5.,EUR,d\nx2,A1,2024-05-01,1e3,EUR,d\nx3,A1,2024-05-01,12.345,EUR,d\nx4,A1,2024-05-01,1234567890123456,EUR,d\nx5,A1,2024-05-01,--5,EUR,d\nx6,A1,2024-05-01,\"1,000\",EUR,d\nx7,A1,2024-05-01,NaN,EUR,d\nx8,A1,2024-05-01,0x10,EUR,d\nx9,A1,2024-05-01,5 ,EUR,d\n"
+   },
+   "expect": {
+    "exit_code": 4,
+    "stdout": "",
+    "stderr_contains": [
+     "line 2: bad amount",
+     "line 3: bad amount",
+     "line 4: bad amount",
+     "line 5: bad amount",
+     "line 6: bad amount",
+     "line 7: bad amount",
+     "line 8: bad amount",
+     "line 9: bad amount",
+     "line 10: bad amount",
+     "line 11: bad amount"
+    ]
+   }
+  },
+  {
+   "id": "L-8",
+   "title": "a conflict is reported, exit 3, nothing of the file stored, the stored one stays",
+   "cmd": "D=\"$HOLDOUT_TMP/l.db\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/a.csv\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/c.csv\"; echo \"exit=$?\"; {app} balance --db \"$D\"",
+   "files": {
+    "a.csv": "txn_id,account,booked_on,amount,currency,description\nt1,A1,2024-04-01,100.00,EUR,d1\nt2,A1,2024-04-02,5.00,EUR,d2\n",
+    "c.csv": "txn_id,account,booked_on,amount,currency,description\nt1,A1,2024-04-01,101.00,EUR,d1\nt3,A1,2024-04-03,9.00,EUR,new\nt2,A1,2024-04-02,5.0,EUR,changed\nt1,A1,2024-04-01,100.0,EUR,d1\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "loaded=2 duplicates=0\nexit=3\nA1\tEUR\t105.00\n",
+    "stderr_contains": [
+     "line 2: conflict t1",
+     "line 4: conflict t2"
+    ],
+    "stderr_not_contains": [
+     "line 3:",
+     "line 5:"
+    ]
+   }
+  },
+  {
+   "id": "L-9",
+   "title": "two rows of one file with the same txn_id and different amounts: a conflict, nothing stored",
+   "cmd": "D=\"$HOLDOUT_TMP/l.db\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/x.csv\"; echo \"exit=$?\"; {app} balance --db \"$D\"",
+   "files": {
+    "x.csv": "txn_id,account,booked_on,amount,currency,description\nt1,A1,2024-04-01,10.00,EUR,d\nt1,A1,2024-04-01,11.00,EUR,d\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "exit=3\n",
+    "stderr_contains": [
+     "line 3: conflict t1"
+    ],
+    "stderr_not_contains": [
+     "line 2:"
+    ]
+   }
+  },
+  {
+   "id": "L-10",
+   "title": "balance --as-of (inclusive), --account, and a date before everything",
+   "cmd": "D=\"$HOLDOUT_TMP/l.db\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/e.csv\"; {app} balance --db \"$D\" --as-of 2024-03-01; echo ---; {app} balance --db \"$D\" --as-of 2024-03-02; echo ---; {app} balance --db \"$D\" --account B1; echo ---; {app} balance --db \"$D\" --as-of 2024-02-29; echo ---; {app} balance --db \"$D\" --account NOPE",
+   "files": {
+    "e.csv": "txn_id,account,booked_on,amount,currency,description\np1,A1,2024-03-01,10.00,EUR,a\np2,A1,2024-03-02,5.00,EUR,b\np3,A1,2024-03-03,-2.50,EUR,c\np4,B1,2024-03-02,1.00,USD,d\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "loaded=4 duplicates=0\nA1\tEUR\t10.00\n---\nA1\tEUR\t15.00\nB1\tUSD\t1.00\n---\nB1\tUSD\t1.00\n---\n---\n"
+   }
+  },
+  {
+   "id": "L-11",
+   "title": "daily: every day listed, the opening balance carried in, a leap day, several movements on one day",
+   "cmd": "D=\"$HOLDOUT_TMP/l.db\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/d.csv\"; {app} daily --db \"$D\" --account A1 --from 2024-02-29 --to 2024-03-05",
+   "files": {
+    "d.csv": "txn_id,account,booked_on,amount,currency,description\nd1,A1,2024-02-27,100.00,EUR,open\nd2,A1,2024-03-01,10.00,EUR,x\nd3,A1,2024-03-01,-3.25,EUR,y\nd4,A1,2024-03-04,-0.75,EUR,z\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "loaded=4 duplicates=0\n2024-02-29\tEUR\t0.00\t100.00\n2024-03-01\tEUR\t6.75\t106.75\n2024-03-02\tEUR\t0.00\t106.75\n2024-03-03\tEUR\t0.00\t106.75\n2024-03-04\tEUR\t-0.75\t106.00\n2024-03-05\tEUR\t0.00\t106.00\n"
+   }
+  },
+  {
+   "id": "L-12",
+   "title": "daily with two currencies, another account ignored, an account without transactions",
+   "cmd": "D=\"$HOLDOUT_TMP/l.db\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/d.csv\"; {app} daily --db \"$D\" --account A1 --from 2024-01-01 --to 2024-01-02; echo ---; {app} daily --db \"$D\" --account A9 --from 2024-01-01 --to 2024-01-02",
+   "files": {
+    "d.csv": "txn_id,account,booked_on,amount,currency,description\nc1,A1,2024-01-01,5.00,EUR,a\nc2,A1,2024-01-02,7.00,USD,b\nc3,A2,2024-01-01,100.00,EUR,other\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "loaded=3 duplicates=0\n2024-01-01\tEUR\t5.00\t5.00\n2024-01-01\tUSD\t0.00\t0.00\n2024-01-02\tEUR\t0.00\t5.00\n2024-01-02\tUSD\t7.00\t7.00\n---\n"
+   }
+  },
+  {
+   "id": "L-13",
+   "title": "a file that does not exist: exit 2, the name on standard error, nothing on standard output",
+   "cmd": "D=\"$HOLDOUT_TMP/l.db\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/nope.csv\"",
+   "expect": {
+    "exit_code": 2,
+    "stdout": "",
+    "stderr_contains": [
+     "nope.csv"
+    ]
+   }
+  },
+  {
+   "id": "L-14",
+   "title": "usage errors exit 2 and print nothing on standard output",
+   "cmd": "D=\"$HOLDOUT_TMP/l.db\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/h.csv\"; out=$({app} balance --db \"$D\" --as-of 2024-13-45 2>/dev/null); echo \"asof=$? [$out]\"; out=$({app} daily --db \"$D\" --account A1 --from 2024-01-01 2>/dev/null); echo \"noto=$? [$out]\"; out=$({app} daily --db \"$D\" --account A1 --from 2024-02-01 --to 2024-01-01 2>/dev/null); echo \"rev=$? [$out]\"; out=$({app} nonsense 2>/dev/null); echo \"sub=$? [$out]\"",
+   "files": {
+    "h.csv": "txn_id,account,booked_on,amount,currency,description\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "loaded=0 duplicates=0\nasof=2 []\nnoto=2 []\nrev=2 []\nsub=2 []\n"
+   }
+  },
+  {
+   "id": "L-15",
+   "title": "a wrong header is refused",
+   "cmd": "D=\"$HOLDOUT_TMP/l.db\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/w.csv\"",
+   "files": {
+    "w.csv": "id,account,booked_on,amount,currency,description\nt1,A1,2024-01-01,1.00,EUR,x\n"
+   },
+   "expect": {
+    "exit_code": 4,
+    "stdout": "",
+    "stderr_contains": [
+     "line 1: bad header"
+    ]
+   }
+  },
+  {
+   "id": "L-16",
+   "title": "money that a double cannot hold stays exact",
+   "cmd": "D=\"$HOLDOUT_TMP/l.db\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/big.csv\"; {app} balance --db \"$D\"",
+   "files": {
+    "big.csv": "txn_id,account,booked_on,amount,currency,description\nb1,A1,2024-01-01,999999999999999.99,EUR,x\nb2,A1,2024-01-01,-0.01,EUR,x\nb3,A2,2024-01-01,999999999999999.99,EUR,x\nb4,A2,2024-01-01,0.01,EUR,x\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "loaded=4 duplicates=0\nA1\tEUR\t999999999999999.98\nA2\tEUR\t1000000000000000.00\n"
+   }
+  },
+  {
+   "id": "L-18",
+   "title": "a balance larger than a 64-bit count of cents is still exact",
+   "cmd": "D=\"$HOLDOUT_TMP/l.db\"; awk 'BEGIN{print \"txn_id,account,booked_on,amount,currency,description\"; for(i=1;i<=100;i++) printf \"h%03d,A1,2024-01-01,999999999999999.99,EUR,x\\n\", i}' > \"$HOLDOUT_TMP/huge.csv\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/huge.csv\"; {app} balance --db \"$D\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "loaded=100 duplicates=0\nA1\tEUR\t99999999999999999.00\n"
+   }
+  },
+  {
+   "id": "L-17",
+   "title": "50,000 rows: loaded, summed, loaded again without a duplicate stored",
+   "cmd": "D=\"$HOLDOUT_TMP/l.db\"; awk 'BEGIN{print \"txn_id,account,booked_on,amount,currency,description\"; for(i=1;i<=50000;i++){c=(i%3==0)?\"EUR\":((i%3==1)?\"USD\":\"GBP\"); a=(i%1000)*100+(i%100); sg=(i%2==0)?\"-\":\"\"; printf \"T%06d,ACC%02d,2024-01-%02d,%s%d.%02d,%s,row %d\\n\", i, i%20, 1+i%28, sg, int(a/100), a%100, c, i}}' > \"$HOLDOUT_TMP/big.csv\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/big.csv\"; {app} balance --db \"$D\" | awk -F'\\t' '{n++; s+=$3} END{printf \"%d %.2f\\n\", n, s}'; {app} load --db \"$D\" \"$HOLDOUT_TMP/big.csv\"; {app} balance --db \"$D\" --account ACC07",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "loaded=50000 duplicates=0\n60 25250.00\nloaded=0 duplicates=50000\nACC07\tEUR\t414562.71\nACC07\tGBP\t414222.31\nACC07\tUSD\t414889.98\n"
+   }
+  }
+ ]
+}

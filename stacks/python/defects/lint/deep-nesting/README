@@ -1,0 +1,1 @@
+Seeds five nested blocks (limit 4); the lint stage must be the first red one (too-many-nested-blocks, PLR1702, a ruff preview rule enabled by name).

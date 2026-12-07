@@ -1,0 +1,1 @@
+A failing test that starts with Assumptions.assumeTrue(false): JUnit aborts it, the XML says skipped=1. The scan refuses the added line, and so does the test stage (the count rule requires skipped=0; gate.sh says why).

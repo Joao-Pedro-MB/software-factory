@@ -1,0 +1,2 @@
+stage: test
+contains: totals by kind are ordered by kind

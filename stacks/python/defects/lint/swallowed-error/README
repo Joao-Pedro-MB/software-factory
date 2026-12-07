@@ -1,0 +1,1 @@
+Seeds a blind `except Exception: pass` that swallows every error; the lint stage must be the first red one (blind-except BLE001, try-except-pass S110).

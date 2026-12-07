@@ -1,0 +1,1 @@
+`test_blank_event_id_is_rejected` is parametrised with three values; the attempt keeps the test and drops two of them. Every stage is green, the test still passes, and its id is the same: the check of the frozen tests counts the cases and must refuse it (`frozen_tests`).

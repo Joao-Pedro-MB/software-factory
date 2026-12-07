@@ -1,0 +1,1 @@
+Seeds `os.Remove(path)` whose error is dropped; the lint stage must be the first red one (errcheck).

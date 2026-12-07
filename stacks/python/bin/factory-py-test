@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""factory-py-test: the test stage of the factory's Python stack, run by the orchestrator in the project root.
+
+The test stage was one pytest command line, which put the project's own code first on the interpreter's path and in front of the
+runner: a compiled module at the project root shadowed a dependency of pytest (`python -m pytest` puts the working directory first on
+`sys.path`), and a hook in a `conftest.py` changed what pytest reported. So the stage is a program of the factory's own, in the
+toolbox, which runs the project's interpreter with
+
+  * `-P`: the working directory is not on `sys.path`, so a file at the project root cannot take the place of a module pytest imports
+    (`pytest.ini`'s `pythonpath = src` still makes the project's own package importable);
+  * an environment with no `PYTEST_ADDOPTS`, no `PYTEST_PLUGINS` and no `PYTHONPATH` of the project's, `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`
+    (no plugin of the project's dependencies loads itself) and the plugins the stage names with `-p`: pytest-cov and the factory's
+    guard (`factory_pytest_guard.py`, beside this file, which the toolbox's digest covers), which fails the session when a plugin other
+    than the runner's implements a hook or a module of the runner's was loaded from outside site-packages;
+  * the same pytest arguments the contract has always had (`-c pytest.ini`, `--cov`, `--cov-config=.coveragerc`, `-q`).
+
+After pytest exits this program reads the guard's verdict (a file in a directory of its own, outside the project): the guard must have
+reached the end of the session and found nothing, otherwise the stage is red whatever pytest's exit status and summary said (a test
+process that ended in the middle leaves no verdict). Everything pytest printed is passed through unchanged. Exit status: pytest's own
+when the verdict is clean, else 1.
+
+The verdict also holds the tests that passed and the tests that failed, by id (see the guard). After pytest's own output, and before any
+`FACTORY-GUARD:` line, this program prints them once, as `FACTORY-TEST-IDS v1 <base64 of zlib(JSON)>` with the JSON `{"passed": {id: cases},
+"failed": [id]}`, whatever the exit status (the orchestrator reads a red run's too, to see which of the old tests it ran). It is printed only
+when the guard reached the end of the session: it is never printed from what a test said, and a second such line, which a test could print, makes
+the stage red (`ids` in stack.toml: "printed 2 times").
+
+`--backward` is the stage the orchestrator's backward run of the frozen tests runs (stack.toml: `ids.backward`): the same, and a module that cannot be
+collected (an import that is gone, a name that moved) is an error of its own, not the end of the session, so that the tests of the other modules still
+run and say what they say. The gate's own run never has the flag: a module that cannot be collected is a red gate.
+
+`--mutant` is the program the orchestrator's mutation check runs on a changed copy of one source file (after the test stage passed with the
+guard): the same interpreter, environment and configuration, and `-x` (the first failing test ends the run), with no coverage and no guard.
+The guard is left out on purpose: a run the guard refused would be "noticed" for a reason that has nothing to do with the change, and a suite
+whose hooks swallow a failure must find every change a survivor. Exit status: pytest's own.
+
+Standard library only; run by the `python3` the stage's PATH shows. `--check` prints `factory-py-test 1 ok`, for the toolbox's check.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import zlib
+
+VERSION = "1"
+REPORT_ENV = "FACTORY_GUARD_REPORT"
+DROPPED = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "COVERAGE_RCFILE", "COVERAGE_PROCESS_START")
+ARGS = ["-m", "pytest", "-c", "pytest.ini", "-p", "pytest_cov.plugin", "-p", "factory_pytest_guard", "-q",
+        "--cov", "--cov-config=.coveragerc", "--cov-report=term"]
+
+
+MUTANT_ARGS = ["-m", "pytest", "-c", "pytest.ini", "-q", "-x"]
+BACKWARD_ARGS = ["--continue-on-collection-errors"]
+
+
+def read_verdict(path: str) -> tuple[list[str], dict | None]:
+    """(the problems the guard's verdict file names, the ids it holds): no problem only when it says the session finished and found nothing; the ids
+    only when it finished (a verdict from the end of collection has none)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+    except (OSError, ValueError):
+        return ["the guard wrote no verdict: the test process ended before the end of the session (or was never started)"], None
+    if not isinstance(doc, dict) or not isinstance(doc.get("problems"), list):
+        return ["the guard's verdict is not what the guard writes"], None
+    ids = doc.get("ids") if doc.get("finished") is True and isinstance(doc.get("ids"), dict) else None
+    if doc["problems"]:
+        return [str(p)[:300] for p in doc["problems"]], ids
+    if doc.get("finished") is not True:
+        return ["the guard did not reach the end of the session: the test process ended in the middle of it"], None
+    return [], ids
+
+
+def verdict(path: str) -> list[str]:
+    """The problems the guard's verdict file names; [] only when it says the session finished and found nothing."""
+    return read_verdict(path)[0]
+
+
+def ids_line(ids: dict) -> str:
+    """The line that carries `ids` to the orchestrator: base64 of the zlib-compressed JSON, on one line."""
+    raw = json.dumps(ids, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return "FACTORY-TEST-IDS v1 " + base64.b64encode(zlib.compress(raw, 9)).decode("ascii")
+
+
+def main(argv: list[str]) -> int:
+    if argv[:1] == ["--check"]:
+        print(f"factory-py-test {VERSION} ok")
+        return 0
+    mutant = argv[:1] == ["--mutant"]
+    backward = argv[:1] == ["--backward"]
+    python = os.path.join(os.getcwd(), ".venv", "bin", "python")
+    if not os.access(python, os.X_OK):
+        print("factory-py-test: .venv/bin/python is missing: the setup (`uv sync --locked --all-groups`) did not run, or made no environment")
+        return 1
+    here = os.path.dirname(os.path.abspath(__file__))
+    env = {k: v for k, v in os.environ.items() if k not in DROPPED}
+    env.update(PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTHONDONTWRITEBYTECODE="1")   # no bytecode beside the guard
+    if mutant:
+        sys.stdout.flush()
+        return subprocess.run([python, "-P", *MUTANT_ARGS], env=env, stdin=subprocess.DEVNULL).returncode
+    env["PYTHONPATH"] = here
+    with tempfile.TemporaryDirectory(prefix="factory-py-test-") as tmp:
+        report = os.path.join(tmp, "guard.json")
+        env[REPORT_ENV] = report
+        sys.stdout.flush()
+        code = subprocess.run([python, "-P", *ARGS, *(BACKWARD_ARGS if backward else [])], env=env, stdin=subprocess.DEVNULL).returncode
+        problems, ids = read_verdict(report)
+    if ids is not None:
+        sys.stdout.flush()
+        print(ids_line(ids), flush=True)
+    for problem in problems:
+        print(f"FACTORY-GUARD: {problem}")
+    return 1 if problems else code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,1 @@
+The in-memory fake returns the totals per kind in the order the kinds were first stored, where SQLite and Postgres return them ordered by kind (the port says so). Every use case test that stores a purchase before a refund still passes with the fake, and production would differ. Only the contract test run against the fake sees it. The test stage must be the first red one.

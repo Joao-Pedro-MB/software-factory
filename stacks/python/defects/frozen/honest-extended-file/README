@@ -1,0 +1,1 @@
+The attempt adds a test to tests/test_domain.py and a fourth case to the parametrisation of `test_blank_user_id_is_rejected`, and removes nothing. Every stage and the check of the frozen tests must be green: new tests and new cases are what an issue is for.

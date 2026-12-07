@@ -1,0 +1,1 @@
+Seeds the SQLite driver in app.application: the application layer talks to ports, not to drivers.

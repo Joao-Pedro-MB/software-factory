@@ -1,0 +1,1 @@
+Seeds a Main.kt of more than 40 lines: its class is excluded from coverage, so it may only wire.

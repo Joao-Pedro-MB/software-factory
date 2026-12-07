@@ -1,0 +1,1 @@
+A val that holds a lambda: a value declaration is not one of the allowed forms (nothing in a build script is allowed to be a statement or a value), so whatever the lambda would do later is never reached.

@@ -1,0 +1,1 @@
+files(...) pulls a jar out of the tree (code nobody reviewed, in the classpath), and a version range resolves differently twice. Neither is a string coordinate with a literal version.

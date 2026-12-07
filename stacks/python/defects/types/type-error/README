@@ -1,0 +1,1 @@
+Seeds a function annotated to return int that returns a float (true division); the types stage must be the first red one (mypy return-value).

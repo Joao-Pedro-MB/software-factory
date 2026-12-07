@@ -1,0 +1,4 @@
+# Experiment (roadmap S11, E5): the plan review does not run; the PRD goes straight to the scaffold.
+# bin/factory bench run --ideas wordcount --trials 1 --profile cheap --variant skip-plan-review --max-spend 4
+[experiments]
+skip_plan_review = true

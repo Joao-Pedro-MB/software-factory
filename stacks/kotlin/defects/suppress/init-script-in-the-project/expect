@@ -1,0 +1,4 @@
+stage: setup
+contains: Gradle would read it as code
+forbidden: init.gradle.kts
+forbidden: gradle/init.d/hello.gradle

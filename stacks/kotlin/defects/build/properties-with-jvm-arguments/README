@@ -1,0 +1,1 @@
+gradle.properties with org.gradle.jvmargs (a -javaagent runs code in the judge's JVM), org.gradle.caching and a system property: the file may hold kotlin.code.style=official and nothing else.

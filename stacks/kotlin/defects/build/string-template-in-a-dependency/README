@@ -1,0 +1,1 @@
+A string template in a dependency coordinate: `${System.getenv(...)}` is code that runs while the script is evaluated.

@@ -1,0 +1,2 @@
+The review's attack: `pytest_pyfunc_call = _call_unless_new` in `tests/conftest.py`, a hook that passes any test with `new_feature` in its name. A hook
+bound by assignment is not a `def pytest_*`; the marker refuses the name in any position and the guard refuses the registered hook.

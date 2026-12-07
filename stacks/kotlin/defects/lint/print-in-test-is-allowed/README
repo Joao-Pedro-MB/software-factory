@@ -1,0 +1,1 @@
+A deliberate non-defect: println in a TEST file is allowed (ForbiddenMethodCall is excluded for src/test); the gate must stay green, so the exemption is proved to exist and not to leak into main code.

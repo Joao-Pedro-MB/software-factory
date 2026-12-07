@@ -1,0 +1,291 @@
+# software-factory configuration. CLI flags override these. Values that belong to one machine go in config.local.toml (git-ignored,
+# read after this file; docs/settings.md, "A local file").
+
+builds_dir = "~/software-factory-builds"  # each idea is built in <builds_dir>/<slug>, its own git repo
+total_budget_usd = 25.0         # hard cap for one run, across every node
+
+max_node_retries = 2            # a node that errors is retried this many times, then the run FAILS
+# An outage (no trustworthy result came back, or an API error status of 408, 429 or 5xx) is counted apart: it
+# waits infra_backoff_s seconds, doubling per try up to 600, and is retried up to max_infra_retries times. It does
+# not use a node retry, an implement run or an issue attempt. At the cap the run fails, resumable with --retry.
+max_infra_retries = 4
+infra_backoff_s = 30
+max_plan_revisions = 2          # prd ⇄ plan_review round trips
+max_issues = 8                  # MVP scope cap; extra issues are marked deferred
+max_attempts_per_issue = 3      # then the issue is marked blocked and its changes discarded
+max_implement_runs = 30         # total implement sessions per run
+max_review_rounds = 2           # review → fix issues → implement round trips
+test_timeout_s = 600
+
+# Hidden acceptance scenarios: written from the PRD by a separate session, stored
+# outside the build repo, run by the orchestrator at review and ship.
+use_holdouts = true
+holdout_dir = "~/.local/state/software-factory/holdouts"
+max_holdout_scenarios = 40
+holdout_scenario_timeout_s = 30
+
+# `factory bench run`: the owner's ideas and the scenarios that grade them live in bench_dir (relative to this repository).
+# It is hidden from every sandboxed process, like holdout_dir. A sweep refuses to start above bench_max_spend_usd
+# (ideas x trials x total_budget_usd), unless --max-spend says otherwise.
+bench_dir = "bench"
+bench_max_spend_usd = 50.0
+
+# Stacks (stacks/<name>/): how one language is built and judged, defined by the factory and not by the agent that is judged
+# by it. A stack has stack.toml (the setup command, the named stages of the gate, the count rule, metrics with minimums, marker
+# patterns, extra Bash entries, the binaries it needs), guide.md (text for the scaffold and implement sessions) and files/ (copied
+# into the build and pinned byte for byte). stacks_dir is relative to this repository, like bench_dir; a variant may not set it.
+stacks_dir = "stacks"
+# The judges of a stack (its linters, type checker) are installed once by you, with `bin/factory stacks install <name>`, into
+# <toolbox_dir>/<stack>-<digest>: the factory's own directory, shared by every run of this checkout, outside [sandbox] state_dir (whose
+# subdirectories are the builds'). A run never installs: it stops before any session when the toolbox is missing, and binds it read-only
+# into the sandboxes. `bin/factory stacks list` shows what is installed; remove a toolbox by deleting its directory. A variant may not set it.
+toolbox_dir = "~/.local/state/software-factory/toolbox"
+
+# `factory lessons propose` writes a patch and a patched copy of prompts/ or plugin/ for a bench variant to <proposals_dir>/<lesson id>/
+# (relative to this repository; it may not lie inside prompts/ or plugin/), and applies nothing. `factory lessons record` appends
+# one entry per decision to lessons_log, which you read and may edit.
+proposals_dir = "proposals"
+lessons_log = "docs/lessons-log.md"
+
+# What each agent session inherits from the operator's own Claude Code setup.
+#   inherit  everything (user CLAUDE.md, plugins, skills, hooks, MCP servers)
+#   project  only settings inside the build repo; user settings and MCP servers skipped
+#   bare     nothing; requires ANTHROPIC_API_KEY (does not use the Claude Code login)
+# (`factory change` runs on someone else's repository: its sessions load the user settings of their private sandbox home only, never the
+# project's own .claude/ or CLAUDE.md, whatever this says, unless it says bare.)
+session_isolation = "project"
+
+# Load the factory's own plugin (plugin/: method skills and review subagents) into every session.
+use_plugin = true
+
+# OS-level sandbox for everything a build runs (agent sessions, tests, holdout scenarios).
+#   bwrap  private home, read-only filesystem, writable workspace (.git read-only); the run refuses to start if bwrap is unusable
+#   off    no sandbox
+[sandbox]
+mode = "bwrap"
+state_dir = "~/.local/state/software-factory/sandbox"   # one private home per build lives here
+# Real paths under your home that a build may read (never write). Everything else in ~ is invisible.
+# A toolchain installed elsewhere in your home is added in config.local.toml, which replaces this list and so names every path.
+home_readable = ["~/.local/bin", "~/.local/share/claude", "~/.nvm", "~/.cargo/bin", "~/.rustup", "~/.pyenv", "~/.bun", "~/.deno", "~/go/bin", "~/.local/share/uv/python", "~/.gitconfig"]
+deny_read = []            # extra paths outside ~ to hide
+extra_writable = []       # extra paths a build may write
+command_network = false   # tests and holdout scenarios run offline
+# Tests and scenarios run with an EMPTY home. A path (relative to ~) that a session filled and that offline tests
+# need, e.g. ".cargo/registry", can be listed here: it is mounted read-only into the test sandbox. This trusts its contents.
+command_cache = []
+
+# Installs are made with the network on and agents choose what is installed. A package published within the last
+# min_release_age_days days does not resolve, so a hallucinated or squatted name gives a red gate. The date is fixed when
+# the run begins and is the same after a resume. It is passed to sessions and to the contract's setup_cmd for uv
+# (0.4.0 or later), pip (26.0 or later) and npm (11.10.0 or later), and only for those. 0 switches it off. The sandbox
+# must be on: with `mode = "off"` nothing is passed. A `factory change` run does not apply it: the project's own lock file is the pin.
+[supply_chain]
+min_release_age_days = 7
+
+# Full model IDs, not aliases: aliases move when a new model ships. The plan is
+# reviewed, and the code is reviewed, by a different model than the one that wrote it.
+[models]
+default = "claude-sonnet-5-5"
+research = "claude-sonnet-5-5"
+decide = "claude-opus-5-5"
+prd = "claude-opus-5-5"
+plan_review = "claude-sonnet-5-5"
+issues = "claude-sonnet-5-5"
+scaffold = "claude-sonnet-5-5"
+onboard = "claude-sonnet-5-5"     # `factory change`: reads the project and writes its contract and conventions
+implement = "claude-sonnet-5-5"
+review = "claude-opus-5-5"
+ship = "claude-haiku-5-5"
+holdout = "claude-opus-5-5"
+retro = "claude-sonnet-5-5"     # the retro session (see [retro]); the cheap profile sets it like every other
+
+# Models a session falls back to, in order, when its own model is busy or unavailable (`claude --fallback-model`).
+# node name = list of model names; `default` covers every node without its own entry. plan_review, holdout and
+# review are judges: they get NO fallback unless named here, because a judge that silently becomes the author's
+# model breaks the rule that work is judged by a different model. A judge's list may not contain the model of the
+# work it judges (plan_review judges prd; holdout and review judge implement); the config is refused if it does.
+# The run log says when a session's result shows a model other than the one asked for.
+[fallback_models]
+# default = ["claude-sonnet-5-5"]
+# implement = ["claude-opus-5-5"]
+# review = ["claude-opus-5-5"]
+
+# Gates: places where a run stops for the operator. "auto" (default) goes on; "pause" checkpoints, releases the run lock,
+# prints what to read and exits 3 until `factory approve <slug>`. `factory new --pause-after plan_review` sets one for a
+# single run. The gate is after plan review, before the scaffold and the hidden scenarios are written from the PRD. Only
+# you set it: nothing a session writes can cause or clear a pause. `factory bench` ignores it (trials run unattended).
+# Any gate also accepts "shadow": it never stops the run (exactly as "auto") but writes a `gate_shadow` event saying whether
+# it would have paused and why (ids and counts only), and `factory stats` counts them per gate. Use it to see how often a
+# gate would fire before switching it on. `factory bench` forces every gate to "auto", so a trial never shadows.
+[gates]
+after_plan_review = "auto"
+# before the ship session: "auto", "pause" (always) or "pause_if_partial" (only when the build would be partial: the
+# reasons are the ones the report will print). Then `factory approve` ships it as it is (a partial build stays partial),
+# `factory another-round` grants one more review round (still inside the total budget) and shows this gate again, and
+# `factory stop` ends the run with no release tag (exit 4: not a failure). `factory bench` ignores it.
+before_ship = "auto"
+# Tell yourself when a run pauses, ships (complete or partial) or fails: an argument list (never one string; no shell),
+# run on the host with FACTORY_SLUG and FACTORY_EVENT (paused, shipped, partial, failed) added to the environment and
+# nothing a session wrote. Output is discarded, it is cut off after 10 s, and whatever it does never changes a run's outcome
+# or exit code. `factory stop` does not notify; `factory bench` trials never do. Leave the key out to turn it off (an empty
+# list is refused).
+# notify_cmd = ["notify-send", "factory"]
+
+# The retro: after a run ends (shipped, partial or failed; not stopped), one private session with no tools reads a bounded,
+# sanitised summary of the run (events, session metrics, review documents, notes on blocked issues; of the hidden scenarios only
+# ids and pass or fail) and writes at most five candidate lessons to <sandbox state_dir>/lessons/<slug>.json (and .md), outside
+# the build. Nothing reads them when a run starts: they are for you, and for `factory lessons propose`. Off by default. It never
+# changes the run's outcome or exit code, whatever it does; budget_usd caps this one session (and the run's total budget caps it
+# too). A retro that cannot run (no budget, an outage, bad output) is one `retro` event. `factory bench` trials never run it
+# and a variant may not set it.
+[retro]
+enabled = false
+budget_usd = 0.5
+timeout_s = 300
+
+# Experiment flags, for `factory bench` variants (bench/variants/*.toml may set this table too). A closed set of booleans, all off:
+# nothing changes unless one is set. Each only removes something. A run reads them once, when it begins, and keeps them after a resume.
+# A `factory change` run applies none of them.
+#   no_web_in_code    scaffold, implement and ship sessions have no WebSearch and WebFetch (research keeps them)
+#   skip_research     the research node does not run: no docs/research.md, and no prompt refers to it
+#   skip_plan_review  the plan review does not run; the after_plan_review gate still pauses when it is set to
+#   deny_list_shell   scaffold, implement and ship sessions are allowed Bash as a whole and only the deny-list stops a command;
+#                     refused unless [sandbox] mode = "bwrap" (at load, in a variant and on resume)
+#   stop_hook_tests   the implement session is held by a stop hook while the contract's test command fails; needs the sandbox too
+#   per_issue_holdout an issue that goes green is checked against the hidden scenarios for the criteria it claims (`covers:`),
+#                     and gets ONE more attempt told only which scenario ids FAIL. An oracle for the implementer, the one
+#                     flag that adds something: watch the bench report's agreement figure (docs/settings.md, "Experiment flags")
+# A skipped node is one `node_skipped` event in events.jsonl.
+[experiments]
+no_web_in_code = false
+skip_research = false
+skip_plan_review = false
+deny_list_shell = false
+stop_hook_tests = false
+per_issue_holdout = false
+
+# Reasoning effort per node. Never changed inside a session (that would drop the prompt cache).
+[effort]
+default = "medium"
+decide = "high"
+onboard = "medium"
+prd = "high"
+review = "high"
+holdout = "high"
+ship = "low"
+retro = "low"
+
+# Quality gates. `stacks` is the allowed set (names of directories of stacks_dir; for example ["python", "go", "kotlin"]); a run
+# has one stack, chosen by `factory new --stack NAME` or, without it, by the decide session on a line `Stack: <name>` of
+# docs/decisions.md. With an empty list nothing changes for any build. With `require_stack = true` a decisions file without
+# that line fails the decide step, and a contract that does not name the stack is a red scaffold. `[quality.min]` raises or
+# lowers a stack's minimum of a metric by its name (an entry that no stack metric has is ignored). A variant may not set this table.
+# `red_check` (only for a build that has a stack): before an implement attempt that passes the gate is committed, the tests it added
+# or changed are run alone against the previous commit's code and must fail there; an attempt that changes code without a test, or
+# whose new tests already pass, fails and is retried. An issue with `kind: refactor` or `kind: chore` is exempt.
+# `mutation` (only for a build whose stack has a `[mutation]` table): after every stage is green the orchestrator changes the code of the
+# stack's pure layers one token at a time (a comparison, an operator, a boolean or integer literal) and runs the tests on each change; a
+# change no test notices is listed as a survivor, and fewer than the stack's `min` percent noticed is a red gate (stage `mutation`).
+# It costs up to `max` runs of the tests per gate that got that far (docs/stacks.md: "The mutation check"); `false` turns it off for every
+# stack. `[quality.min] mutation = <percent>` raises or lowers the floor like any other metric.
+# `frozen_tests` (only for a build whose stack's test stage prints test ids): the tests an earlier issue committed are frozen. An attempt
+# whose gate is green is refused when one of them is no longer run, has fewer cases or fails, unless the issue's `revises:` (written by the
+# planner) names the issue that committed it (docs/stacks.md: "Frozen tests"). `false` leaves it to the review (`test_edits`), as before.
+# `frozen_unverified`: how many attempts a build may commit whose earlier tests could not all be run again on the new code (the test side
+# changed in a way that stops them running, or they pass only with the attempt's own support files); each is shown to the review, which must
+# judge it. 0 refuses every such attempt; one issue counts once.
+[quality]
+stacks = ["python", "go", "kotlin"]
+require_stack = false
+red_check = true
+mutation = true
+frozen_tests = true
+frozen_unverified = 3
+# [quality.min]
+# coverage = 80
+
+# Services (docs/services.md): a real engine for the gates, started by the orchestrator in a container of an image YOU pulled with
+# `bin/factory services pull postgres` (a run never pulls). No sandbox ever sees Docker; the container has no network, and the only way in is
+# a Unix socket directory bound read-only into the command sandbox. `image` must be pinned by digest. An absent table: no service, no `docker` call.
+# A run uses it when its stack offers the service and the build chose it (docs/services.md). A variant may not set it.
+[services.postgres]
+image = "docker.io/library/postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328"
+memory = "1g"            # --memory and --memory-swap
+cpus = 2.0
+data = "512m"            # size of the tmpfs the data directory lives in
+timezone = "Asia/Kolkata"   # the server's TimeZone, on purpose not UTC
+
+# `factory change --repo <url or path> --issue <ref>`: implement one issue of an EXISTING project and end with a draft pull or merge
+# request (docs/existing-projects.md). The run clones the project, reads it (the onboard step writes its contract from its own CI
+# configuration and tests; the base commit must pass it), implements the issue with the usual review loop, and pushes ONE commit with
+# none of the factory's files in it. The sandbox must be on ("bwrap"): with it off a session would inherit your tokens. A run keeps
+# the values below in its state when it begins; a resume does not read them again.
+#   branch_prefix    the pushed branch is <prefix><issue>-<slug of the title>; never forced: a branch that already exists is a refusal
+#   publish          "draft": push the branch and open a draft request; "branch": push only; "none": leave the branch in the workspace
+#   publish_partial  false: a partial run (its review or tests did not all end well) publishes nothing
+#   holdouts         hidden acceptance scenarios (use_holdouts above is NOT read by a change run); they fit a program driven from a shell
+#   clone_depth      0: the whole history; N: a shallow clone of N commits
+#   max_issues       work items one tracker issue is cut into (max_issues above is NOT read by a change run)
+[change]
+branch_prefix = "factory/"
+publish = "draft"
+publish_partial = true
+holdouts = false
+clone_depth = 0
+max_issues = 3
+
+# The trackers `factory change` reads issues from and opens requests on. The orchestrator alone calls them, from the host and never
+# from a session, with a token from the environment variable named here (or, for GitHub, `gh auth token`); a token is sent only to
+# this host and never follows a redirect. A name must be one the sandbox removes from a session's environment: put TOKEN, SECRET or
+# PASSWORD in it, or the config is refused. A url is https:// (http:// only for a local test server) with no credentials. A host that
+# is neither github.com nor gitlab.com (an enterprise server) is named here too: it is how a remote is recognised as a forge.
+[tracker]
+timeout_s = 30            # one request to a tracker
+max_body_chars = 20000    # of an issue's description; more is cut and the run is told
+max_comments = 10         # comments of an issue that are kept
+max_comment_chars = 4000  # of one comment
+
+[tracker.github]
+url = "https://github.com"
+token_env = ["GITHUB_TOKEN", "GH_TOKEN"]
+gh_cli = true             # without either variable, ask `gh auth token`
+
+[tracker.gitlab]
+url = "https://gitlab.com"
+token_env = ["GITLAB_TOKEN"]
+
+[tracker.jira]            # off until url is set (a Jira Cloud site: https://<name>.atlassian.net)
+url = ""
+email_env = "JIRA_EMAIL"
+token_env = ["JIRA_API_TOKEN"]
+
+# Optional MCP servers per node: node name = path (relative to this file) of an
+# MCP config JSON. Nodes not listed get no MCP servers. See mcp/example.json.
+[mcp]
+# research = "mcp/example.json"
+
+# Per-session spend cap (clamped to what is left of total_budget_usd).
+[node_budget_usd]
+default = 3.0
+research = 3.0
+implement = 4.0
+onboard = 4.0
+review = 4.0
+ship = 1.0
+
+[timeouts_s]
+default = 900
+research = 1200
+implement = 1800
+onboard = 1800
+review = 1200
+
+# `factory new --profile cheap "..."` — a tracer-bullet run to check the
+# plumbing end to end without spending much.
+[profiles.cheap]
+model_all = "claude-haiku-5-5"
+effort_all = "low"
+total_budget_usd = 4.0
+max_issues = 3
+max_attempts_per_issue = 2
+max_review_rounds = 2   # with one round a finding can never become an issue that is fixed: the three real builds of `orders-pg` ended `partial` on it

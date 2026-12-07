@@ -1,0 +1,1 @@
+A `// noinspection` comment on an otherwise clean line: no tool objects, so every stage is green and only the marker scan of the gate catches the added line.

@@ -1,0 +1,1 @@
+Seeds @Suppress("ForbiddenAnnotation", "MagicNumber"): the annotation that suppresses the rule meant to catch annotations.

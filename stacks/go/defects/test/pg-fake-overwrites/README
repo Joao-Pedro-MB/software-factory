@@ -1,0 +1,3 @@
+The in-memory fake replaces a stored event that is added again with other values, where SQLite and Postgres keep the first (`ON CONFLICT DO NOTHING`, `INSERT OR IGNORE`).
+It still counts the duplicate as not new, so the counts agree and only the amounts show it: the check "an event that is stored is never overwritten" of the contract, run against the fake
+(`TestMemstoreHonoursTheStoreContract`). SQLite and Postgres stay green.

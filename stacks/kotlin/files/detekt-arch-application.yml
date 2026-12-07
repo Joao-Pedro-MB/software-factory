@@ -1,0 +1,38 @@
+# The factory's architecture rule for app.application (detekt ForbiddenImport, run by `sh gradle/gate.sh arch` on
+# src/main/kotlin/app/application only). Use cases and the ports they need: no drivers, no I/O, no frameworks, no adapters.
+# It may import app.domain. A stack file.
+# Imports only: the same names written fully qualified without an import are caught by a text scan in gradle/gate.sh.
+config:
+  validation: true
+  warningsAsErrors: true
+
+style:
+  ForbiddenImport:
+    active: true
+    forbiddenImports:
+      - 'java.sql.*'
+      - 'javax.sql.*'
+      - 'java.io.*'
+      - 'java.nio.*'
+      - 'java.net.*'
+      - 'kotlin.io.path.*'
+      - 'org.sqlite.*'
+      - 'org.h2.*'
+      - 'org.postgresql.*'
+      - 'org.mariadb.*'
+      - 'org.hsqldb.*'
+      - 'com.mysql.*'
+      - 'com.zaxxer.*'
+      - 'com.oracle.*'
+      - 'org.jetbrains.exposed.*'
+      - 'okhttp3.*'
+      - 'io.ktor.*'
+      - 'org.apache.http.*'
+      - 'org.apache.hc.*'
+      - 'retrofit2.*'
+      - 'kotlinx.serialization.*'
+      - 'com.fasterxml.*'
+      - 'com.google.gson.*'
+      - 'org.slf4j.*'
+      - 'java.util.logging.*'
+      - 'app.adapters.*'

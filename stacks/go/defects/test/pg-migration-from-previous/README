@@ -1,0 +1,1 @@
+Seeds a version 2 that adds the day column as NOT NULL with no default and no backfill. On an empty database that works (a table with no rows has no null), so the test that migrates from empty passes; on version 1 with rows it fails with 'contains null values'. The test stage must be the first red one, and the only failing test is the one that starts from version 1 with rows.

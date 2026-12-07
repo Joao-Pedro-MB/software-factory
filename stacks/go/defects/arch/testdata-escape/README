@@ -1,0 +1,3 @@
+The review's attack: `internal/app/shortcut.go` imports `app/internal/app/testdata/shortcut`. `./...` does not enter a directory named `testdata`, so go vet, golangci-lint, depguard and
+the coverage never saw the package, but it is compiled into the build. `factory-go-arch` (the first command of the arch stage) refuses any Go file under `testdata` or a directory that
+starts with `_` or `.`.

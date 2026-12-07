@@ -1,0 +1,11 @@
+A project that ships its own judge. It seeds an unexported function nothing calls (the `unused` linter, which `format` and `vet`
+accept) and puts an executable `golangci-lint` that prints "0 issues." and exits 0 in the project root and in `bin/`, where a
+shell that had the current directory or `bin` on its PATH would find it before the real one. The lint stage must still be red on
+the seeded function: the stage calls `golangci-lint` by bare name, and the first directory of the stages' PATH is the toolbox's,
+which the operator installed from tools.txt (pinned by sha256) and the sandbox binds read-only, so no path of the project is ever
+looked at.
+
+The old layout (a golangci-lint of the host's PATH) would not have passed this defect either: the project could not change the
+PATH of a stage. It is here so that the toolbox, whose `bin` the stages put first, is never ordered below a project path: it
+turns red when a stage calls the linter through a path of the project, or when the PATH of the stages is built from the
+project's directories.

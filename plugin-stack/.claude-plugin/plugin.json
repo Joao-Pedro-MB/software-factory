@@ -1,0 +1,8 @@
+{
+  "name": "factory-stack",
+  "version": "0.1.0",
+  "description": "The design-reviewer subagent and the data-intensive skill of software-factory sessions of a build that has a stack",
+  "author": {
+    "name": "software-factory"
+  }
+}

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Run from anywhere: symlink into ~/.local/bin or add this dir to PATH.
+here="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+PYTHONPATH="$here${PYTHONPATH:+:$PYTHONPATH}" exec python3 -P -m factory "$@"

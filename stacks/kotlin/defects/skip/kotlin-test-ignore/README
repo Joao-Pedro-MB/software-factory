@@ -1,0 +1,1 @@
+A failing test annotated with kotlin.test.Ignore: reported as skipped. The scan refuses the added line, and the test stage is red for the skip as well.

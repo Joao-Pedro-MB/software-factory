@@ -1,0 +1,1 @@
+Seeds a function nested five blocks deep (limit 4); the lint stage (NestedBlockDepth) must be the first red one.

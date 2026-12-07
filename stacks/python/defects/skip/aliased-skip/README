@@ -1,0 +1,3 @@
+`from unittest import skip as later`, then `@later(...)` over a failing assertion: the old patterns look for `unittest.skip` and `@skip`, so the alias
+passes the scan. Two layers catch it now: the scan (an import of `skip` from unittest or pytest, aliased or not) and the test stage's own refusal of
+a skipped run. Every stage before `test` is green.

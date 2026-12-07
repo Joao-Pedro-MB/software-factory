@@ -1,0 +1,1 @@
+Seeds a function with cognitive complexity 18 (limit 15) but cyclomatic complexity 10 and nesting depth 3; the lint stage (CognitiveComplexMethod) must be the first red one.

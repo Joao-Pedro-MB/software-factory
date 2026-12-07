@@ -1,0 +1,1 @@
+Seeds a class directly in package app (not Main.kt) and one in another package.

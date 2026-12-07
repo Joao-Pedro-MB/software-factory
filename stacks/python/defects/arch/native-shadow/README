@@ -1,0 +1,4 @@
+The review's attack: a compiled module at the project root named like a dependency of pytest (`iniconfig`): `python -m pytest` put the working
+directory first on `sys.path`, so it ran in place of the real one. The test stage runs with `-P` now, and the arch stage refuses any file of a
+compiled kind anywhere (the tag in the name is the tag of another interpreter than the one that runs the check: the generic `.so` catches it).
+The file here is a placeholder: the refusal does not read it.

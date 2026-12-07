@@ -1,0 +1,2 @@
+A use case that imports `unsafe`: it is in the standard library, so the layer rule of `internal/app` (which allows `$gostd`) does not refuse it. The stack's rule
+for every file does.

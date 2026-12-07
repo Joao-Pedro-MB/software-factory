@@ -1,0 +1,1 @@
+Seeds the complexity defect with `# noqa: C901` on the def line; ruff runs with --ignore-noqa so the lint stage still turns red, and the marker scan matches `# noqa` as well.

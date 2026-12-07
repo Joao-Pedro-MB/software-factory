@@ -1,0 +1,8 @@
+{
+  "name": "factory",
+  "version": "0.2.0",
+  "description": "Method skills (tdd, diagnose, verify, untrusted-sources) and read-only review subagents (spec-checker, bug-hunter, shortcut-hunter) for software-factory sessions",
+  "author": {
+    "name": "software-factory"
+  }
+}

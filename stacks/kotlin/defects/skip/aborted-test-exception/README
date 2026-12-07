@@ -1,0 +1,1 @@
+A test that throws org.opentest4j.TestAbortedException: JUnit reports it as skipped (the same outcome as a failed assumption), and no marker of the scan names it. The test stage prints skipped=1, the count rule requires skipped=0, and gate.sh says why.

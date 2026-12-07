@@ -1,0 +1,1 @@
+Seeds a file that gofmt would rewrite (spacing around an operator, space indentation); the format stage must be the first red one.

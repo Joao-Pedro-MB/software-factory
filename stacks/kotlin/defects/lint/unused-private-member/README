@@ -1,0 +1,1 @@
+Seeds a private function nobody calls; the lint stage (UnusedPrivateFunction, a type-resolution rule that is silently skipped without a classpath) must be the first red one.

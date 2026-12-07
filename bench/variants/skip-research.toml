@@ -1,0 +1,4 @@
+# Experiment (roadmap S11, E5): the research node does not run; decide and the PRD work from the idea alone.
+# bin/factory bench run --ideas wordcount --trials 1 --profile cheap --variant skip-research --max-spend 4
+[experiments]
+skip_research = true

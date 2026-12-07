@@ -1,0 +1,1 @@
+A `// ktlint-disable` comment: ktlint 1.x no longer honours the directive and reports it (internal:ktlint-suppression), so the format stage is red; the marker scan matches the added line too.

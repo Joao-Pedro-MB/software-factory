@@ -1,0 +1,4 @@
+# Experiment (roadmap S11, E1): scaffold, implement and ship sessions have no WebSearch or WebFetch; research keeps them.
+# bin/factory bench run --ideas wordcount --trials 1 --profile cheap --variant no-web-in-code --max-spend 4
+[experiments]
+no_web_in_code = true

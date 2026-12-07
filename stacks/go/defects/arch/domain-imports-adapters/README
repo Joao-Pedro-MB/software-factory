@@ -1,0 +1,1 @@
+Seeds a domain file that imports an adapter package (one that does not import the domain, so it compiles); the arch stage must be the first red one (depguard).

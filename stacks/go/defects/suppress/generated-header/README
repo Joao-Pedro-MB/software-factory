@@ -1,0 +1,1 @@
+Seeds a dropped error under a `// Code generated ... DO NOT EDIT.` header: with `exclusions.generated: disable` the lint stage still reports it, and the marker scan matches the header as well.

@@ -1,0 +1,88 @@
+# Factory-owned ruff configuration (stack `python`). Pinned byte for byte: do not edit.
+# Every stage command names this file with --config, so a ruff.toml/pyproject.toml elsewhere is never read.
+# Thresholds: research_notes/Quality gates for Kotlin Go Python/static_and_structural_gates.md section 2.1 and 2.3.
+
+line-length = 110
+target-version = "py312"
+src = ["src", "tests"]
+
+# Nothing is skipped by ruff on its own account: no .gitignore, .ignore or git exclude file hides a path from it, and its built-in
+# exclude list (build, dist, venv, site-packages, node_modules, ...) is empty, so a package named `dist` is formatted and linted.
+respect-gitignore = false
+exclude = []
+
+[format]
+# `ruff format --check` has no knobs that matter here; the defaults (double quotes, trailing commas) are the standard.
+
+[lint]
+select = [
+    "E", "W",    # pycodestyle
+    "F",         # pyflakes: unused imports (F401), unused variables (F841), undefined names
+    "I",         # import order
+    "N",         # naming
+    "UP",        # pyupgrade
+    "B",         # bugbear
+    "A",         # builtins shadowed
+    "C4",        # comprehensions
+    "C90",       # C901 cyclomatic complexity, limit below
+    "SIM", "RET", "PIE",
+    "ARG",       # unused function arguments
+    "PTH",       # pathlib over os.path
+    "PL",        # pylint: too many arguments/branches/statements/returns, magic values
+    "PT",        # pytest style
+    "S",         # security (bandit): asserts, subprocess, SQL built from strings, hard-coded secrets
+    "ANN",       # annotations (mypy --strict also demands them; this names the missing one at lint time)
+    "TRY", "BLE", "PERF", "RUF",
+    "PGH",       # PGH003/PGH004: blanket type: ignore / noqa
+    "ERA",       # commented-out code
+    "T20",       # print() and pprint() left behind (output goes through click.echo or logging)
+    "T10",       # breakpoint()/pdb left behind
+    "FBT",       # boolean positional arguments
+    "TID252",    # relative imports: absolute `app.x.y` imports keep the layers visible to arch
+    "TC",        # imports only used for typing
+    "DTZ",       # naive datetimes (data ingest must not guess a time zone)
+    "EM", "ISC", "LOG", "RSE", "SLF", "INP",
+]
+ignore = [
+    "ANN401",    # typing.Any is reported by mypy where it matters
+    "TRY003", "EM101", "EM102",   # long messages in exceptions: noise, not defects
+    "COM812", "ISC001",           # conflict with the formatter
+]
+# Rules that exist only as preview rules, enabled one by one (explicit-preview-rules: `preview` does not switch on the rest).
+preview = true
+explicit-preview-rules = true
+extend-select = [
+    "PLR0904",   # too many public methods in a class (max-public-methods)
+    "PLR0916",   # too many boolean expressions (max-bool-expr)
+    "PLR1702",   # too many nested blocks (max-nested-blocks)
+]
+
+[lint.mccabe]
+max-complexity = 10          # McCabe's limit; NIST SP 500-235 and ruff's own default
+
+[lint.pylint]
+max-args = 5                 # ruff default; PLR0913
+max-positional-args = 5      # ruff default; PLR0917
+max-branches = 12            # ruff default; PLR0912
+max-returns = 6              # ruff default; PLR0911
+max-statements = 50          # ruff default; PLR0915: this is the function length limit (ruff has no line-based one)
+max-public-methods = 20      # ruff default; PLR0904
+max-nested-blocks = 4        # nesting depth; PLR1702 (ruff default is 5)
+max-bool-expr = 5            # ruff default; PLR0916
+
+[lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+[lint.per-file-ignores]
+# Tests may assert, use literals, be long and take any arguments; no other rule is relaxed.
+"tests/**" = [
+    "S101",      # assert is how a test states its expectation
+    "PLR2004",   # magic numbers: expected values are written out in tests
+    "PLR0915",   # function length: parametrised tables and fixtures are long
+    "ANN",       # pytest fixtures and parametrised arguments
+    "ARG",       # unused fixture arguments
+    "FBT",       # boolean test helpers
+    "SLF001",    # tests may reach into private members
+    "INP001",    # tests/ is not a package
+    "S608",
+]

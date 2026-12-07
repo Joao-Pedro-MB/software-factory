@@ -1,0 +1,5 @@
+The day an event is filed under is `occurred_at::date`, which is the date in the session's time zone, not in UTC. The server of this stack runs in Asia/Kolkata
+on purpose: an event at 2026-03-01T20:00Z is on 2026-03-02 there. SQLite and the fake cut the ISO text, so only Postgres finds the event on the wrong day. Three kinds of test
+find it: the Postgres run of the contract test (`test_days_are_utc_days_and_ordered_oldest_first[postgres]`), the migration test from an empty database, which uses the server's own
+zone, and the test that sets the session's zone itself (`test_the_day_is_the_utc_day_whatever_the_session_zone`). The gate keeps only the end of the failure list, so the expectation names
+the last two and the wrong day they show (2026-03-02 where 2026-03-01 is right); the contract test's line is what a session reads in its own run. A server in UTC would not show it.

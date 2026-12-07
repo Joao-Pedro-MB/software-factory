@@ -1,0 +1,4 @@
+The adapter lets the driver's own error out of `connect`: with a server that cannot be reached (`PGHOST` names a directory with no socket in it, or a socket nothing answers),
+the program ends in a traceback of `psycopg.OperationalError` and status 1 with no message a person can read, where the port's error (`StoreUnavailableError`) is what the
+entry point turns into one line. Every test that has a database passes, and so do the SQLite ones; only the tests of the program with an unreachable server find it
+(`test_an_unreachable_server_is_one_line_and_status_1`, `test_the_entry_point_prints_no_trace_for_an_unreachable_server`, `test_a_server_that_never_answers_is_given_up_at_the_connect_timeout`).

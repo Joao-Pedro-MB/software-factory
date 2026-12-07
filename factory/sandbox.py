@@ -1,0 +1,587 @@
+"""OS-level sandbox: every process the orchestrator starts for a build runs inside `bwrap`.
+
+The filesystem is read-only except the workspace and a short list of writable paths; denied paths
+are masked with an empty tmpfs (or /dev/null for a file). This module only builds argv and
+policies; callers decide when to wrap. Never log the argv: it names the holdout store.
+"""
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import json
+import ctypes
+import math
+import os
+import platform
+import stat
+import subprocess
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Mapping
+
+from . import safefs
+from .graph import MachineStopped, RunStopped
+from .safefs import MAX_READ, NotRegular, covers as _covers
+
+ROOT = Path(__file__).resolve().parent.parent
+SESSION_ENV_KEEP = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
+MODES = ("off", "bwrap")
+DEFAULT_STATE_DIR = "~/.local/state/software-factory/sandbox"
+_SECRET_WORDS = ("TOKEN", "SECRET", "PASSWORD", "CREDENTIAL")
+_ALWAYS_DROPPED = ("SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_CERT_PATH")
+_REMOVED_KEYS = ("session_writable", "command_writable")
+DNS_DIR = Path("/run/systemd/resolve")
+REAL_CREDENTIALS = Path.home() / ".claude" / ".credentials.json"
+
+
+LOGIN_MARGIN_S = 300   # a session is not started with a stored login that expires within its timeout plus this
+
+
+class LoginExpiring(MachineStopped):
+    """The stored login is expired or would expire while a session runs; see `login_problem`."""
+
+
+class _Sink:
+    def write(self, _: str) -> int:
+        return 0
+
+
+def read_login(real: Path | None = None) -> dict | None:
+    """The top-level JSON object of the credentials file (`real`, default `REAL_CREDENTIALS`), or None when it is
+    missing, not a regular file, larger than `MAX_READ`, not JSON, nested so deeply that the parser gives up or
+    that it cannot be written back (RecursionError), or not an object: the same "unknown" as an unreadable file. At most `MAX_READ + 1` bytes are
+    read, and a FIFO is never waited on. A link is followed (dotfile managers make it one)."""
+    path = REAL_CREDENTIALS if real is None else real
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            data = os.read(fd, MAX_READ + 1)
+        finally:
+            os.close(fd)
+        if len(data) > MAX_READ:
+            return None
+        top = json.loads(data)
+        if isinstance(top, dict):   # exactly what `prepare_session_home` writes: a login that cannot be is unknown too
+            json.dump({"claudeAiOauth": top.get("claudeAiOauth")}, _Sink())
+    except (OSError, ValueError, RecursionError):
+        return None
+    return top if isinstance(top, dict) else None
+
+
+def login_problem(real: Path | None = None, *, within: float,
+                  now: Callable[[], float] | None = None) -> str | None:
+    """None, or a one-line refusal, when the stored login (`claudeAiOauth.expiresAt`, milliseconds since the epoch, in
+    the credentials file `real`) expires within `within` seconds from `now()` or has expired. A session that starts
+    with such a login refreshes it inside its own home, which rotates the refresh token and is then thrown away:
+    every later session and the operator's own CLI are left with a dead one. A missing, unreadable or unparseable
+    file, or no usable `expiresAt`, is not a problem here (the other checks report a missing login). No token value
+    is ever read into the message."""
+    oauth = (read_login(real) or {}).get("claudeAiOauth")
+    exp = oauth.get("expiresAt") if isinstance(oauth, dict) else None
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+        return None
+    try:   # a 400-digit integer is no float: OverflowError (an ArithmeticError), as is NaN's and inf's isfinite below
+        if not math.isfinite(exp):
+            return None
+        left = exp / 1000 - (now or time.time)()
+    except (ArithmeticError, ValueError):
+        return None
+    if left > within:
+        return None
+    mins = round(abs(left) / 60)
+    unit = f"{mins} minute{'' if mins == 1 else 's'}"
+    when = f"expires in {unit}" if left > 0 else f"expired {unit} ago"
+    return (f"the stored Claude login {when}, and a session can run up to {round(within / 60)} minutes: run `claude` "
+            "once outside the factory to refresh it, or set CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`)")
+
+
+@dataclass(frozen=True)
+class Policy:
+    home: Path | None                # private directory bound over the real $HOME; None: an empty tmpfs home
+    home_readable: tuple[Path, ...]  # real paths re-exposed read-only (toolchains, the claude binary, the plugin)
+    deny_read: tuple[Path, ...]      # extra masks, for paths outside $HOME
+    writable: tuple[Path, ...]       # extra read-write binds
+    network: bool
+    ephemeral: bool = False          # workspace and home become tmp-overlays: nothing written survives
+    home_cache: tuple[tuple[Path, str], ...] = ()   # (source in the private home, destination relative to $HOME), read-only
+    git_writable: bool = False       # the workspace's .git stays writable (the orchestrator's own git must write it)
+    session_config: Path | None = None   # a per-session directory the orchestrator owns: its `.claude` and `claude.json` are bound over ~/.claude and ~/.claude.json
+    git_dir: Path | None = None      # an export's `.git`: this directory (the workspace's own), bound read-only over `<cwd>/.git`
+    mask: tuple[Path, ...] = ()      # directories hidden by an empty tmpfs before anything else is mounted: what a bind or
+                                     # an overlay needs below them (the cwd, the export root's writable bind) is mounted over it
+    extra_env: tuple[tuple[str, str], ...] = ()   # variables the orchestrator sets (the release-age cut-off): they win over the caller's
+    toolbox_bin: Path | None = None  # the `bin` of a stack's toolbox: first on PATH, whatever else is there (the toolbox itself is in
+                                     # `home_readable`, so it is bound read-only). The command and session policies of a run that has one
+    overlays: tuple[Path, ...] = ()   # directories mounted at their own paths as a throwaway overlay: the process sees what is in them and
+                                     # writes to a layer of its own, gone with it (the mutation check's shared build cache, one layer per change)
+    bind_over: tuple[tuple[Path, str], ...] = ()   # (a file outside, a path relative to the workspace): that file is bound read-only over the
+                                     # workspace's file of that name, after the workspace is mounted (the mutation check runs a changed copy of one
+                                     # source file this way, and the export itself is never written)
+    binds: tuple[tuple[Path, str], ...] = ()   # (a directory outside, an absolute path inside): bound read-only right after the `/run` tmpfs
+                                     # (a service's socket directory: `services.Running.bind`); a source reached through a link is refused
+    stack_run: bool = False          # a command or a session of a build that has a stack: the operator's own variables that load code or change what a tool
+                                     # runs (`stacks.env_dropped`) are not passed on, with or without a service, and a build without a service gets none of
+                                     # the orchestrator's service variables either. Off: the environment is what it always was
+
+
+KEYCTL_NR = {"x86_64": 250, "aarch64": 219}   # the keyctl syscall number per machine type
+KEYCTL_JOIN_SESSION_KEYRING = 1
+
+
+def preexec(then=None):
+    """A `preexec_fn` for every sandboxed Popen: the child leaves the orchestrator's session keyring for a new, empty
+    anonymous one (`keyctl(KEYCTL_JOIN_SESSION_KEYRING, NULL)`), so nothing a process stores there can be read by a
+    later one. `--unshare-ipc` does not cover keyrings. libc is loaded here, in the parent. RuntimeError when this
+    machine type has no known syscall number (the sandbox then cannot be used); in the child a failed join raises,
+    so the process never starts without it. `then`, if given, runs afterwards in the child."""
+    nr = KEYCTL_NR.get(platform.machine())
+    if nr is None:
+        raise RuntimeError(f"no keyring isolation for machine type {platform.machine()!r}")
+    syscall = ctypes.CDLL(None, use_errno=True).syscall
+
+    def child() -> None:
+        if syscall(nr, KEYCTL_JOIN_SESSION_KEYRING, None) < 0:
+            raise OSError(ctypes.get_errno(), "cannot join a new session keyring")
+        if then is not None:
+            then()
+    return child
+
+
+ADD_KEY_NR = {"x86_64": 248, "aarch64": 217}
+
+
+def seed_keyring():
+    """For `sandbox-check` only: a function that, run in a child before `preexec()`'s, joins a named session keyring of
+    its own and puts a key in it, so that a probe can tell whether the sandboxed process really got an empty one."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    machine = platform.machine()
+
+    def child() -> None:
+        libc.syscall(KEYCTL_NR[machine], KEYCTL_JOIN_SESSION_KEYRING, b"factory-sandbox-check")
+        libc.syscall(ADD_KEY_NR[machine], b"user", b"factory-sandbox-check", b"seed", 4, -3)
+    return child
+
+
+YAMA_PTRACE_SCOPE = Path("/proc/sys/kernel/yama/ptrace_scope")
+
+
+def ptrace_scope_problem(path: Path = YAMA_PTRACE_SCOPE) -> str | None:
+    """None when the kernel stops a process from attaching to one that is not its descendant (`ptrace_scope` is 1 or
+    more), otherwise why not. Without it a tool process a session starts can ptrace the session's own process (or
+    read `/proc/<pid>/mem`, `pidfd_getfd` its output) and replace the result it prints. A missing file (no Yama)
+    counts as a problem."""
+    try:
+        scope = int(path.read_text().strip())
+    except (OSError, ValueError):
+        return "kernel.yama.ptrace_scope cannot be read (no Yama)"
+    return None if scope >= 1 else f"kernel.yama.ptrace_scope is {scope}"
+
+
+def _existing(paths) -> list[Path]:
+    # a path that does not exist cannot be a bwrap mount point; skip it
+    return [p for p in dict.fromkeys(q.resolve() for q in paths) if p.exists()]
+
+
+def _no_symlinks(*paths: Path) -> None:
+    """A bind source or destination must not pass through a symlink: the agent may have planted it, and bwrap
+    would bind whatever it points at. The message names no path (the target can be outside the workspace)."""
+    for p in paths:
+        if p.resolve() != Path(os.path.abspath(p)):
+            raise ValueError("writable path is reached through a symlink")
+
+
+def wrap(cmd: list[str], *, cwd: Path, policy: Policy, extra_writable: tuple[Path, ...] = ()) -> list[str]:
+    _no_symlinks(cwd, *policy.writable, *extra_writable, *([policy.session_config] if policy.session_config else []),
+                 *([policy.git_dir] if policy.git_dir else []))
+    cwd = cwd.resolve()
+    real_home = Path.home().resolve()
+    home = None
+    if policy.home is not None:
+        policy.home.mkdir(parents=True, exist_ok=True, mode=0o700)
+        home = policy.home.resolve()
+    deny = _existing(policy.deny_read)
+    writable = _existing((*policy.writable, *extra_writable))
+    if home is not None and _covers(cwd, home):
+        raise ValueError(f"the private home {home} is inside the workspace {cwd}")
+    for d in deny:
+        if _covers(d, cwd):
+            raise ValueError(f"deny_read path {d} covers the workspace {cwd}")
+        if home is not None and _covers(d, home):
+            raise ValueError(f"deny_read path {d} covers the private home {home}")
+        for w in writable:
+            if _covers(d, w):
+                raise ValueError(f"deny_read path {d} covers the writable path {w}")
+    for r in policy.home_readable:
+        if home is not None and _covers(r.expanduser().resolve(), home):
+            raise ValueError(f"home_readable path {r} covers the private home {home}")
+    if policy.toolbox_bin is not None:   # no fallback to a tool of the same name that the host happens to have
+        if not policy.toolbox_bin.is_dir():
+            raise ValueError("the stack's toolbox is missing: install it with `bin/factory stacks install <stack>`")
+        if any(_covers(d, policy.toolbox_bin.resolve()) for d in deny):
+            raise ValueError("a deny_read path covers the stack's toolbox")
+
+    argv = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+            "--tmpfs", "/tmp", "--tmpfs", "/run"]   # /run holds docker.sock and the user's session sockets
+    for src, dest in policy.binds:   # after the /run tmpfs, so that a destination below it survives
+        _no_symlinks(src)
+        if not os.path.isabs(dest) or not src.is_dir():
+            raise ValueError("a bind must be a directory bound at an absolute path")
+        argv += ["--ro-bind", str(src), dest]
+    if policy.network and DNS_DIR.exists():
+        argv += ["--ro-bind", str(DNS_DIR), str(DNS_DIR)]
+    for m in _existing(policy.mask):   # not where the home mount, /tmp or /run already hide it; everything bound later is layered over it
+        if m.is_dir() and not any(_covers(h, m) for h in (real_home, Path("/tmp"), Path("/run"))):
+            argv += ["--tmpfs", str(m)]
+    if home is None:
+        argv += ["--tmpfs", str(real_home)]   # an empty home that vanishes
+    elif policy.ephemeral:
+        argv += ["--overlay-src", str(home), "--tmp-overlay", str(real_home)]
+    else:
+        argv += ["--bind", str(home), str(real_home)]
+    if policy.session_config is not None:   # after the home, so they cover whatever the private home holds at these names
+        cfg = policy.session_config.resolve()
+        argv += ["--bind", str(cfg / ".claude"), str(real_home / ".claude"),
+                 "--bind", str(cfg / "claude.json"), str(real_home / ".claude.json")]
+    for src, rel in policy.home_cache:   # a session-filled cache, readable but never writable; it must really live in the home
+        s, depth = src.resolve(), len(Path(rel).parts)
+        if s.exists() and len(src.parents) >= depth and _covers(src.parents[depth - 1].resolve(), s):
+            argv += ["--ro-bind", str(s), str(real_home / rel)]
+    for p in dict.fromkeys(policy.home_readable):   # destination keeps the path as written; source follows links
+        if p.exists():
+            argv += ["--ro-bind", str(p.resolve()), os.path.abspath(p)]
+    outer = [p for p in writable if not _covers(cwd, p)]
+    inner = [p for p in writable if _covers(cwd, p)]
+    for p in outer:   # after /tmp and the home, so a writable path under either survives
+        argv += ["--bind", str(p), str(p)]
+    for p in policy.overlays:   # likewise: read what is there, write nothing that outlives the process
+        d = p.resolve()
+        argv += ["--overlay-src", str(d), "--tmp-overlay", str(d)]
+    git_dir = policy.git_dir.resolve() if policy.git_dir is not None and policy.git_dir.exists() else None
+    if policy.ephemeral:
+        argv += ["--overlay-src", str(cwd), "--tmp-overlay", str(cwd)]
+        if git_dir is not None:   # after the overlay: the export's empty `.git` becomes the workspace's, read-only
+            argv += ["--ro-bind", str(git_dir), str(cwd / ".git")]
+    else:
+        argv += ["--bind", str(cwd), str(cwd)]
+        if git_dir is not None:
+            argv += ["--ro-bind", str(git_dir), str(cwd / ".git")]
+        elif (cwd / ".git").exists() and not policy.git_writable:   # agent code must not plant hooks or core.fsmonitor for the orchestrator's git
+            argv += ["--ro-bind", str(cwd / ".git"), str(cwd / ".git")]
+        elif policy.git_writable:   # the orchestrator's git: hooks and config are what the operator's own later git would run
+            for sub in ("hooks", "config"):
+                g = cwd / ".git" / sub
+                if g.exists() and not g.is_symlink():
+                    argv += ["--ro-bind", str(g), str(g)]
+    for src, rel in policy.bind_over:   # after the workspace mount, so that it is the overlay's file that is covered
+        target = cwd / rel
+        _no_symlinks(target, src)
+        if not stat.S_ISREG(os.lstat(target).st_mode):
+            raise ValueError("a bind_over target must be a regular file of the workspace")
+        argv += ["--ro-bind", str(src), str(target)]
+    for p in inner:   # a writable path inside the workspace must come after the workspace mount
+        argv += ["--bind", str(p), str(p)]
+    for p in deny:               # last, so a denied path nested in a writable one is still hidden
+        if _covers(real_home, p):   # the home mount already hides it; masking would break once the agent replaced its parent
+            continue
+        argv += ["--tmpfs", str(p)] if p.is_dir() else ["--ro-bind", "/dev/null", str(p)]
+    if not policy.network:
+        argv.append("--unshare-net")
+    return argv + ["--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try", "--die-with-parent", "--chdir", str(cwd), "--", *cmd]
+
+
+SERVICE_ENV_PREFIXES = ("PG", "DATABASE_URL", "JDBC_DATABASE_URL", "FACTORY_SERVICES", "FACTORY_PG_TIMEZONE")   # what the orchestrator sets for a service (`stacks.ENV_REFUSED_PREFIXES` too)
+
+
+def service_free(env: dict[str, str], extra: Mapping[str, str] | None) -> dict[str, str]:
+    """`env` without the operator's own `PG*`, `DATABASE_URL`, `JDBC_DATABASE_URL` and `FACTORY_SERVICES`, when `extra` is a service's variables
+    (it holds `FACTORY_SERVICES`; a stack cannot set that name): the service is what the build's commands reach, and a `PGTZ` or a `PGSERVICE`
+    of the operator's shell would change the engine's answers. `env` itself, unchanged, for any other `extra`: a build without a service has
+    the environment it always had."""
+    if not extra or "FACTORY_SERVICES" not in extra:
+        return env
+    return {k: v for k, v in env.items() if not k.startswith(SERVICE_ENV_PREFIXES)}
+
+
+def scrub_env(env: dict[str, str], *, keep: tuple[str, ...] = ()) -> dict[str, str]:
+    def secret(name: str) -> bool:
+        n = name.upper()
+        return (name in _ALWAYS_DROPPED or n.startswith("AWS_") or n.startswith("DOCKER_") or n.endswith("_KEY")
+                or any(w in n for w in _SECRET_WORDS))
+    return {k: v for k, v in env.items() if k in keep or not secret(k)}
+
+
+def env(policy: Policy, base: dict[str, str], *, keep: tuple[str, ...] = ()) -> dict[str, str]:
+    """The environment for a sandboxed process: secrets scrubbed, PATH without entries under the real home
+    that the process could not trust (anything the agent can write), user site and global git config off."""
+    out = scrub_env(base, keep=keep)
+    if policy.binds:   # a service's socket directory is bound: the operator's own PG* variables are not the build's to have
+        out = service_free(out, {"FACTORY_SERVICES": ""})
+    if policy.stack_run:   # a stack build is judged by what the stack says, not by the operator's shell
+        from . import stacks   # (stacks imports services, which imports this module)
+        out = {k: v for k, v in out.items() if not stacks.env_dropped(k)}
+        if not policy.binds:
+            out = {k: v for k, v in out.items() if k not in ("FACTORY_SERVICES", "FACTORY_PG_TIMEZONE")}
+    if "PATH" in out:
+        real = Path.home().resolve()
+        trusted = [r.expanduser().resolve() for r in policy.home_readable]
+
+        def ok(entry: str) -> bool:
+            if not entry or not os.path.isabs(entry):   # "" and "." mean the workspace: agent-writable
+                return False
+            p = Path(os.path.abspath(entry))
+            q = p.resolve()
+            if not (_covers(real, p) or _covers(real, q)):
+                return True
+            return any(_covers(t, p) or _covers(t, q) for t in trusted)
+        out["PATH"] = ":".join(e for e in out["PATH"].split(":") if ok(e))
+    if policy.toolbox_bin is not None:   # first, whatever the environment or the project says: nothing it holds can get ahead of it
+        first = str(policy.toolbox_bin)
+        out["PATH"] = ":".join([first, *(e for e in out.get("PATH", "").split(":") if e and e != first)])
+    out.update(PYTHONNOUSERSITE="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null")
+    out.update((k, v) for k, v in policy.extra_env if not k.startswith("DOCKER_"))   # last: nothing in the caller's environment loosens it, and no stack's `env` brings Docker back
+    return out
+
+
+def available() -> str | None:
+    """None when bwrap works here (including tmp-overlay) and a process can get a private session keyring,
+    otherwise why not."""
+    try:
+        pre = preexec()
+    except RuntimeError as e:
+        return str(e)
+    try:
+        with tempfile.TemporaryDirectory(prefix="bwrap-probe-") as src, \
+             tempfile.TemporaryDirectory(prefix="bwrap-probe-") as dst:
+            r = subprocess.run(["bwrap", "--ro-bind", "/", "/", "--unshare-net", "--unshare-pid",
+                                "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try", "--overlay-src", src, "--tmp-overlay", dst, "true"],
+                               capture_output=True, text=True, timeout=20, preexec_fn=pre)
+    except FileNotFoundError:
+        return "bwrap not found on PATH"
+    except subprocess.TimeoutExpired:
+        return "bwrap timed out"
+    except subprocess.SubprocessError:
+        return "a private session keyring cannot be created here (keyctl is not permitted)"
+    return None if r.returncode == 0 else (r.stderr.strip()[-300:] or f"bwrap exited {r.returncode}")
+
+
+def _paths(raw: object, key: str) -> list[Path]:
+    if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
+        raise ValueError(f"{key} must be a list of paths")
+    return [Path(x).expanduser() for x in raw]
+
+
+def bench_path(cfg: dict) -> Path:
+    """The bench directory (`bench_dir`; relative to the factory's own directory): the owner's ideas and grading scenarios."""
+    return (ROOT / Path(cfg.get("bench_dir", "bench")).expanduser()).resolve()
+
+
+def policies(cfg: dict, ws: Path) -> tuple[Policy | None, Policy | None]:
+    """(session, command) policies from the config; (None, None) when the sandbox is off."""
+    sb = cfg.get("sandbox") or {}
+    mode = sb.get("mode", "off")
+    if mode not in MODES:
+        raise ValueError(f"mode must be one of: {', '.join(MODES)} (got {mode!r})")
+    if mode == "off":
+        return None, None
+    if old := [k for k in _REMOVED_KEYS if k in sb]:
+        raise ValueError(f"{', '.join(old)} no longer exist: a build now gets a private home; "
+                         "use home_readable (read-only) or extra_writable")
+    state_dir = Path(sb.get("state_dir", DEFAULT_STATE_DIR)).expanduser()
+    home = state_dir / ws.name / "home"
+    readable = _paths(sb.get("home_readable", []), "home_readable") + [ROOT / "plugin", ROOT / "mcp"]   # `plugin-stack/` only for a run that has a stack: `cli.Ctx.session_sandbox`
+    if cfg.get("plugin_dir"):   # a bench variant's plugin (variants.py has checked the directory)
+        readable.append(Path(cfg["plugin_dir"]))
+    deny = _paths(sb.get("deny_read", []), "deny_read")
+    if hd := cfg.get("holdout_dir"):   # always denied, even when use_holdouts is off
+        deny.append(Path(hd).expanduser().resolve())
+    deny.append(bench_path(cfg))   # the owner's grading scenarios: as secret as the holdouts, whatever the run is
+    writable = _paths(sb.get("extra_writable", []), "extra_writable")
+    cache = []
+    if not isinstance(sb.get("command_cache", []), list):
+        raise ValueError("command_cache must be a list of relative paths")
+    for rel in sb.get("command_cache", []):
+        if not isinstance(rel, str) or not rel or Path(rel).is_absolute() or ".." in Path(rel).parts:
+            raise ValueError(f"command_cache entries must be relative paths inside the home without '..' (got {rel!r})")
+        cache.append((home / rel, rel))
+    mask = (state_dir,)   # every build's run directory, homes, exports and setup home (this build's and any other's): wherever state_dir is
+    return (Policy(home, tuple(readable), tuple(deny), tuple(writable), True, mask=mask),
+            Policy(None, tuple(readable), tuple(deny), tuple(writable), bool(sb.get("command_network", False)),
+                   home_cache=tuple(cache), mask=mask))
+
+
+def git_policy(command: Policy) -> Policy:
+    """The policy the orchestrator's own git runs under: the command policy, with a writable `.git`, no network
+    and an empty home. Whatever git can be tricked into executing then has no more power than the agent has."""
+    return dataclasses.replace(command, git_writable=True, network=False, home=None, home_cache=(), session_config=None)
+
+
+def _state_root(cfg: dict, ws: Path) -> Path:
+    return Path((cfg.get("sandbox") or {}).get("state_dir", DEFAULT_STATE_DIR)).expanduser() / ws.name
+
+
+def export_root(cfg: dict, ws: Path) -> Path:
+    """Where the exports of a build's trees live: under state_dir with the sandbox on (no sandbox sees it), a
+    directory of the system's temporary directory with it off."""
+    if (cfg.get("sandbox") or {}).get("mode", "off") == "bwrap":
+        return _state_root(cfg, ws) / "export"
+    key = hashlib.sha256(os.fsencode(os.path.abspath(ws.resolve()))).hexdigest()[:16]   # not the basename: builds that share one must not share exports
+    return Path(tempfile.gettempdir()) / f"factory-export-{key}"
+
+
+def setup_home(cfg: dict, ws: Path) -> Path:
+    """Where the home of a `setup_cmd` run is made (`export.prepared`: empty before the run, deleted after it, wiped
+    whenever it is found: a killed run or the persistent home of an earlier version leave nothing that is used)."""
+    return _state_root(cfg, ws) / "setup-home"
+
+
+def setup_policy(command: Policy) -> Policy:
+    """The command policy for a build's `setup_cmd`: with network. Its home is the caller's (a fresh one per run)."""
+    return dataclasses.replace(command, network=True)
+
+
+def run_dir(cfg: dict, ws: Path) -> Path:
+    """Where the orchestrator keeps state.json, the lock and the logs: under state_dir when sandboxed (no
+    sandboxed process can see it), otherwise in the workspace as before."""
+    sb = cfg.get("sandbox") or {}
+    if sb.get("mode", "off") != "bwrap":
+        return ws / ".factory"
+    return Path(sb.get("state_dir", DEFAULT_STATE_DIR)).expanduser() / ws.name / "run"
+
+
+def wipe_home(home: Path) -> None:
+    """Delete everything in a private home (a new build starts from nothing)."""
+    safefs.remove_tree(home)
+
+
+CONFIG_PREFIX = "claude-cfg-"
+
+
+def clear_session_home(config: Path) -> None:
+    """Remove a session's config directory (its login copy and transcripts) by its own path. Nothing inside the
+    private home is touched: the agent can have replaced anything in there with a link to the operator's files."""
+    safefs.remove_tree(config)
+
+
+def clear_mount_parents(home: Path, policy: Policy, cwd: Path | None) -> None:
+    """A session can replace a directory inside its private home with a file or a link; bwrap then cannot create
+    the mount points below it ("Can't mkdir parents"). Remove every non-directory on the way to each mount
+    destination under the real home (the workspace, readable paths, caches, writable paths). Each entry is
+    inspected and removed as itself, never through a link."""
+    homes = [Path.home().resolve(), Path.home()]
+    dests: list[tuple[Path, bool]] = [] if cwd is None else [(cwd.resolve(), True)]
+    dests += [(Path(os.path.abspath(p)), p.is_dir()) for p in (*policy.home_readable, *policy.writable)]
+    dests += [(homes[0] / rel, True) for _, rel in policy.home_cache]
+    for dest, is_dir in dests:
+        base = next((h for h in homes if _covers(h, dest) and dest != h), None)
+        if base is None:
+            continue
+        parts = dest.relative_to(base).parts
+        for i in range(len(parts)):
+            if i == len(parts) - 1 and not is_dir:
+                break
+            try:
+                st = safefs.lstat(home, Path(*parts[:i + 1]))
+                if st is None:
+                    break
+                if not stat.S_ISDIR(st.st_mode):
+                    safefs.remove(home, Path(*parts[:i + 1]))
+                    break
+            except OSError:
+                break
+
+
+# Sources Claude Code loads from a directory and its ancestors (`AGENTS.md` when it finds no `CLAUDE.md`).
+INSTRUCTION_NAMES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".mcp.json")
+
+
+def clear_instruction_files(home: Path, cwd: Path | None) -> None:
+    """A session can write `CLAUDE.md` and friends into its private home, or into a directory above its workspace
+    (which is a directory of the private home too); the next session, which may be a less confined one, must not
+    inherit them. Removed, each by its own name and never through a link, from the home's root and from every
+    ancestor of the workspace as it appears inside the home. The root's `.claude` is the mount point the
+    orchestrator manages (what is in it is hidden by the bind); a `.claude` in an ancestor is removed."""
+    places: list[Path] = [Path()]
+    if cwd is not None:
+        for base in (Path.home().resolve(), Path.home()):
+            if safefs.covers(base, cwd.resolve()) and cwd.resolve() != base:
+                parts = cwd.resolve().relative_to(base).parts
+                places += [Path(*parts[:i]) for i in range(1, len(parts))]
+                break
+    for place in places:
+        for name in (*INSTRUCTION_NAMES, *(() if place == Path() else (".claude",))):
+            safefs.remove(home, place / name)
+
+
+def _ensure_mount_points(home: Path) -> None:
+    """`~/.claude` must be a real directory and `~/.claude.json` a regular file in the private home, so that the
+    session's own copies can be bound over them. A link or anything else there is unlinked as itself (it may point
+    at the operator's real files); what a directory or file holds is hidden by the bind and never touched."""
+    st = safefs.lstat(home, ".claude")
+    if st is not None and not stat.S_ISDIR(st.st_mode):
+        safefs.remove(home, ".claude")
+        st = None
+    if st is None:
+        safefs.ensure_dir(home, ".claude")
+    st = safefs.lstat(home, ".claude.json")
+    if st is not None and not stat.S_ISREG(st.st_mode):
+        safefs.remove(home, ".claude.json")
+        st = None
+    if st is None:
+        safefs.write(home, ".claude.json", b"")
+
+
+def require_login(env: dict, real: Path | None = None, *, valid_for: float,
+                  now: Callable[[], float] | None = None) -> None:
+    """`LoginExpiring` unless a session started now with the environment `env` would have a login that outlasts
+    `valid_for` seconds: a token in the environment never needs the stored login, so it is not looked at. The one
+    check `prepare_session_home` makes before it builds anything, also made by a node before it counts an attempt."""
+    if not any(k in env for k in SESSION_ENV_KEEP) and (problem := login_problem(real, within=valid_for, now=now)):
+        raise LoginExpiring(problem)
+
+
+def prepare_session_home(home: Path, env: dict, real: Path | None = None, *,
+                         policy: Policy | None = None, cwd: Path | None = None, valid_for: float = 0.0,
+                         now: Callable[[], float] | None = None) -> Path:
+    """A fresh per-session config directory the orchestrator owns, next to the private home (`<home.parent>`):
+    `.claude/` holding a copy of only the `claudeAiOauth` login (never `mcpOAuth` or anything else) from `real`
+    unless the environment carries a token, and an empty `claude.json`. `wrap` binds them over the home's
+    `.claude` and `.claude.json`; they are removed by their own path afterwards (`clear_session_home`).
+    The private home itself only gets its mount points made real, and with `policy` the parents of its other
+    mount points made real directories again. Returns the config directory. With no token in the environment and a
+    stored login that expires within `valid_for` seconds (or has), `LoginExpiring` is raised before anything is
+    made: such a session would refresh the copy and lose the rotated token. `real` defaults to `REAL_CREDENTIALS`."""
+    real = REAL_CREDENTIALS if real is None else real
+    require_login(env, real, valid_for=valid_for, now=now)
+    home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for name, _ in safefs.listdir(home.parent):   # a crashed run's leftovers (they hold a login copy)
+        if name.startswith(CONFIG_PREFIX):
+            safefs.remove(home.parent, name)
+    if policy is not None:
+        clear_mount_parents(home, policy, cwd)
+    clear_instruction_files(home, cwd)
+    _ensure_mount_points(home)
+    if any(k in env for k in SESSION_ENV_KEEP):
+        creds = None
+    else:
+        creds = (read_login(real) or {}).get("claudeAiOauth")
+        if not creds:
+            raise ValueError(f"no Claude login found: log in with `claude`, or set one of {', '.join(SESSION_ENV_KEEP)}")
+    config = Path(tempfile.mkdtemp(prefix=CONFIG_PREFIX, dir=home.parent))
+    try:
+        d = config / ".claude"
+        d.mkdir(mode=0o700)
+        d.chmod(0o700)
+        fd = os.open(config / "claude.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(fd)
+        if creds is not None:
+            fd = os.open(d / ".credentials.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump({"claudeAiOauth": creds}, f)
+    except BaseException:
+        clear_session_home(config)
+        raise
+    return config

@@ -1,0 +1,2 @@
+stage: setup
+contains: settings.gradle.kts may only hold

@@ -1,0 +1,1 @@
+A deliberate non-defect: a test that creates a database of its own (the role app may CREATE DATABASE), runs the adapter on it and drops it. The gate must stay green: it proves CREATEDB works inside the sandbox and that the reset between stages tolerates it.

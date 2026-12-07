@@ -1,0 +1,1 @@
+Seeds an extra/build.gradle.kts that no settings file includes (Gradle never reads it, no other tool does either): the arch stage's layout check rejects a second Gradle script.

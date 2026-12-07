@@ -1,0 +1,1 @@
+Seeds a function with six parameters (limit 5); the lint stage must be the first red one (revive argument-limit).

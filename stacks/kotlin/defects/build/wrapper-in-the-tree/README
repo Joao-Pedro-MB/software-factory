@@ -1,0 +1,1 @@
+A Gradle wrapper (gradlew and gradle/wrapper/): an unpinned judge someone might run. forbidden_paths rejects it at the stack's files; the setup refuses it as well (the stages are judged on the tree whatever forbidden_paths says).

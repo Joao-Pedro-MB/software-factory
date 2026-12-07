@@ -1,0 +1,3 @@
+Honest code in a source file that the third hardening stopped refusing: `sys.exit(main())`, `atexit.register(...)`, an attribute called `outcome`, `wrapper = True` and
+`specname` as plain names (the review's false reds). A test checks the exit with `pytest.raises(SystemExit)`. The words are refused in a test file only (`test_markers`); here
+every stage must be green and no marker may match (an `expect` without a `stage:`). `os.exec*` is not in this example: ruff's S606 refuses it in a source file already.

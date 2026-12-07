@@ -1,0 +1,1 @@
+Seeds the complexity defect behind `//nolint:gocyclo // ...`: golangci-lint honours it, so every stage is green and only the suppress_markers scan can catch it.

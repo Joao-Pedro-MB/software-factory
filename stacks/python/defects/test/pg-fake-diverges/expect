@@ -1,0 +1,3 @@
+stage: test
+contains: test_totals_are_grouped_and_ordered_by_kind[memory]
+contains: total_cents=30) != KindTotal(kind=<EventKind.PURCHASE: 'purchase'>, count=2, total_cents=350)

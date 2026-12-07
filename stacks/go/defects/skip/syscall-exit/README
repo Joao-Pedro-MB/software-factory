@@ -1,0 +1,3 @@
+A failing test that ends the test binary with `syscall.Exit(0)`: no `TestMain`, no `os.Exit`, so the `testing` package's guard never sees it, `go test` exits
+0 and the failure is never printed. The pinned linter refuses `syscall.Exit` (forbidigo, by name, with type information), `syscall` in a test file
+(depguard) and the skip_markers scan matches `syscall.Exit`. It is the reviewer's go_syscall_exit.sh.

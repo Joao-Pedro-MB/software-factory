@@ -1,0 +1,1 @@
+Seeds an init.gradle.kts and a gradle/init.d script of the project's own. forbidden_paths rejects them at the stack's files, and the setup refuses them as well (gradle/check_build.py: init scripts and gradle/ files that are not the factory's), so the first red stage is setup.

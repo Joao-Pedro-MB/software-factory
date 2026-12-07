@@ -1,0 +1,4 @@
+stage: setup
+contains: there is no Gradle wrapper
+forbidden: gradlew
+forbidden: gradle/wrapper/gradle-wrapper.properties

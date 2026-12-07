@@ -1,0 +1,1 @@
+The attempt removes `test_naive_timestamp_is_rejected` (committed by issue 001) and its issue says `revises: [002]`: the planner allowed it to change the tests of issue 002, not of 001. The check of the frozen tests must refuse it (`frozen_tests`).

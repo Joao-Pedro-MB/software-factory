@@ -1,0 +1,2 @@
+stack = "go"
+services = ["postgres"]

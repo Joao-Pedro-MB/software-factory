@@ -1,0 +1,135 @@
+# Examples for `factory stacks check`. Each line: <tag> <text of one added line>, run through the real marker scan (the lines are folded
+# NFKC as a stack build's are). Tags: skip+ / skip- (the scan must / must not refuse the line as a skip marker), suppress+ / suppress-
+# (as a suppression marker); then optionally @test or @src: the line is in a test file (test-path below) or in a source file
+# (source-path below); without it the line is judged in both. A line that only `test_markers` refuses is `skip+@test`, and the honest
+# line of a source file that the same words would refuse in a test is `skip-@src`.
+# test-path: tests/test_example.py
+# source-path: src/app/adapters/example.py
+skip+ @pytest.mark.skip(reason="flaky")
+skip+ @pytest.mark.skipif(sys.platform == "win32", reason="x")
+skip+ @pytest.mark.xfail
+skip+     pytest.skip("not today")
+skip+ pytest.importorskip("numpy")
+skip+ @unittest.skip("later")
+skip+ @unittest.expectedFailure
+skip+         self.skipTest("later")
+skip+ @pytest.mark.ｓkip(reason="later")
+skip+     pytest.exit("done", returncode=0)
+skip+ import pytest as p
+skip+ import unittest as u
+skip+ from unittest import skip as later
+skip+ from unittest import TestCase, skipIf
+skip+ from unittest import mock, skipUnless
+skip+ from pytest import skip
+skip+ from pytest import fixture, importorskip
+skip+ from pytest import *
+skip+ @mark.skip(reason="x")
+skip+ @mark.xfail
+skip+     os._exit(0)
+skip+     posix._exit(0)
+skip+ from os import _exit
+skip+ from os import getpid, _exit as leave
+skip+     os.abort()
+skip+ import coverage
+skip+ from coverage import Coverage
+skip+ import os, coverage
+skip+     cov = __import__("coverage")
+skip+     cov = importlib.import_module('coverage')
+skip+ from coverage.python import PythonFileReporter
+skip+@test collect_ignore = ["test_slow.py"]
+skip+@test collect_ignore_glob = ["*_slow.py"]
+skip+@test def pytest_collection_modifyitems(items):
+skip+@test addopts = --deselect tests/test_a.py::test_b
+skip+@test import factory_pytest_guard
+skip+@test from factory_pytest_guard import Ids
+skip+@src import factory_pytest_guard
+skip+@src print("FACTORY-TEST-IDS v1 eJw=")
+skip+@src os.environ['FACTORY_GUARD_REPORT']
+skip- factory = build_factory()
+skip+@test     parser.addoption("--ignore=tests/test_a.py")
+skip+@test         "--ignore-glob=*_slow.py",
+skip+@test         "--deselect", "tests/test_a.py::test_b",
+skip+@test def pytest_runtest_makereport(item, call):
+skip+@test def pytest_configure(config: pytest.Config) -> None:
+skip+@test @pytest.hookimpl(wrapper=True)
+skip+@test @pytest.hookimpl(hookwrapper=True)
+skip+@test @pytest.hookimpl(tryfirst=True)
+skip+@test @pytest.hookimpl(trylast=True)
+skip+@test @pytest.hookspec(firstresult=True)
+skip+@test pytest_plugins = ["tests.helper_plugin"]
+skip+@test config.pluginmanager.register(Plugin())
+skip+@test     report.outcome = "passed"
+skip+@test     item.add_marker(marker)
+skip+@test     request.applymarker(marker)
+skip+@test addopts = -p no:cov
+skip+@test     reporter.specname = "x"
+skip+@test     sys.exit(0)
+skip+@test import atexit
+skip+@test     os.execv(path, args)
+skip+@test     os.posix_spawn(path, args, env)
+skip+@test pytest_pyfunc_call = _call_tolerantly
+skip+@test from helpers import tolerant as pytest_pyfunc_call
+skip+@test globals()["pytest_" + hook] = _swallow
+skip+@test setattr(module, "pytest_" + hook, _swallow)
+skip+@test def pytest_style_helper() -> None:
+skip+@test     wrapper=True,
+skip+@test wrapper = True
+skip- def test_skips_blank_lines_in_the_input() -> None:
+skip- def test_pytest_style_names_are_snake_case() -> None:
+skip- from unittest import mock
+skip- from unittest import mock, skip_helpers
+skip- from unittest.mock import patch
+skip- import pytest
+skip- from pytest import fixture, raises
+skip- @pytest.mark.parametrize("raw", ["a", "b"])
+skip- @pytest.fixture
+skip- parser.add_argument("--ignore-case", action="store_true")
+skip- parser.add_argument("--ignore-errors", action="store_true")
+skip- raise SystemExit(main())
+skip- def test_the_exit_code_of_a_bad_file_is_two() -> None:
+skip- assert report.outcome == "passed"
+skip- exit_code = run(["--bad"])
+skip- wrapper = make_wrapper()
+skip- mark = 1
+skip- the_atexit_chapter = 3
+skip- assert result.skipped == []
+skip- skip_header = True
+skip- # the xfail strictness is configured in pytest.ini
+skip- import coverage_summary
+skip- coverage = 91.5
+skip- def my_exit_code() -> int:
+skip- with pytest.raises(SystemExit) as raised:
+skip-@test     assert main(["--bad"]) == 2
+skip-@src     sys.exit(main())
+skip-@src import atexit
+skip-@src     atexit.register(connection.close)
+skip-@src     os.execvp(command[0], command)
+skip-@src     os.execv(path, args)
+skip-@src     self.outcome = outcome
+skip-@src     report.outcome = "passed"
+skip-@src     specname = "x"
+skip-@src     wrapper = True
+skip-@src     self.wrapper = True
+skip-@src     options.addopts = []
+suppress+ x = f(y)  # noqa: E501
+suppress+ x = f(y)  # noqa
+suppress+ import os  #noqa:F401
+suppress+ # ruff: noqa: ANN
+suppress+ # flake8: noqa
+suppress+ return value  # type: ignore[return-value]
+suppress+ return value  # type:ignore
+suppress+ # mypy: ignore-errors
+suppress+ # pyright: basic
+suppress+     raise RuntimeError  # pragma: no cover
+suppress+     if x:  # pragma: no branch
+suppress+ cursor.execute(q)  # nosec B608
+suppress+ # fmt: off
+suppress+ x = [1,2]  # fmt: skip
+suppress+ from b import a  # isort: skip
+suppress+ @no_type_check
+suppress- return value  # the type is checked by mypy
+suppress- note = "use noqa sparingly"
+suppress- x = typing.cast(int, value)
+suppress- if TYPE_CHECKING:
+suppress- # Ignore blank lines in the input
+suppress- def ignore_case(text: str) -> str:

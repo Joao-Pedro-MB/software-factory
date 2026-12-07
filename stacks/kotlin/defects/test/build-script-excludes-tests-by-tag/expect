@@ -1,0 +1,3 @@
+stage: setup
+contains: build.gradle.kts may only declare plugins, dependencies, the toolchain and the main class
+marker: skip

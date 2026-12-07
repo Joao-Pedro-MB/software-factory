@@ -1,0 +1,1 @@
+Seeds nested loops and ifs: cyclomatic complexity 7 but cognitive complexity 16 (limit 15); the lint stage must be the first red one (gocognit).

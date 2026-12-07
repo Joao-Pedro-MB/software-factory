@@ -1,0 +1,3 @@
+A Python module at the root of the project (`logic.py`), outside `src/app/` and `tests/`. Format, lint, types and the test stage look only at those two
+directories, so code there would run when imported and none of them would judge it (the reviewer's py_outside_src.sh). `factory-py-arch` refuses
+every `*.py` anywhere else.

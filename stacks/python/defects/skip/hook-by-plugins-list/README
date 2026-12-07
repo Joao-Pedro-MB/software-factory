@@ -1,0 +1,6 @@
+`pytest_plugins` in a test module, which names a plugin by module name (here `tests.helper_plugin`, a file of the project that defines the
+hooks): the registration is not a hook definition in the file the scan reads, so the marker that catches it is `pytest_plugins` itself. The
+plugin forces every outcome to a pass; every stage is green and only the skip_markers scan sees it.
+
+The guard sees the plugin the list registered (its module is a file of the project and it implements hooks): the test stage is red with a
+`FACTORY-GUARD` line as well.

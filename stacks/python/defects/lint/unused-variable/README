@@ -1,0 +1,1 @@
+Seeds two local variables that are assigned and never used; the lint stage must be the first red one (unused-variable, F841).

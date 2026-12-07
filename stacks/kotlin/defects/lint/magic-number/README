@@ -1,0 +1,1 @@
+Seeds a bare 37 in an expression; the lint stage (MagicNumber) must be the first red one.

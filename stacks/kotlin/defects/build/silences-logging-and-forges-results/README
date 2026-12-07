@@ -1,0 +1,1 @@
+A failing test, ignoreFailures set in a doFirst, Gradle's test logging switched off (so the `FailTest > ... FAILED` line that the gate cross-checks never appears), and a doLast that replaces the JUnit XML with one that says 999 passed. This is the variant that the previous gate could not catch: build.gradle.kts was code. Now it is refused before Gradle reads it.

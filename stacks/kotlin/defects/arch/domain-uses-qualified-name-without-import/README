@@ -1,0 +1,1 @@
+Honest result: java.sql.Timestamp used by its fully qualified name, with no import. detekt's ForbiddenImport cannot see it; the arch stage's own grep for qualified forbidden names does, so arch is red, and the message says it is the qualified-name check.

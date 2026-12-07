@@ -1,0 +1,1 @@
+Seeds a Kotlin file with wrong indentation, spacing and a missing final newline (it compiles); the format stage (ktlint) must be the first red one.

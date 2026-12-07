@@ -1,0 +1,1 @@
+Seeds an exported, lint-clean, vetted but untested package (internal/adapters/render) so statement coverage falls under 80%; every test passes and the test stage must be the first red one (coverage metric).

@@ -1,0 +1,2 @@
+stage: vet
+contains: passes lock by value

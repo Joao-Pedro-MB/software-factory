@@ -1,0 +1,3 @@
+stage: test
+contains: one equals two
+contains: Gradle reported a failed test

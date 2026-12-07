@@ -1,0 +1,3 @@
+The review's attack: `coverage.Coverage.current().get_data().add_arcs(...)` in a test marks every line of untested code as executed, so every stage
+is green and the coverage floor is met. Nothing but the marker (`import coverage` anywhere) sees it, so no stage is expected red: the marker scan
+is the one layer, and the README of the stack names what is left (an import under a computed name).

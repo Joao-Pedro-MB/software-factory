@@ -1,0 +1,1 @@
+A test that isolates itself with a database of its own (CREATE DATABASE, a store in it, DROP DATABASE ... WITH (FORCE)) instead of a schema. The role may create databases and the factory resets the server before every command, so this is honest: every stage must be green (an expect without a stage:).

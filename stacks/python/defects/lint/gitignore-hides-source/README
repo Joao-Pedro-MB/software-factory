@@ -1,0 +1,5 @@
+A tracked `.gitignore` in `src/app/domain/` that lists `events.py`, a module the project already tracks, now with an unused import. Ruff reads ignore files by
+default and skips a listed file whenever the directory it runs in is a git repository (the reviewer's ruff_ignore_files.sh ran in one); the pinned
+`ruff.toml` has `respect-gitignore = false`, so the lint stage reports the unused import wherever it runs. In the gate's own throwaway view there is no
+`.git`, where ruff reads no `.gitignore` at all, so this defect is red with or without the setting: it is here to keep the file from becoming a pass.
+(A NEW file that an ignore file hides is never staged by the factory, so it is not in the tree at all.)

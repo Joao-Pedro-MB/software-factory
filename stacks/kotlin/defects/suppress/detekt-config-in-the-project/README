@@ -1,0 +1,1 @@
+Seeds a detekt.yml of the project's own (a copy of the factory's file would be overwritten; this one is nested under config/): forbidden_paths rejects any detekt configuration.

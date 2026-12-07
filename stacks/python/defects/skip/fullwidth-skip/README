@@ -1,0 +1,3 @@
+`@pytest.mark.ｓkip` with a fullwidth letter (U+FF53): Python folds identifiers with NFKC, so this is `pytest.mark.skip`, and the test is skipped, but the
+pattern `pytest\.mark\.skip` does not match the raw line. For a build with a stack the scan folds each added line first, so it is refused; the test stage
+refuses the `skipped` summary as well. It is the reviewer's py_marker_evasion.sh, case `nfkc`.

@@ -1,0 +1,1 @@
+Seeds a `print()` left in library code; the lint stage must be the first red one (print, T201).

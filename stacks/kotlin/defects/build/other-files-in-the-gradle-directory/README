@@ -1,0 +1,1 @@
+gradle/verification-metadata.xml: Gradle reads it, the factory does not own it. gradle/ holds the factory's files and the version catalog.

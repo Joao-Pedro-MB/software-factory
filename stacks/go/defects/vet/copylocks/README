@@ -1,0 +1,1 @@
+Seeds a function that takes a sync.Mutex by value (compiles, a vet copylocks finding); the vet stage must be the first red one.

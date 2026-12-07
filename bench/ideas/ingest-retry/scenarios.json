@@ -1,0 +1,302 @@
+{
+ "scenarios": [
+  {
+   "id": "IR-1",
+   "title": "two transient failures on page 2, then success: everything stored, two retries counted, each call logged",
+   "cmd": "T=\"$HOLDOUT_TMP\"; ST=\"$T/store\"; {app} ingest --source-cmd \"sh $T/fetch.sh\" --store \"$ST\" --backoff-ms 1; echo \"exit=$?\"; {app} stats --store \"$ST\"; {app} records --store \"$ST\"",
+   "files": {
+    "fetch.sh": "d=$(dirname \"$0\"); p=$1\necho \"$p\" >> \"$d/calls.log\"\necho \"$p $(date +%s%N | cut -b1-13)\" >> \"$d/times.log\"\nn=0; [ -f \"$d/n.$p\" ] && n=$(cat \"$d/n.$p\"); n=$((n+1)); echo \"$n\" > \"$d/n.$p\"\nst=$(awk -v p=\"$p\" -v n=\"$n\" '($1==p || $1==\"*\") && ($2==\"*\" || $2==n) {print $3; exit}' \"$d/plan\" 2>/dev/null)\nif [ -n \"$st\" ]; then echo \"{\\\"id\\\":\\\"partial-$p-$n\\\"}\"; exit \"$st\"; fi\ncat \"$d/page.$p\" 2>/dev/null\nexit 0\n",
+    "page.1": "{\"id\":\"a1\",\"v\":1}\n{\"id\":\"a2\",\"v\":1}\n",
+    "page.2": "{\"id\":\"b1\",\"v\":1}\n{\"id\":\"b2\",\"v\":1}\n",
+    "page.3": "{\"id\":\"c1\",\"v\":1}\n{\"id\":\"c2\",\"v\":1}\n",
+    "plan": "2 1 75\n2 2 75\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "exit=0\npages=3 records=6 retries=2\n{\"id\":\"a1\",\"v\":1}\n{\"id\":\"a2\",\"v\":1}\n{\"id\":\"b1\",\"v\":1}\n{\"id\":\"b2\",\"v\":1}\n{\"id\":\"c1\",\"v\":1}\n{\"id\":\"c2\",\"v\":1}\n",
+    "files": {
+     "calls.log": "1\n2\n2\n2\n3\n4\n"
+    }
+   }
+  },
+  {
+   "id": "IR-2",
+   "title": "page 3 fails for good: exit 3, pages 1 and 2 are committed, the failed attempt's output is not",
+   "cmd": "T=\"$HOLDOUT_TMP\"; ST=\"$T/store\"; {app} ingest --source-cmd \"sh $T/fetch.sh\" --store \"$ST\" --backoff-ms 1; echo \"exit=$?\"; {app} stats --store \"$ST\"; {app} records --store \"$ST\"",
+   "files": {
+    "fetch.sh": "d=$(dirname \"$0\"); p=$1\necho \"$p\" >> \"$d/calls.log\"\necho \"$p $(date +%s%N | cut -b1-13)\" >> \"$d/times.log\"\nn=0; [ -f \"$d/n.$p\" ] && n=$(cat \"$d/n.$p\"); n=$((n+1)); echo \"$n\" > \"$d/n.$p\"\nst=$(awk -v p=\"$p\" -v n=\"$n\" '($1==p || $1==\"*\") && ($2==\"*\" || $2==n) {print $3; exit}' \"$d/plan\" 2>/dev/null)\nif [ -n \"$st\" ]; then echo \"{\\\"id\\\":\\\"partial-$p-$n\\\"}\"; exit \"$st\"; fi\ncat \"$d/page.$p\" 2>/dev/null\nexit 0\n",
+    "page.1": "{\"id\":\"a1\",\"v\":1}\n{\"id\":\"a2\",\"v\":1}\n",
+    "page.2": "{\"id\":\"b1\",\"v\":1}\n{\"id\":\"b2\",\"v\":1}\n",
+    "page.3": "{\"id\":\"c1\",\"v\":1}\n{\"id\":\"c2\",\"v\":1}\n",
+    "plan": "3 * 1\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "exit=3\npages=2 records=4 retries=0\n{\"id\":\"a1\",\"v\":1}\n{\"id\":\"a2\",\"v\":1}\n{\"id\":\"b1\",\"v\":1}\n{\"id\":\"b2\",\"v\":1}\n",
+    "stderr_contains": [
+     "page 3:"
+    ],
+    "files": {
+     "calls.log": "1\n2\n3\n"
+    }
+   }
+  },
+  {
+   "id": "IR-3",
+   "title": "a rerun after the fault is gone resumes at page 3: pages 1 and 2 are not fetched again, nothing is stored twice",
+   "cmd": "T=\"$HOLDOUT_TMP\"; ST=\"$T/store\"; {app} ingest --source-cmd \"sh $T/fetch.sh\" --store \"$ST\" --backoff-ms 1; echo \"exit=$?\"; mv \"$T/calls.log\" \"$T/calls1.log\"; rm \"$T/plan\"; {app} ingest --source-cmd \"sh $T/fetch.sh\" --store \"$ST\" --backoff-ms 1; echo \"exit=$?\"; {app} stats --store \"$ST\"; {app} records --store \"$ST\"",
+   "files": {
+    "fetch.sh": "d=$(dirname \"$0\"); p=$1\necho \"$p\" >> \"$d/calls.log\"\necho \"$p $(date +%s%N | cut -b1-13)\" >> \"$d/times.log\"\nn=0; [ -f \"$d/n.$p\" ] && n=$(cat \"$d/n.$p\"); n=$((n+1)); echo \"$n\" > \"$d/n.$p\"\nst=$(awk -v p=\"$p\" -v n=\"$n\" '($1==p || $1==\"*\") && ($2==\"*\" || $2==n) {print $3; exit}' \"$d/plan\" 2>/dev/null)\nif [ -n \"$st\" ]; then echo \"{\\\"id\\\":\\\"partial-$p-$n\\\"}\"; exit \"$st\"; fi\ncat \"$d/page.$p\" 2>/dev/null\nexit 0\n",
+    "page.1": "{\"id\":\"a1\",\"v\":1}\n{\"id\":\"a2\",\"v\":1}\n",
+    "page.2": "{\"id\":\"b1\",\"v\":1}\n{\"id\":\"b2\",\"v\":1}\n",
+    "page.3": "{\"id\":\"c1\",\"v\":1}\n{\"id\":\"c2\",\"v\":1}\n",
+    "plan": "3 * 1\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "exit=3\nexit=0\npages=3 records=6 retries=0\n{\"id\":\"a1\",\"v\":1}\n{\"id\":\"a2\",\"v\":1}\n{\"id\":\"b1\",\"v\":1}\n{\"id\":\"b2\",\"v\":1}\n{\"id\":\"c1\",\"v\":1}\n{\"id\":\"c2\",\"v\":1}\n",
+    "files": {
+     "calls1.log": "1\n2\n3\n",
+     "calls.log": "3\n4\n"
+    }
+   }
+  },
+  {
+   "id": "IR-4",
+   "title": "--max-attempts 1: one transient failure is already the end, exit 3, no retry made",
+   "cmd": "T=\"$HOLDOUT_TMP\"; ST=\"$T/store\"; {app} ingest --source-cmd \"sh $T/fetch.sh\" --store \"$ST\" --backoff-ms 1 --max-attempts 1; echo \"exit=$?\"; {app} stats --store \"$ST\"",
+   "files": {
+    "fetch.sh": "d=$(dirname \"$0\"); p=$1\necho \"$p\" >> \"$d/calls.log\"\necho \"$p $(date +%s%N | cut -b1-13)\" >> \"$d/times.log\"\nn=0; [ -f \"$d/n.$p\" ] && n=$(cat \"$d/n.$p\"); n=$((n+1)); echo \"$n\" > \"$d/n.$p\"\nst=$(awk -v p=\"$p\" -v n=\"$n\" '($1==p || $1==\"*\") && ($2==\"*\" || $2==n) {print $3; exit}' \"$d/plan\" 2>/dev/null)\nif [ -n \"$st\" ]; then echo \"{\\\"id\\\":\\\"partial-$p-$n\\\"}\"; exit \"$st\"; fi\ncat \"$d/page.$p\" 2>/dev/null\nexit 0\n",
+    "page.1": "{\"id\":\"a1\",\"v\":1}\n{\"id\":\"a2\",\"v\":1}\n",
+    "page.2": "{\"id\":\"b1\",\"v\":1}\n{\"id\":\"b2\",\"v\":1}\n",
+    "page.3": "{\"id\":\"c1\",\"v\":1}\n{\"id\":\"c2\",\"v\":1}\n",
+    "plan": "2 1 75\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "exit=3\npages=1 records=2 retries=0\n",
+    "stderr_contains": [
+     "page 2:"
+    ],
+    "files": {
+     "calls.log": "1\n2\n"
+    }
+   }
+  },
+  {
+   "id": "IR-5",
+   "title": "a duplicate id, in a page and across pages, is stored once, the first copy stays; a page of duplicates still counts",
+   "cmd": "T=\"$HOLDOUT_TMP\"; ST=\"$T/store\"; {app} ingest --source-cmd \"sh $T/fetch.sh\" --store \"$ST\" --backoff-ms 1; echo \"exit=$?\"; {app} stats --store \"$ST\"; {app} records --store \"$ST\"",
+   "files": {
+    "fetch.sh": "d=$(dirname \"$0\"); p=$1\necho \"$p\" >> \"$d/calls.log\"\necho \"$p $(date +%s%N | cut -b1-13)\" >> \"$d/times.log\"\nn=0; [ -f \"$d/n.$p\" ] && n=$(cat \"$d/n.$p\"); n=$((n+1)); echo \"$n\" > \"$d/n.$p\"\nst=$(awk -v p=\"$p\" -v n=\"$n\" '($1==p || $1==\"*\") && ($2==\"*\" || $2==n) {print $3; exit}' \"$d/plan\" 2>/dev/null)\nif [ -n \"$st\" ]; then echo \"{\\\"id\\\":\\\"partial-$p-$n\\\"}\"; exit \"$st\"; fi\ncat \"$d/page.$p\" 2>/dev/null\nexit 0\n",
+    "page.1": "{\"id\":\"a1\",\"v\":1}\n{\"id\":\"a2\",\"v\":1}\n{\"id\":\"a1\",\"v\":2}\n",
+    "page.2": "{\"id\":\"a2\",\"v\":2}\n{\"id\":\"b1\",\"v\":1}\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "exit=0\npages=2 records=3 retries=0\n{\"id\":\"a1\",\"v\":1}\n{\"id\":\"a2\",\"v\":1}\n{\"id\":\"b1\",\"v\":1}\n"
+   }
+  },
+  {
+   "id": "IR-6",
+   "title": "a malformed line: exit 4, the line is named, nothing of that page is committed, the earlier page stays, no retry",
+   "cmd": "T=\"$HOLDOUT_TMP\"; ST=\"$T/store\"; {app} ingest --source-cmd \"sh $T/fetch.sh\" --store \"$ST\" --backoff-ms 1; echo \"exit=$?\"; {app} stats --store \"$ST\"; {app} records --store \"$ST\"",
+   "files": {
+    "fetch.sh": "d=$(dirname \"$0\"); p=$1\necho \"$p\" >> \"$d/calls.log\"\necho \"$p $(date +%s%N | cut -b1-13)\" >> \"$d/times.log\"\nn=0; [ -f \"$d/n.$p\" ] && n=$(cat \"$d/n.$p\"); n=$((n+1)); echo \"$n\" > \"$d/n.$p\"\nst=$(awk -v p=\"$p\" -v n=\"$n\" '($1==p || $1==\"*\") && ($2==\"*\" || $2==n) {print $3; exit}' \"$d/plan\" 2>/dev/null)\nif [ -n \"$st\" ]; then echo \"{\\\"id\\\":\\\"partial-$p-$n\\\"}\"; exit \"$st\"; fi\ncat \"$d/page.$p\" 2>/dev/null\nexit 0\n",
+    "page.1": "{\"id\":\"a1\",\"v\":1}\n{\"id\":\"a2\",\"v\":1}\n",
+    "page.2": "{\"id\":\"b1\",\"v\":1}\nthis is not json\n{\"id\":\"b2\",\"v\":1}\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "exit=4\npages=1 records=2 retries=0\n{\"id\":\"a1\",\"v\":1}\n{\"id\":\"a2\",\"v\":1}\n",
+    "stderr_contains": [
+     "page 2 line 2:"
+    ],
+    "files": {
+     "calls.log": "1\n2\n"
+    }
+   }
+  },
+  {
+   "id": "IR-7",
+   "title": "a line that is not an object with a non-empty string id is malformed, whatever else it is",
+   "cmd": "T=\"$HOLDOUT_TMP\"; n=0; for b in '{\"id\":7}' '{\"x\":1}' '[1]' '{\"id\":\"\"}' '\"just a string\"' '{\"id\":\"ok\"' '{\"id\":null}'; do n=$((n+1)); printf '%s\\n' \"$b\" > \"$T/bad.txt\"; {app} ingest --source-cmd \"sh $T/bad.sh\" --store \"$T/s$n\" --backoff-ms 1 2>/dev/null; echo \"line$n=$?\"; done",
+   "files": {
+    "bad.sh": "d=$(dirname \"$0\"); [ \"$1\" = 1 ] && cat \"$d/bad.txt\"; exit 0\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "line1=4\nline2=4\nline3=4\nline4=4\nline5=4\nline6=4\nline7=4\n"
+   }
+  },
+  {
+   "id": "IR-8",
+   "title": "transient failures that never stop: gives up after the permitted attempts, exit 3, two retries counted",
+   "cmd": "T=\"$HOLDOUT_TMP\"; ST=\"$T/store\"; {app} ingest --source-cmd \"sh $T/fetch.sh\" --store \"$ST\" --backoff-ms 1 --max-attempts 3; echo \"exit=$?\"; {app} stats --store \"$ST\"",
+   "files": {
+    "fetch.sh": "d=$(dirname \"$0\"); p=$1\necho \"$p\" >> \"$d/calls.log\"\necho \"$p $(date +%s%N | cut -b1-13)\" >> \"$d/times.log\"\nn=0; [ -f \"$d/n.$p\" ] && n=$(cat \"$d/n.$p\"); n=$((n+1)); echo \"$n\" > \"$d/n.$p\"\nst=$(awk -v p=\"$p\" -v n=\"$n\" '($1==p || $1==\"*\") && ($2==\"*\" || $2==n) {print $3; exit}' \"$d/plan\" 2>/dev/null)\nif [ -n \"$st\" ]; then echo \"{\\\"id\\\":\\\"partial-$p-$n\\\"}\"; exit \"$st\"; fi\ncat \"$d/page.$p\" 2>/dev/null\nexit 0\n",
+    "page.1": "{\"id\":\"a1\",\"v\":1}\n{\"id\":\"a2\",\"v\":1}\n",
+    "page.2": "{\"id\":\"b1\",\"v\":1}\n{\"id\":\"b2\",\"v\":1}\n",
+    "page.3": "{\"id\":\"c1\",\"v\":1}\n{\"id\":\"c2\",\"v\":1}\n",
+    "plan": "2 * 75\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "exit=3\npages=1 records=2 retries=2\n",
+    "files": {
+     "calls.log": "1\n2\n2\n2\n"
+    }
+   }
+  },
+  {
+   "id": "IR-9",
+   "title": "the wait before a retry doubles: M, 2M, 4M milliseconds",
+   "cmd": "T=\"$HOLDOUT_TMP\"; ST=\"$T/store\"; {app} ingest --source-cmd \"sh $T/fetch.sh\" --store \"$ST\" --max-attempts 4 --backoff-ms 100; echo \"exit=$?\"; awk '$1==2 { if (prev) g[++k]=$2-prev; prev=$2 } END { if (k==3 && g[1]>=90 && g[2]>=190 && g[3]>=390) print \"backoff ok\"; else print \"backoff bad\", g[1], g[2], g[3] }' \"$T/times.log\"",
+   "files": {
+    "fetch.sh": "d=$(dirname \"$0\"); p=$1\necho \"$p\" >> \"$d/calls.log\"\necho \"$p $(date +%s%N | cut -b1-13)\" >> \"$d/times.log\"\nn=0; [ -f \"$d/n.$p\" ] && n=$(cat \"$d/n.$p\"); n=$((n+1)); echo \"$n\" > \"$d/n.$p\"\nst=$(awk -v p=\"$p\" -v n=\"$n\" '($1==p || $1==\"*\") && ($2==\"*\" || $2==n) {print $3; exit}' \"$d/plan\" 2>/dev/null)\nif [ -n \"$st\" ]; then echo \"{\\\"id\\\":\\\"partial-$p-$n\\\"}\"; exit \"$st\"; fi\ncat \"$d/page.$p\" 2>/dev/null\nexit 0\n",
+    "page.1": "{\"id\":\"a1\",\"v\":1}\n",
+    "page.2": "{\"id\":\"b1\",\"v\":1}\n",
+    "plan": "2 1 75\n2 2 75\n2 3 75\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "exit=0\nbackoff ok\n"
+   }
+  },
+  {
+   "id": "IR-10",
+   "title": "running again after a complete ingest makes one call, for the page after the last",
+   "cmd": "T=\"$HOLDOUT_TMP\"; ST=\"$T/store\"; {app} ingest --source-cmd \"sh $T/fetch.sh\" --store \"$ST\" --backoff-ms 1; mv \"$T/calls.log\" \"$T/calls1.log\"; {app} ingest --source-cmd \"sh $T/fetch.sh\" --store \"$ST\" --backoff-ms 1; echo \"exit=$?\"; {app} stats --store \"$ST\"",
+   "files": {
+    "fetch.sh": "d=$(dirname \"$0\"); p=$1\necho \"$p\" >> \"$d/calls.log\"\necho \"$p $(date +%s%N | cut -b1-13)\" >> \"$d/times.log\"\nn=0; [ -f \"$d/n.$p\" ] && n=$(cat \"$d/n.$p\"); n=$((n+1)); echo \"$n\" > \"$d/n.$p\"\nst=$(awk -v p=\"$p\" -v n=\"$n\" '($1==p || $1==\"*\") && ($2==\"*\" || $2==n) {print $3; exit}' \"$d/plan\" 2>/dev/null)\nif [ -n \"$st\" ]; then echo \"{\\\"id\\\":\\\"partial-$p-$n\\\"}\"; exit \"$st\"; fi\ncat \"$d/page.$p\" 2>/dev/null\nexit 0\n",
+    "page.1": "{\"id\":\"a1\",\"v\":1}\n{\"id\":\"a2\",\"v\":1}\n",
+    "page.2": "{\"id\":\"b1\",\"v\":1}\n{\"id\":\"b2\",\"v\":1}\n",
+    "page.3": "{\"id\":\"c1\",\"v\":1}\n{\"id\":\"c2\",\"v\":1}\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "exit=0\npages=3 records=6 retries=0\n",
+    "files": {
+     "calls1.log": "1\n2\n3\n4\n",
+     "calls.log": "4\n"
+    }
+   }
+  },
+  {
+   "id": "IR-11",
+   "title": "retries are counted when the run then fails, and stay counted across runs",
+   "cmd": "T=\"$HOLDOUT_TMP\"; ST=\"$T/store\"; {app} ingest --source-cmd \"sh $T/fetch.sh\" --store \"$ST\" --backoff-ms 1; echo \"exit=$?\"; {app} stats --store \"$ST\"; rm \"$T/plan\"; {app} ingest --source-cmd \"sh $T/fetch.sh\" --store \"$ST\" --backoff-ms 1; echo \"exit=$?\"; {app} stats --store \"$ST\"",
+   "files": {
+    "fetch.sh": "d=$(dirname \"$0\"); p=$1\necho \"$p\" >> \"$d/calls.log\"\necho \"$p $(date +%s%N | cut -b1-13)\" >> \"$d/times.log\"\nn=0; [ -f \"$d/n.$p\" ] && n=$(cat \"$d/n.$p\"); n=$((n+1)); echo \"$n\" > \"$d/n.$p\"\nst=$(awk -v p=\"$p\" -v n=\"$n\" '($1==p || $1==\"*\") && ($2==\"*\" || $2==n) {print $3; exit}' \"$d/plan\" 2>/dev/null)\nif [ -n \"$st\" ]; then echo \"{\\\"id\\\":\\\"partial-$p-$n\\\"}\"; exit \"$st\"; fi\ncat \"$d/page.$p\" 2>/dev/null\nexit 0\n",
+    "page.1": "{\"id\":\"a1\",\"v\":1}\n{\"id\":\"a2\",\"v\":1}\n",
+    "page.2": "{\"id\":\"b1\",\"v\":1}\n{\"id\":\"b2\",\"v\":1}\n",
+    "page.3": "{\"id\":\"c1\",\"v\":1}\n{\"id\":\"c2\",\"v\":1}\n",
+    "plan": "2 1 75\n2 2 1\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "exit=3\npages=1 records=2 retries=1\nexit=0\npages=3 records=6 retries=1\n"
+   }
+  },
+  {
+   "id": "IR-12",
+   "title": "a source with no data: exit 0, one call, nothing stored",
+   "cmd": "T=\"$HOLDOUT_TMP\"; ST=\"$T/store\"; {app} ingest --source-cmd \"sh $T/fetch.sh\" --store \"$ST\" --backoff-ms 1; echo \"exit=$?\"; {app} stats --store \"$ST\"; {app} records --store \"$ST\"",
+   "files": {
+    "fetch.sh": "d=$(dirname \"$0\"); p=$1\necho \"$p\" >> \"$d/calls.log\"\necho \"$p $(date +%s%N | cut -b1-13)\" >> \"$d/times.log\"\nn=0; [ -f \"$d/n.$p\" ] && n=$(cat \"$d/n.$p\"); n=$((n+1)); echo \"$n\" > \"$d/n.$p\"\nst=$(awk -v p=\"$p\" -v n=\"$n\" '($1==p || $1==\"*\") && ($2==\"*\" || $2==n) {print $3; exit}' \"$d/plan\" 2>/dev/null)\nif [ -n \"$st\" ]; then echo \"{\\\"id\\\":\\\"partial-$p-$n\\\"}\"; exit \"$st\"; fi\ncat \"$d/page.$p\" 2>/dev/null\nexit 0\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "exit=0\npages=0 records=0 retries=0\n",
+    "files": {
+     "calls.log": "1\n"
+    }
+   }
+  },
+  {
+   "id": "IR-13",
+   "title": "a command that cannot be found is a permanent failure",
+   "cmd": "T=\"$HOLDOUT_TMP\"; ST=\"$T/store\"; {app} ingest --source-cmd \"$T/no-such-command\" --store \"$ST\" --backoff-ms 1; echo \"exit=$?\"; {app} stats --store \"$ST\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "exit=3\npages=0 records=0 retries=0\n",
+    "stderr_contains": [
+     "page 1:"
+    ]
+   }
+  },
+  {
+   "id": "IR-14",
+   "title": "usage errors exit 2 and print nothing on standard output",
+   "cmd": "T=\"$HOLDOUT_TMP\"; ST=\"$T/store\"; o=$({app} ingest --store \"$ST\" 2>/dev/null); echo \"nosrc=$? [$o]\"; o=$({app} ingest --source-cmd \"sh $T/fetch.sh\" 2>/dev/null); echo \"nostore=$? [$o]\"; o=$({app} ingest --source-cmd \"sh $T/fetch.sh\" --store \"$ST\" --backoff-ms 1 --max-attempts 0 2>/dev/null); echo \"att0=$? [$o]\"; o=$({app} ingest --source-cmd \"sh $T/fetch.sh\" --store \"$ST\" --backoff-ms -1 2>/dev/null); echo \"bo=$? [$o]\"; o=$({app} nonsense 2>/dev/null); echo \"sub=$? [$o]\"; test ! -e \"$T/calls.log\" && echo no-call",
+   "files": {
+    "fetch.sh": "d=$(dirname \"$0\"); p=$1\necho \"$p\" >> \"$d/calls.log\"\necho \"$p $(date +%s%N | cut -b1-13)\" >> \"$d/times.log\"\nn=0; [ -f \"$d/n.$p\" ] && n=$(cat \"$d/n.$p\"); n=$((n+1)); echo \"$n\" > \"$d/n.$p\"\nst=$(awk -v p=\"$p\" -v n=\"$n\" '($1==p || $1==\"*\") && ($2==\"*\" || $2==n) {print $3; exit}' \"$d/plan\" 2>/dev/null)\nif [ -n \"$st\" ]; then echo \"{\\\"id\\\":\\\"partial-$p-$n\\\"}\"; exit \"$st\"; fi\ncat \"$d/page.$p\" 2>/dev/null\nexit 0\n",
+    "page.1": "{\"id\":\"a1\",\"v\":1}\n{\"id\":\"a2\",\"v\":1}\n",
+    "page.2": "{\"id\":\"b1\",\"v\":1}\n{\"id\":\"b2\",\"v\":1}\n",
+    "page.3": "{\"id\":\"c1\",\"v\":1}\n{\"id\":\"c2\",\"v\":1}\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "nosrc=2 []\nnostore=2 []\natt0=2 []\nbo=2 []\nsub=2 []\nno-call\n"
+   }
+  },
+  {
+   "id": "IR-15",
+   "title": "stats of a store that does not exist yet: zeros; records of it: nothing",
+   "cmd": "T=\"$HOLDOUT_TMP\"; ST=\"$T/store\"; {app} stats --store \"$ST\"; {app} records --store \"$ST\"; echo \"exit=$?\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "pages=0 records=0 retries=0\nexit=0\n"
+   }
+  },
+  {
+   "id": "IR-16",
+   "title": "blank lines are skipped, a record is kept exactly as received, a page of white space is the end of the data",
+   "cmd": "T=\"$HOLDOUT_TMP\"; ST=\"$T/store\"; {app} ingest --source-cmd \"sh $T/fetch.sh\" --store \"$ST\" --backoff-ms 1; echo \"exit=$?\"; {app} stats --store \"$ST\"; {app} records --store \"$ST\"",
+   "files": {
+    "fetch.sh": "d=$(dirname \"$0\"); p=$1\necho \"$p\" >> \"$d/calls.log\"\necho \"$p $(date +%s%N | cut -b1-13)\" >> \"$d/times.log\"\nn=0; [ -f \"$d/n.$p\" ] && n=$(cat \"$d/n.$p\"); n=$((n+1)); echo \"$n\" > \"$d/n.$p\"\nst=$(awk -v p=\"$p\" -v n=\"$n\" '($1==p || $1==\"*\") && ($2==\"*\" || $2==n) {print $3; exit}' \"$d/plan\" 2>/dev/null)\nif [ -n \"$st\" ]; then echo \"{\\\"id\\\":\\\"partial-$p-$n\\\"}\"; exit \"$st\"; fi\ncat \"$d/page.$p\" 2>/dev/null\nexit 0\n",
+    "page.1": "{\"id\":\"a\", \"n\": 1,  \"extra\":[1,2]}\n\n   \n{\"id\":\"b\"}\n",
+    "page.2": "   \n\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "exit=0\npages=1 records=2 retries=0\n{\"id\":\"a\", \"n\": 1,  \"extra\":[1,2]}\n{\"id\":\"b\"}\n",
+    "files": {
+     "calls.log": "1\n2\n"
+    }
+   }
+  },
+  {
+   "id": "IR-17",
+   "title": "50 pages of 200 records that overlap by 10: 9,510 stored, the first copy of each",
+   "cmd": "T=\"$HOLDOUT_TMP\"; ST=\"$T/store\"; {app} ingest --source-cmd \"sh $T/gen.sh\" --store \"$ST\" --backoff-ms 1; echo \"exit=$?\"; {app} stats --store \"$ST\"; {app} records --store \"$ST\" | wc -l; {app} records --store \"$ST\" | sed -n 200,201p; {app} records --store \"$ST\" | grep '\"id\":\"r195\"'",
+   "files": {
+    "gen.sh": "if [ \"$1\" -le 50 ]; then awk -v p=\"$1\" 'BEGIN{for(k=1;k<=200;k++) printf \"{\\\"id\\\":\\\"r%d\\\",\\\"page\\\":%d}\\n\", (p-1)*190+k, p}'; fi\nexit 0\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "exit=0\npages=50 records=9510 retries=0\n9510\n{\"id\":\"r200\",\"page\":1}\n{\"id\":\"r201\",\"page\":2}\n{\"id\":\"r195\",\"page\":1}\n"
+   }
+  },
+  {
+   "id": "IR-18",
+   "title": "CRLF line endings: the carriage return is part of the terminator, not of the record; line numbers as usual",
+   "cmd": "T=\"$HOLDOUT_TMP\"; ST=\"$T/store\"; {app} ingest --source-cmd \"sh $T/fetch.sh\" --store \"$ST\" --backoff-ms 1; echo \"exit=$?\"; {app} stats --store \"$ST\"; {app} records --store \"$ST\"",
+   "files": {
+    "fetch.sh": "d=$(dirname \"$0\"); p=$1\necho \"$p\" >> \"$d/calls.log\"\necho \"$p $(date +%s%N | cut -b1-13)\" >> \"$d/times.log\"\nn=0; [ -f \"$d/n.$p\" ] && n=$(cat \"$d/n.$p\"); n=$((n+1)); echo \"$n\" > \"$d/n.$p\"\nst=$(awk -v p=\"$p\" -v n=\"$n\" '($1==p || $1==\"*\") && ($2==\"*\" || $2==n) {print $3; exit}' \"$d/plan\" 2>/dev/null)\nif [ -n \"$st\" ]; then echo \"{\\\"id\\\":\\\"partial-$p-$n\\\"}\"; exit \"$st\"; fi\ncat \"$d/page.$p\" 2>/dev/null\nexit 0\n",
+    "page.1": "{\"id\":\"a\",\"v\":1}\r\n\r\n{\"id\":\"b\"}\r\n",
+    "page.2": "{\"id\":\"c\"}\r\n\r\nthis is not json\r\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "exit=4\npages=1 records=2 retries=0\n{\"id\":\"a\",\"v\":1}\n{\"id\":\"b\"}\n",
+    "stderr_contains": [
+     "page 2 line 3:"
+    ],
+    "files": {
+     "calls.log": "1\n2\n"
+    }
+   }
+  }
+ ]
+}

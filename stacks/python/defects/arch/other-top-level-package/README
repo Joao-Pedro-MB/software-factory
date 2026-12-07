@@ -1,0 +1,1 @@
+Seeds a second top-level package next to app (src/other): ruff and mypy see it but import-linter and coverage do not look at it; the arch stage must be the first red one (layout check).

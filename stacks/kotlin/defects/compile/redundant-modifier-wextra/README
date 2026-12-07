@@ -1,0 +1,1 @@
+Seeds a redundant `public` modifier. Kotlin reports it only with -Wextra (an extra checker), which the factory's init script adds to every compile task; no other tool of the gate objects, so with warnings as errors compile must be the first red stage.

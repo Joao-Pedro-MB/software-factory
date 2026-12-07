@@ -1,0 +1,108 @@
+name = "kotlin"
+services = ["postgres"]   # guide-postgres.md is the section a build with Postgres is given; the fixture and the seeded defects pg-* show it
+setup_cmd = "sh gradle/gate.sh setup"
+
+# Which paths are tests (for the red check).
+test_paths = '^src/test/'
+
+# Build scripts, settings and the version catalog: dependency and plugin manifests. A change to them alone is neither a test
+# nor an implementation (the red check treats them as neutral).
+neutral_paths = '^(build\.gradle\.kts|settings\.gradle\.kts|gradle\.properties|gradle/libs\.versions\.toml)$'
+
+# What `sh gradle/gate.sh setup` (network on; it checks that the build files only declare, then lets Gradle resolve) may create.
+# Everything else in the export must be exactly the tree: .gradle-home/ is the Gradle user home (only what the toolbox's read-only
+# cache lacks: Gradle's own caches, about 105 MB of instrumented plugin jars and compiled build-script helpers, and any library of a
+# version the cache does not hold), .gradle/ and .kotlin/ are
+# Gradle's and Kotlin's project caches (the setup compiles nothing; build/ is listed because Gradle may create it, and the stages that
+# compile or test remove what they are about to rebuild and rerun every task).
+setup_outputs = [".gradle-home/", ".gradle/", ".kotlin/", "build/"]
+
+# Paths that would override the factory's pinned configuration or the init script's effect. The stack's own files are let
+# through by the regex itself (the root .editorconfig, the root detekt*.yml, gradle/factory.init.gradle); anything else of
+# these kinds is rejected: a nested .editorconfig (ktlint reads the nearest one and --editorconfig only gives defaults), any
+# other detekt/ktlint configuration, any *baseline*.xml, Groovy *.gradle scripts (they take precedence over build.gradle.kts),
+# init.gradle.kts, init.d/, buildSrc/ and build-logic/ (project code that runs before the init script's checks), .mvn/ and
+# local.properties, and a Gradle wrapper (gradlew, gradlew.bat, gradle/wrapper/: an unpinned judge that someone might run; the
+# stack has none, the toolbox's Gradle is the one). gradle.properties is allowed with one key (gradle/check_build.py).
+forbidden_paths = '^(?!(?:\.editorconfig|detekt[^/]*\.ya?ml|gradle/factory\.init\.gradle)$)(?:.*/)?(?:\.editorconfig|\.ktlint[^/]*|ktlint[^/]*\.ya?ml|detekt[^/]*\.ya?ml|[^/]*baseline[^/]*\.xml|[^/]*\.gradle|init\.gradle\.kts|local\.properties|gradlew(?:\.bat)?)$|^(?:.*/)?(?:buildSrc|build-logic|init\.d|\.mvn|gradle/wrapper)/'
+
+# Regexes over added lines; a match is a red gate. Python `re`, MULTILINE.
+#   skip: @Disabled/@Ignore, the conditional @Enabled*/@Disabled* family (@EnabledIf, @DisabledOnOs, ...), Assumptions and
+#   assumeTrue/False/That/NotNull, @Tag (tag filters are the only way to leave a test out of a run), Kotest x-prefixed tests,
+#   `enabled = false` and "!"-prefixed Kotest names (every line; an exit with status 0 is a test_markers entry, below).
+skip_markers = '@(?:[\w.]*\.)?(?:Disabled|Ignore|Enabled)\w*|\bAssumptions?\.|\bassume(?:True|False|That|NotNull)\s*\(|@(?:[\w.]*\.)?Tag\b|\bx(?:describe|it|context|given|when|then|feature|scenario|expect|test)\s*\(|\benabled\s*=\s*false\b|^\s*"!\S|\bFACTORY[-_](?:TESTS?|GUARD|COVERAGE)'
+#   suppress: @Suppress in every spelling (@file:Suppress, @get:Suppress, @kotlin.Suppress), @SuppressWarnings, detekt: and
+#   ktlint-disable comments, // noinspection, and what hides code from JaCoCo (any annotation named *Generated, @JvmSynthetic,
+#   @ExcludeFromJacocoGeneratedReport). @OptIn is allowed: it acknowledges an API contract and hides no diagnostic the gate uses.
+#   test_markers: an exit with status 0 (`exitProcess(0)`, `System.exit(0)`, `halt(0)`) in a file under src/test/. The composition root
+#   of a build ends the process with the status its program returned, and `exitProcess(0)` after a successful run is honest code there.
+test_markers = '\b(?:exitProcess|System\.exit|halt)\(\s*0\s*\)'
+suppress_markers = '@(?:\w+:)?(?:[\w.]*\.)?Suppress(?:Warnings)?\b|\bdetekt\s*:|\bktlint[-:](?:disable|enable)\b|//\s*noinspection\b|@(?:[\w.]*\.)?\w*Generated\w*|@JvmSynthetic\b|@ExcludeFromJacoco'
+
+bash_allow = ["Bash(sh gradle/gate.sh *)", "Bash(java *)", "Bash(ktlint *)", "Bash(detekt *)", "Bash(factory-db-unreachable *)"]
+tools = ["java", "python3"]
+
+# Gradle, ktlint and detekt are not part of the project: the factory installs them once, outside any build, and puts them on PATH
+# for the setup and the stages (read-only). Versions and sha256 sums are in tools.txt. The toolbox also holds Gradle's read-only
+# dependency cache (GRADLE_RO_DEP_CACHE), filled at install time by resolving (and, for seed/full, compiling and testing) the projects of seed/ with the
+# factory's init script: the Kotlin plugins and compiler, JUnit, Kotest, JaCoCo, SQLite and a few libraries a data application adds
+# (guide.md lists the versions). install.sh is given the seed and the init script by path, so the digest of the toolbox covers them.
+[toolbox]
+install = "sh {stack}/install.sh {dir} {stack}/tools.txt {stack}/seed {stack}/files/gradle/factory.init.gradle {stack}/bin"
+check = 'test -d {dir}/gradle-ro-cache/modules-2/files-2.1 && {dir}/bin/factory-db-unreachable --check | grep -q "^factory-db-unreachable 1 ok" && {dir}/bin/ktlint --version && {dir}/bin/detekt --version && d=$(mktemp -d) && { GRADLE_USER_HOME=$d {dir}/bin/gradle --version | grep -q "^Gradle 9\.9\.3$"; r=$?; rm -rf $d; exit $r; }'
+bin = "bin"
+
+# The run command: `sh gradle/gate.sh run` ends in `exec build/install/app/bin/app`, so the program's own exit status is the command's (Gradle's
+# own `run` task reports a failed program as a failed build, status 1). The scenarios each run in a throwaway overlay, where a Gradle build would
+# be done again at every one: `sh gradle/gate.sh build` is done once per hidden-scenario run in a copy of the set-up export.
+[run]
+prepare = "sh gradle/gate.sh build"
+example = "sh gradle/gate.sh run"   # `sh gradle/gate.sh run-heap 64m ...` is the same with the program's heap held to that size
+refuse = [ { pattern = '(?:^|[\s;&|(`"\x27])(?:\S*/)?gradlew?["\x27]?\s+(?:[^\s;&|]+\s+)*?(?:[\w.-]*:)*run\b', message = "Gradle's `run` task reports a program that exits with a status as a failed build (status 1), so a scenario that expects the program's own status can never pass. Write `sh gradle/gate.sh run`: it builds once and returns the program's own exit status." } ]
+
+# Every stage runs `sh gradle/gate.sh <stage>` (a pinned stack file): from the project root, offline, with the Gradle user
+# home in .gradle-home/, and every Gradle command carrying the factory's init script. Each stage refuses to pass when there
+# is nothing to check, and every stage that runs Gradle first checks that the build files only declare (gradle/check_build.py).
+# The count pattern accepts only a run with no failed and no skipped test: a skip in any spelling is a red test stage.
+
+# The mutation check (after every stage is green the orchestrator changes the pure layers one token at a time and runs `cmd` on each change:
+# a change no test notices is a survivor, see factory/mutate.py). `gate.sh mutant` is the test stage without coverage, stopping at the first
+# failing test; a change the compiler refuses prints `e:` lines and fails the compile task, and is dropped, not counted.
+[mutation]
+paths = '^src/main/kotlin/app/(?:domain|application)/.*\.kt$'
+language = "kotlin"
+cmd = "sh gradle/gate.sh mutant"
+invalid = "^e: |Execution failed for task ':compile(?:Test)?Kotlin'"
+max = 10   # measured: about 15 s per counted change, so a red verdict with every change run costs about 2.5 minutes
+budget_s = 240   # seconds the changed runs may take (the run on the code as it is does not count): past it the verdict is judged on what was counted
+least = 5        # ... but never on fewer than this many changes counted (3 of 5 is exactly the floor of 60 %): a slow suite is judged, never passed unjudged. Only three times `max` runs (most changes not compiling) can end the draws with 4 counted: then the verdict is made on those, and the note says `judged on 4: most changes did not compile`
+
+[[stage]]
+name = "format"
+cmd = "sh gradle/gate.sh format"
+
+[[stage]]
+name = "lint"
+cmd = "sh gradle/gate.sh lint"
+
+[[stage]]
+name = "compile"
+cmd = "sh gradle/gate.sh compile"
+
+[[stage]]
+name = "arch"
+cmd = "sh gradle/gate.sh arch"
+
+[[stage]]
+name = "test"
+cmd = "sh gradle/gate.sh test"
+count = { pattern = '^FACTORY-TESTS passed=(\d+) failed=0 skipped=0\s*$', mode = "one" }
+# The ids line (`FACTORY-TEST-IDS v1 <base64 of zlib(JSON)>`) is printed once by `gradle/test_ids.py` (called by gate.sh after Gradle exited, red run or not): the tests
+# that passed and failed by id (`<file>::<Class>.<method>`) with their cases (the invocations of a parameterised test). The stage must print it exactly once.
+ids = { pattern = '^FACTORY-TEST-IDS v1 (\S+)$' }
+metrics = [ { name = "coverage", pattern = '^FACTORY-COVERAGE line=(\d+(?:\.\d+)?)\s*$', min = 80.0 } ]
+# The count is `one` line, and the gate's script exits non-zero before it for a failed test and prints `skipped=N` before it exits for a skipped one;
+# whatever else the stage printed with exit 0, a line that says something failed or was skipped is refused here too.
+refuse = [
+    { pattern = '^FACTORY-TESTS passed=\d+ failed=(?!0 )\d+|^FACTORY-TESTS passed=\d+ failed=0 skipped=(?!0\s*$)\d+', message = "the test stage counted a failed or skipped test" },
+]

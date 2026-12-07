@@ -1,0 +1,1 @@
+A plugin that is not one of the three: id("java-library") and kotlin("kapt") (annotation processors are code).

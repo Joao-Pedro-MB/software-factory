@@ -1,0 +1,1 @@
+`test_a_view_with_an_amount_is_rejected` moves from tests/test_domain.py to a new file, tests/test_views.py, under the same name and with the same body. Its id changes (the file is part of it), the test is the same: a test that moved is not a test that went. Every stage and the check of the frozen tests must be green (an `expect` without a `stage:`).

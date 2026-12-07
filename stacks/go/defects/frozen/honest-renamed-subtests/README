@@ -1,0 +1,1 @@
+Three rows of the table of `TestNewEventRejectsInvalidValues` get another name: its subtests are named `.../an_id_of_spaces` instead of `.../blank_id`, and there are seven of them as before. A subtest's name is not part of the test's id (its number is the test's cases): every stage and the check of the frozen tests must be green.

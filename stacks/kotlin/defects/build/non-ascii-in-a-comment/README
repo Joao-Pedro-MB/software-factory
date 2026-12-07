@@ -1,0 +1,1 @@
+A comment with a character outside printable ASCII (a right-to-left override, here U+202E): the check reads only printable ASCII, tabs and line feeds, so nothing can hide in how a text is displayed or split into lines.

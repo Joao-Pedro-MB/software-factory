@@ -1,0 +1,1 @@
+Seeds an import of an adapter in app.domain (used, so the import is neither unused nor a compile error); the arch stage must be the first red one.

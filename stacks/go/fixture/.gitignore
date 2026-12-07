@@ -1,0 +1,5 @@
+vendor/
+*.test
+*.out
+*.db
+/events

@@ -1,0 +1,1 @@
+A failing test annotated @Disabled: the XML says skipped=1. The scan refuses the added line, and the test stage is red for the skip as well.

@@ -1,0 +1,4 @@
+stage: test
+contains: test_migrating_from_an_empty_database_gives_the_latest_version
+contains: test_the_day_is_the_utc_day_whatever_the_session_zone[Asia/Kolkata]
+contains: DayCount(day=datetime.date(2026, 3, 2), count=1) != DayCount(day=datetime.date(2026, 3, 1), count=1)

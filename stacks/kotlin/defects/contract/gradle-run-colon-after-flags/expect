@@ -1,0 +1,3 @@
+stage: contract
+contains: sh gradle/gate.sh run
+contains: reports a program that exits with a status as a failed build

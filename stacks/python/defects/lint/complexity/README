@@ -1,0 +1,1 @@
+Seeds a function with cyclomatic complexity 13 (limit 10); the lint stage must be the first red one (complex-structure, C901).

@@ -1,0 +1,1 @@
+A dependency with Gradle's dynamic version latest.release: it resolves to whatever is newest on the day, so two setups can differ and the toolbox's cache cannot hold it. Versions are literal.

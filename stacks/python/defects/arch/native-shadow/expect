@@ -1,0 +1,2 @@
+stage: arch
+contains: iniconfig.cpython-313-x86_64-linux-gnu.so

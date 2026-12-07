@@ -1,0 +1,1 @@
+Seeds an adapters module of 12 formatted, lint-clean, type-correct but untested functions so line+branch coverage falls under 80%; every test passes and the test stage must be the first red one (coverage metric).

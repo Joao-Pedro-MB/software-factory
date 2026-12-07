@@ -1,0 +1,1 @@
+apply(from = ...) and afterEvaluate { }: two ways to run more script, or to run it after the factory's init script configured.

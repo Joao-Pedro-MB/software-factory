@@ -1,0 +1,1 @@
+A test that calls exitProcess(0) before failing makes the worker end 'normally'. Gradle reports the test that did not finish as skipped (skipped=1), so the count rule turns the stage red; the scan refuses the call as well.

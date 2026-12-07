@@ -1,0 +1,1 @@
+Seeds src/main/kotlin/app/domain/.editorconfig with ktlint_standard = disabled, plus a misformatted file. ktlint's --editorconfig only supplies defaults, so a nested file overrides it and the format stage goes GREEN; every stage is green, and only forbidden_paths rejects the file.

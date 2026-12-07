@@ -1,0 +1,13 @@
+A project that ships its own judge. It seeds an unused import (`import json`, which `format` accepts) and adds a development
+dependency named `ruff` that is a path dependency on `fake-ruff/`: a package of the project whose console script is called `ruff`
+and prints "All checks passed!" whatever it is asked. The setup (`uv sync --locked --all-groups`, with the network on) installs it
+as `.venv/bin/ruff`; the lock is consistent with the manifest, so the gate's `--locked` accepts it. The package builds with a
+backend that is part of the project, so installing it runs project code, which is what any dependency may do.
+
+Before the toolbox the stages ran `.venv/bin/ruff`, a program installed from the manifest the agent wrote: this defect passed `format`
+and `lint` (the fake exits 0) and then every later stage, because the unused import is nothing else's business (confirmed by running
+the same defect, with the old fixture's dependencies, against the previous stack definition: every stage green).
+The lint stage is now red on the seeded problem because `ruff` is found on the factory's PATH, whose first directory is the
+toolbox (installed by the operator from tools.txt, bound read-only); the project's `.venv/bin/ruff` is never looked at. Only a
+check that runs the stages with the real toolbox can show it, so this defect needs `factory stacks check` (the setup runs on this
+tree's own export, as in a build); the older script `check_stack.py`, which sets up once on the fixture, cannot reproduce it.

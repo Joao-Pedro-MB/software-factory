@@ -1,0 +1,1 @@
+`a kind is parsed whatever its case and spacing` is a parameterised test with four rows; the attempt keeps the test and drops two of them. Every stage is green, the test still passes, and its id is the same: the check of the frozen tests counts the invocations that passed and must refuse it (`frozen_tests`).

@@ -1,0 +1,2 @@
+stage: setup
+contains: libs.versions.toml may only hold

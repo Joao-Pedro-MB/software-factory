@@ -1,0 +1,3 @@
+stage: test
+contains: TestMemstoreHonoursTheStoreContract
+contains: an_event_that_is_stored_is_never_overwritten

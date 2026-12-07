@@ -1,0 +1,1 @@
+Seeds the type error with `# type: ignore[return-value]`: mypy passes, so every stage is green and only the suppress_markers scan can catch it.

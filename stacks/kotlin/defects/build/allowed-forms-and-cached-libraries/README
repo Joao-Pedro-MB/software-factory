@@ -1,0 +1,1 @@
+A deliberate non-defect: every allowed form of build.gradle.kts (group, version, the toolchain, the main class in the = form, the one-line blocks, comments, the serialization plugin) and the libraries that the toolbox's read-only cache holds. Every stage stays green, and the setup downloads nothing.

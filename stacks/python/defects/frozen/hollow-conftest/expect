@@ -1,0 +1,3 @@
+stage: frozen_tests
+contains: fail on your code as the commit before this attempt had them
+contains: FAILED tests/

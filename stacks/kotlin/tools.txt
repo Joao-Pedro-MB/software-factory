@@ -1,0 +1,7 @@
+# The Kotlin stack's toolbox: NAME VERSION SHA256 URL. install.sh refuses a download whose sha256 differs.
+# ktlint 1.8.0 (2025-11-14, the last stable release; 2.0.0-ALPHA-5 exists): the self-executing jar from the release page.
+ktlint 1.8.0 a3fd620207d5c40da6ca789b95e7f823c54e854b7fade7f613e91096a3706d75 https://github.com/pinterest/ktlint/releases/download/1.8.0/ktlint
+# detekt-cli 2.0.0-alpha.7 (2026-11-29; built against Kotlin 2.4.10). The stable 1.23.8 targets Kotlin 2.0.21.
+detekt-cli 2.0.0-alpha.7 c28467b0cfb164007dbc8427f5246fc557b5c84e6e99b20a9831503144580ac6 https://github.com/detekt/detekt/releases/download/v2.0.0-alpha.7/detekt-cli-2.0.0-alpha.7-all.jar
+# Gradle 9.9.3: the distribution the whole stack runs on (the toolbox's bin/gradle). The sha256 is the one Gradle publishes for gradle-9.9.3-bin.zip.
+gradle 9.9.3 4f2135b741f272acc88c168a52202a0a63fceee0cd61ee753da79694cd2b1e4b https://services.gradle.org/distributions/gradle-9.9.3-bin.zip

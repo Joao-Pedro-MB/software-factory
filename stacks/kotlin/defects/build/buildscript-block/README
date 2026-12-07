@@ -1,0 +1,1 @@
+A buildscript { } block with a classpath dependency: a plugin of the script's own, code that runs in the judge's JVM.

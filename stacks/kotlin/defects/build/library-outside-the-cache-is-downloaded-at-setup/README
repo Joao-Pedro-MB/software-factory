@@ -1,0 +1,1 @@
+A deliberate non-defect: a library the toolbox's cache does not hold (commons-lang3 3.17.0) is downloaded by the setup (the only step with a network) and then resolves offline in every stage. Every stage stays green.

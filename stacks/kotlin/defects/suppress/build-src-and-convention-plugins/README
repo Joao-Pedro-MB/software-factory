@@ -1,0 +1,1 @@
+Seeds a buildSrc/ directory: code that runs in the build before the init script's late checks. forbidden_paths rejects it at the stack's files, and the setup refuses it as well (gradle/check_build.py), so the first red stage is setup.

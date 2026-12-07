@@ -1,0 +1,2 @@
+stage: arch
+contains: fast.abi3.so

@@ -1,0 +1,272 @@
+# software-factory
+
+software-factory turns an idea into a tested, reviewed and tagged git repository without a person in the loop. It is a
+plain-Python orchestrator that drives a fixed graph of fresh, headless Claude Code sessions (`claude -p`): research,
+decisions, a product requirements document, a plan review, a scaffold, hidden acceptance scenarios, issues, an
+implement loop, a review and a ship step. The orchestrator does not take the agents' word that work is done. It runs the
+tests itself, decides what counts as green through quality gates it owns, makes every git commit itself, and records
+whether the build is complete or only partial. What you get is a git repository on your own machine with a README, a
+changelog, a factory report and a release tag.
+
+```
+./bin/factory new "A CLI that dedupes photos by perceptual hash"
+```
+
+It can also work on a project that already exists. `factory change` takes a repository and an issue from GitHub,
+GitLab or Jira, implements the issue under the project's own lint, type and test commands, has a different model
+review it against the project's conventions, and opens a **draft** pull or merge request. See
+[docs/existing-projects.md](docs/existing-projects.md).
+
+```
+./bin/factory change --repo git@github.com:acme/app.git --issue 123
+```
+
+## Status
+
+This project is experimental. Read this section before you spend money on it.
+
+- It runs on one Linux machine, with your own Claude Code login. It has no CI and no hosted service.
+- Real builds have been run in Python, Go and Kotlin. They are written up in `reports/`.
+- On a data-intensive brief backed by Postgres (`orders-pg`, from the bench), each stack's build passed all 18 of the
+  brief owner's grading scenarios at the cheapest profile (Haiku only). Each cost about $1.1 to $1.4 and took 38 to 78
+  minutes. See `reports/2026-12-06-builds-with-postgres.md`.
+- All three of those builds were tagged `partial`, not complete. A build is **partial** when it shipped but one of
+  these holds: a hidden scenario fails, the hidden scenarios were skipped, an issue is blocked, open or deferred, or the
+  review ended at its round cap with a blocker or major finding still open. A partial build is tagged
+  `v0.1.N-partial`, `factory new` exits with status 2, and the build's own `docs/FACTORY-REPORT.md` opens with the reasons.
+  Those three builds were partial because review findings were still open when the round cap was reached.
+- `factory change` (issues in an existing project) has had three real runs. Two were on a toy project with a local
+  repository as its remote and a local server standing in for GitHub: each delivered a correct change for $0.07 to
+  $0.10 (`reports/2026-12-07-first-change-runs.md`). The third was on the owner's own local RAG program, at the
+  default models with nothing pushed: it replaced hand-written search with bm25s and FAISS, ended complete for $6.23,
+  and the project's slow real-model tests pass on the result (`reports/2026-12-07-change-run-local-simple-rag.md`).
+  It has not been run against a real forge, GitLab or Jira.
+- Those builds ran before the last round of fixes, and the cheap profile has changed since (it now allows two review
+  rounds instead of one). No build has been run on the current tip yet.
+
+## How it works
+
+```
+intake → research → decide → prd ⇄ plan_review → scaffold → holdout → issues
+                                    (≤2 revisions)      (optional: hidden acceptance scenarios)
+       → implement ⟲ (one issue per session, TDD, ≤3 attempts per issue, stops early on a repeated failure)
+       → review ──changes──▶ new issues ─▶ implement   (≤2 rounds; also runs the holdout scenarios)
+              └─ship──▶ ship → END (tag v0.1.N, or v0.1.N-partial)
+```
+
+Every language-model node is a fresh `claude -p` session. The git repository on disk is the only memory between
+nodes. The graph, the loop bounds and the budget caps are in the orchestrator and in `config.toml`, not in any prompt.
+A *gate* is the orchestrator's own judgement of a piece of work: a set of commands and thresholds it runs and reads
+itself. Why its verdict can be trusted:
+
+- **The orchestrator runs the tests and owns git.** "Green" means the test command exited 0, at least one test ran, the
+  passing count did not drop, and no new skip markers appeared. Agents cannot commit, reset, tag or push; each green
+  issue is one commit made by the orchestrator. See [docs/pipeline.md](docs/pipeline.md).
+- **The gate judges a clean export of a git tree, in a sandbox.** After a writing session the orchestrator stages the
+  workspace, checks the resulting git tree as data, has git write it into a fresh directory (an *export*), and runs
+  the tests there, offline, under bubblewrap. Nothing an agent leaves lying around in its working directory can change
+  the result. See [docs/sandbox.md](docs/sandbox.md).
+- **Test-first is checked.** After an implement attempt passes the gate, the orchestrator runs only the tests the
+  attempt added or changed against the previous commit's code. They must fail there (the *red check*). Tests that
+  already pass without the new code are refused. See [docs/stacks.md](docs/stacks.md).
+- **Test strength is sampled.** Once every stage is green, the *mutation check* changes the code one token at a time
+  (a comparison, an operator, a literal) and reruns the tests. If too few changes are noticed by a failing test, the
+  gate is red and names the survivors. See [docs/stacks.md](docs/stacks.md).
+- **Accepted tests are frozen.** Tests that earlier issues committed cannot be removed, shrunk or broken by a later
+  attempt unless the plan said that issue may revise them. See [docs/stacks.md](docs/stacks.md).
+- **Hidden acceptance scenarios.** A separate session writes executable scenarios from the PRD. The orchestrator moves
+  them out of the repository before any implementing starts and runs them itself at review and at ship. The
+  implementer never sees them; the reviewer is told only each scenario's id, title and pass or fail. See
+  [docs/hidden-scenarios.md](docs/hidden-scenarios.md).
+- **A different model reviews.** With the default configuration the implementer is Sonnet and the reviewer is Opus,
+  and the review must show evidence (a command and its output, or `file:line`) for every blocker or major finding.
+  The `cheap` profile is the exception: it uses Haiku for every node. See [docs/pipeline.md](docs/pipeline.md).
+
+The orchestrator also bounds every loop (plan revisions, attempts per issue, implement runs, review rounds, retries),
+caps spend per session and per run, saves a checkpoint after every node, and keeps an outage (a dropped connection, a
+429 or 5xx from the API) apart from a failed attempt. Planning nodes may write only their own artifact.
+
+## Stacks
+
+A *stack* is the factory's own definition of how one language is built and judged: the setup command, the named gate
+stages, the count rule, minimum metrics, forbidden paths and a guide for the agents. The agent that is judged
+cannot change it. Three ship in `stacks/`; a build has one, chosen with `--stack` or by the decide step.
+
+| stack | setup | gate stages (in order) |
+|---|---|---|
+| `python` | `uv sync --locked --all-groups` | `format` and `lint` (ruff), `types` (mypy), `arch` (import-linter and a factory check), `test` (pytest with coverage) |
+| `go` | `GOTOOLCHAIN=local go mod vendor` | `format` (gofmt), `vet` (go vet), `lint` (golangci-lint), `arch` (depguard and a factory check), `test` (go test) |
+| `kotlin` | `sh gradle/gate.sh setup` | `format` (ktlint), `lint` (detekt), `compile` (warnings are errors), `arch`, `test` (JUnit with JaCoCo coverage) |
+
+Each stack requires at least 80% coverage and has a mutation check. The judges (linters, type checker, the Gradle
+distribution) are installed once by you into a *toolbox* outside any build, pinned by hash, and bound read-only into
+the sandbox, so a build cannot replace them. A run never downloads a judge. Each stack also ships a fixture project and
+a directory of seeded defects: known-bad changes, each of which must turn the gate red at one particular stage.
+`bin/factory stacks check <name>` runs the fixture and every defect through the real gate, so you can see that each
+stage still catches what it is meant to catch. Details: [docs/stacks.md](docs/stacks.md).
+
+## Services
+
+A build whose production store is Postgres is judged against a real Postgres, not against SQLite or a fake. When the
+build asks for it (`--service postgres`, or the decide step chooses it), the orchestrator starts a Postgres container
+with Docker, outside every sandbox, and resets the database before every stage, mutant and scenario. The only way in
+from the sandbox is one Unix socket, bound read-only. No session ever sees Docker. The image is pinned by digest in
+`config.toml` and is pulled only by `bin/factory services pull postgres`. Postgres is the only service. Details:
+[docs/services.md](docs/services.md).
+
+## Requirements
+
+- Linux. The sandbox (bubblewrap) supports x86_64 and aarch64 and fails closed on other machine types, but the Go toolbox
+  installs a linux-amd64 build of golangci-lint, so Go builds need x86_64. `[sandbox] mode = "off"` is the unsafe
+  fallback, see below. `kernel.yama.ptrace_scope` should be 1 or more; `bin/factory sandbox-check` fails
+  when it is 0.
+- Python 3.11 or later (the code uses `tomllib`; it is developed and tested with Python 3.14) and git 2.40 or later.
+  The orchestrator has no third-party Python dependencies.
+- `bwrap` (bubblewrap). With the default `mode = "bwrap"` the run refuses to start when it is missing or not working.
+- The Claude Code CLI (`claude`), logged in. Sessions use that login and the full model IDs named in `config.toml`.
+  For long unattended runs set `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`); a stored login that is about to
+  expire is refused before a session starts.
+- Per stack: `uv` and `python3` for Python; `go` for Go; a JDK 17 or later for Kotlin (installing the Kotlin toolbox
+  also needs `curl` and `unzip`). A toolchain that lives under your home directory must be listed in
+  `[sandbox] home_readable` (in `config.local.toml`, which then lists every path), because the sandbox hides everything
+  else in `~`.
+- Docker, only for Postgres: the `docker` CLI and a daemon that answers on a local Unix socket under `/run`.
+
+## Install and first build
+
+There is nothing to install for the orchestrator itself: run it from a clone.
+
+```bash
+git clone https://github.com/Joao-Pedro-MB/software-factory.git && cd software-factory
+bin/factory sandbox-check                  # probes bubblewrap and the isolation policies; every line should say ok
+bin/factory stacks install python          # one toolbox per stack you want (network on); also: go, kotlin
+bin/factory stacks list                    # each stack: allowed? its tools, is the toolbox installed?
+bin/factory services pull postgres         # optional, needs Docker: pulls the pinned image, then checks it
+bin/factory services check postgres        # PASS/FAIL lines, and timings of start, reset and removal
+bin/factory new --profile cheap --stack python "A CLI that counts words in text files"   # a first, cheap build
+bin/factory status <slug>                  # where a run is; <slug> is the build's directory name under builds_dir (or what --slug gave)
+bin/factory resume <slug>                  # continue after Ctrl-C or a crash
+bin/factory resume <slug> --retry          # continue after a FAILED run, once you have fixed the cause
+```
+
+Before the first build, open `config.toml`. The default `builds_dir` is `~/software-factory-builds`; change it to where
+you want builds to go. Values that belong to your machine alone (this one, and the path of a toolchain under your home)
+go in `config.local.toml` next to it, which git ignores and which replaces the same key of `config.toml` (see
+[docs/settings.md](docs/settings.md)). Without `--stack` the decide step chooses among the stacks that can run on your
+machine, and a stack whose toolbox is missing is left out with a note that gives the command to run. Without Docker the
+build simply has no Postgres. Exit codes of `new` and `resume`: 0 complete, 2 partial, 3 paused at a gate, 4 stopped at a
+gate, 1 failed or not finished. Every command and flag is in [docs/usage.md](docs/usage.md) and in
+`bin/factory --help`.
+
+## What a run costs and where it goes
+
+Every run has a hard USD cap, and so does every session. These are the defaults in `config.toml`:
+
+- `total_budget_usd = 25.0` for a run. Per-session caps: 3.0 by default, 4.0 for implement and review, 1.0 for ship.
+  `--budget N` overrides the run cap, and `resume --retry --budget N` raises it after a run ran out.
+- Models: Opus for decide, prd, review and holdout; Sonnet for research, plan review, issues, scaffold and implement;
+  Haiku for ship. Reasoning effort is set per node. The full model IDs are pinned in `[models]`.
+- `--profile cheap` puts Haiku on every node at low effort, caps the run at $4, allows at most 3 issues, 2 attempts per
+  issue and 2 review rounds. It is meant for checking the plumbing. The builds in `reports/` were all made with it. No
+  report there covers a build at the default profile, so this repository documents no measured cost for one.
+- `bin/factory stats` lists cost, outcomes and friction for every run on this machine.
+
+Where things are written (all of it is configurable; read `config.toml`):
+
+- Builds: `<builds_dir>/<slug>`, each its own git repository. Default `~/software-factory-builds`; `config.local.toml` can name another.
+- Run state, event log and session logs, with the sandbox on: `~/.local/state/software-factory/sandbox/<slug>/run/`.
+  With the sandbox off they are in `.factory/` of the build.
+- Hidden scenarios: `~/.local/state/software-factory/holdouts/<slug>/`, outside the build.
+- Toolboxes: `~/.local/state/software-factory/toolbox/`.
+- Bench sweeps: `<builds_dir>/bench/<sweep>/`.
+
+## Safety model
+
+Everything a build runs (each `claude -p` session, the tests, the setup command, each hidden scenario, and the
+orchestrator's own git calls on the workspace) runs inside bubblewrap. Each build gets a private home directory bound
+over your real one, the rest of the filesystem is read-only, only the workspace is writable (its `.git` is not), and
+tests and scenarios run with the network off. Agents cannot commit, tag or push, and the environment is scrubbed of
+credential-looking variables. The sandbox does not protect against everything. A session holds your Claude token and has
+network access, so it could exfiltrate that token. The setup command is agent-chosen code that runs with the network on.
+A test the agent wrote can be weak or dishonest, and only the review and the hidden scenarios catch that. With
+`[sandbox] mode = "off"` nothing is contained. This tool runs model-written code on your machine and spends money on
+your account. Read [docs/sandbox.md](docs/sandbox.md) for the guarantees and the documented limits, and
+[SECURITY.md](SECURITY.md) for how to report a vulnerability.
+
+## Measuring the factory itself
+
+`bin/factory bench run` builds a set of the owner's ideas and grades each result with scenarios the factory did not
+write. `bench/ideas/` holds six: a small smoke test (`wordcount`) and five data-intensive briefs (`ledger`,
+`ingest-retry`, `sessions`, `inventory`, `orders-pg`), each with 14 to 18 grading scenarios written from the brief alone.
+`bin/factory bench report <sweep>` prints success rates with 95% confidence intervals, cost, how often the factory's own
+hidden-scenario verdict agrees with the owner's, and a comparison of variants (a *variant* is an overlay on the
+configuration, such as a different model or a skipped node). A sweep refuses to start above `--max-spend`, and
+`bench run` refuses to start with the sandbox off or from a checkout outside your home directory. With few trials the
+intervals overlap and the report says so. See [docs/bench.md](docs/bench.md) and [bench/README.md](bench/README.md).
+
+## Known limits
+
+- Builds at the cheapest profile have so far shipped `partial`, not complete.
+- Kotlin's mutation check is slow: 22 to 38 seconds per changed line, and about a third of a Kotlin build's time.
+- A test that is weakened while the code still passes it is caught only by the review, not mechanically.
+- Postgres is the only service. There are no message brokers.
+- Linux only. It needs a Claude Code login and it spends real money; the caps bound that spend but do not make it small.
+- The mutation check samples the pure domain and application layers. A build that keeps its logic in adapters or in the
+  entry point gives it little to change, and only the review sees that.
+- Some of the guarantees depend on the sandbox. `docs/sandbox.md` lists what it does not close.
+
+## Documentation
+
+| file | what it covers |
+|---|---|
+| [docs/README.md](docs/README.md) | A map of everything under `docs/` |
+| [docs/pipeline.md](docs/pipeline.md) | The graph node by node, why it can run unattended, issue dependencies, criterion tracing |
+| [docs/sandbox.md](docs/sandbox.md) | The sandbox, exports, the guarantees and the limits they leave |
+| [docs/hidden-scenarios.md](docs/hidden-scenarios.md) | Hidden acceptance scenarios: who writes them, where they are kept, when they run |
+| [docs/usage.md](docs/usage.md) | Commands, gates, partial or complete, skills and agents |
+| [docs/existing-projects.md](docs/existing-projects.md) | `factory change`: an issue of an existing repository, ending in a draft pull or merge request |
+| [docs/reports-and-lessons.md](docs/reports-and-lessons.md) | The factory report, stats, the event log, the retro and lessons |
+| [docs/bench.md](docs/bench.md) | `bench run`, variants, resuming a sweep, `bench report` |
+| [docs/stacks.md](docs/stacks.md) | Stacks, staged gates, toolbox, red check, frozen tests, mutation check |
+| [docs/services.md](docs/services.md) | The Postgres service and how it is kept away from the build |
+| [docs/settings.md](docs/settings.md) | Experiment flags, fallback models, session isolation, plugin, MCP |
+| [docs/development.md](docs/development.md) | Working on the factory itself, and how it is tested |
+| [docs/next-steps.md](docs/next-steps.md) | What is left to do, in the order it should be taken |
+| [bench/README.md](bench/README.md) | The bench ideas, grading scenarios and what a sweep costs |
+| [reports/](reports/README.md) | Build reports and research reports |
+| [research_notes/](research_notes/README.md) | The source notes behind the research reports |
+| [docs/adr/](docs/adr) | Architecture decision records |
+
+## Repository layout
+
+- `factory/`: the orchestrator, standard-library Python only (graph runner, nodes, gate, sandbox, services, bench).
+- `bin/`: `bin/factory`, the command-line entry point.
+- `prompts/`: the prompt of each node, the rules every session reads, and per-stack and per-service blocks.
+- `stacks/`: the three stacks: definition, guide, pinned files, fixture project and seeded defects.
+- `services/`: the scripts the Postgres container runs (`start.sh`, `setup.sql`, `reset.sql`).
+- `bench/`: the owner's ideas and grading scenarios, variants, and reference programs that prove the scenarios.
+- `.claude-plugin/`: the manifest that lets you install the `factory` plugin into your own Claude Code from a clone.
+- `plugin/`: the Claude Code plugin `factory` loaded into every session: method skills and read-only review subagents.
+- `plugin-stack/`: the plugin `factory-stack`, loaded only for builds that have a stack.
+- `mcp/`: an example MCP configuration. No MCP server is enabled.
+- `tests/`: the test suite.
+- `docs/`: the manual, decision records and design records.
+- `reports/`: reports of real builds and research reports.
+- `research_notes/`: source notes behind the research reports.
+- `config.toml`: every setting, with comments. `config.local.toml` (git-ignored, yours) holds the values of your own
+  machine.
+
+## Development
+
+```bash
+python3 -m unittest discover -s tests -v   # fake model, real git, real test gate: calls no model and costs nothing
+```
+
+The suite takes about 22 minutes. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to set up, what else can be run, and
+the project's conventions.
+
+## License
+
+software-factory is released under the MIT License. See [LICENSE](LICENSE). Text adapted from third-party projects
+under `plugin/` and `plugin-stack/` is listed with its upstream licences in `plugin/PROVENANCE.md` and
+`plugin-stack/PROVENANCE.md`, and the Apache-2.0 text is in `plugin/licenses/`.

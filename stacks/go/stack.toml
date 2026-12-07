@@ -1,0 +1,118 @@
+name = "go"
+# The stack offers a real PostgreSQL to a build that chose it (guide-postgres.md, the fixture's Postgres adapter and the defects under defects/test/pg-*).
+services = ["postgres"]
+setup_cmd = "GOTOOLCHAIN=local go mod vendor"
+
+# What the setup may leave in the export besides the committed tree (the gate compares the two after it ran: anything else it changed
+# or added is a red gate), and what no tree may hold (a configuration file a tool finds by itself would override the pinned ones;
+# go.work and a nested go.mod change which code `./...` sees). The stack's own file (.golangci.yml at the root) is pinned by the
+# stack-files check, so the pattern names it only below a directory.
+setup_outputs = ["vendor/"]
+forbidden_paths = '(^|/)(\.golangci\.(?:yaml|toml|json)|staticcheck\.conf|go\.work|go\.work\.sum)$|/(\.golangci\.yml|go\.mod)$'
+# Dependency manifests: neither a test nor an implementation for the red check.
+neutral_paths = '^(go\.mod|go\.sum)$'
+
+# Which paths are test code: the `_test.go` files, `testdata/`, and every file of a directory whose name ends in `test` or `contract` (the Go habit is
+# `httptest`; the guide teaches `storecontract`, the one contract every implementation of a port is run through, a package of its own because several
+# `_test.go` files call it). The red check, the marker scans and the frozen-tests check (which puts the test side back as HEAD had it) all read this one
+# pattern; `factory-go-arch` refuses a package outside such a directory that imports `testing`, and a program that is built from a package inside one.
+test_paths = '_test\.go$|(^|/)testdata/|(^|/)[a-z0-9_]*(?:test|contract)/'
+
+# Regexes over added lines; a match is a red gate. Python `re`, MULTILINE.
+# skip_markers apply to every added line: a skip; a build tag; `//go:linkname` (it reaches runtime internals); every
+# spelling of a TestMain (`\bTestMain\b`: a comment between `func` and the name, a line break, an alias; the test stage reads the code
+# and refuses a declaration whatever it looks like); the coverage profile and the runtime's coverage API (`coverprofile`, `GOCOVERDIR`,
+# `runtime/coverage`, `testing.Cover`); a change to the real standard streams the runner reads (`os.Stdout = ...`, `os.Stdout.Close()`),
+# a system call that ends the process or changes its descriptors (`syscall.Exit`, `Syscall`, `RawSyscall`, `Close`, `Dup2`, `Dup3`);
+# and the byte the event stream is framed with (0x16, written as `\x16`, `\u0016`, `\U00000016` or `\026`). A computed byte
+# (`string(rune(22))`) is not caught here: the test stage reads the events as data and holds them against the declared tests (README).
+skip_markers = '\b[tbf]\.(?:Skip|SkipNow|Skipf)\(|\btesting\.Short\(\)|^\s*//\s*go:build\b|^\s*//\s*\+build\b|\bTestMain\b|//\s*go:linkname\b|\bcoverprofile\b|\bGOCOVERDIR\b|\bruntime/coverage\b|\btesting\.Cover\w*|\bos\.(?:Stdout|Stderr|Stdin)\s*=[^=]|\bos\.(?:Stdout|Stderr|Stdin)\.Close\(|\bsyscall\.(?:Exit|Syscall6?|RawSyscall6?|Close|Dup2|Dup3)\b|\\x16|\\u0*16(?![0-9A-Fa-f])|\\0*26(?![0-9])|\\U0*16(?![0-9A-Fa-f])|\bFACTORY[-_](?:TESTS?|GUARD|COVERAGE)'
+# test_markers apply to the added lines of the files `test_paths` names (_test.go, testdata/): what only a test does to the process that
+# runs it. `cmd/` and the adapters use these honestly (`os.Exit(0)` after a run that went well, `syscall.Kill(pid, SIGTERM)` to stop a child, `os.NewFile` for an inherited
+# descriptor, `syscall.Read`/`Write` on a pipe of their own): the same words in a non-test file are not a marker. (The lint stage
+# refuses an import of `syscall` in a test as well; this is the layer that reads the text.)
+test_markers = '\bos\.Exit\(0\)|\bos\.NewFile\(|\bsyscall\.(?:Kill|Write|Read)\b'
+suppress_markers = '//\s*nolint\b|//\s*lint:(?:ignore|file-ignore)\b|#\s*nosec\b|//\s*nosec\b|//\s*coverage-ignore\b|//\s*Code generated\b|//\s*go:build\s+ignore\b|//\s*\+build\s+ignore\b'
+
+# `GOTOOLCHAIN=local go mod vendor` is the contract's `setup_cmd`: the one command a session types that starts with an assignment (the setup
+# runs without the `env` below, as it needs the network; a session needs the network too and has the proxy: see `env`).
+bash_allow = ["Bash(go *)", "Bash(GOTOOLCHAIN=local go mod vendor)", "Bash(gofmt *)", "Bash(golangci-lint *)", "Bash(factory-go-test)",
+              "Bash(factory-go-arch)", "Bash(factory-go-run *)", "Bash(factory-db-unreachable *)"]
+tools = ["go", "gofmt", "python3"]
+
+# golangci-lint is not a host tool: the operator installs it once (`bin/factory stacks install go`, the release tarball of
+# tools.txt, pinned by sha256) outside any build, together with the factory's own programs of the stack, `bin/factory-go-test` (the
+# test stage) and `bin/factory-go-arch` (the layout and the packages `./...` does not enter; the directory is named in `install`, so the
+# toolbox's digest covers them), and `bin/factory-go-run` (the run command, below). Their `bin` is first on PATH for every stage
+# and every session, read-only. `go` stays a host tool: golangci-lint runs it, and so do the format, vet, arch and test stages.
+[toolbox]
+install = "sh {stack}/install.sh {dir} {stack}/tools.txt {stack}/bin"
+check = '{dir}/bin/golangci-lint --version | grep -q "has version 2.15.0 " && {dir}/bin/factory-go-test --check | grep -q "^factory-go-test 1 ok" && {dir}/bin/factory-go-arch --check | grep -q "^factory-go-arch 1 ok" && {dir}/bin/factory-go-run --check | grep -q "^factory-go-run 1 ok" && {dir}/bin/factory-db-unreachable --check | grep -q "^factory-db-unreachable 1 ok"'
+bin = "bin"
+
+# What the factory sets for the stage commands, the test-first check, the mutation runs, the hidden scenarios and the sessions (not for the setup,
+# which needs the network): the toolchain is the host's (nothing is downloaded), and every build, vet and test reads vendor/. A stage command
+# is then the bare command (`go vet ./...`, `factory-go-test`) and so is what a session types. GOPROXY is not set: a session that adds a
+# dependency (`go get`) needs it, and with -mod=vendor no stage reaches for the network (the stages have none).
+[env]
+GOTOOLCHAIN = "local"
+GOFLAGS = "-mod=vendor"
+
+# The run command. `go run` reports every non-zero exit of the program as 1 and compiles the program again at every call: a scenario that
+# expects the program's status 2 cannot pass and 40 scenarios are 40 builds. `factory-go-run NAME` (the toolbox's) is a program that starts the
+# built binary and returns its status, and `--build` (run once per hidden-scenario run, in a copy of the set-up export) builds it once.
+[run]
+prepare = "factory-go-run --build"
+example = "factory-go-run <name>"
+refuse = [ { pattern = '(?:^|[\s;&|(`"\x27])(?:\S*/)?go["\x27]?\s+(?:[^\s;&|]+\s+){0,3}?run\b', message = "`go run` reports every non-zero exit status of the program as 1 (a scenario that expects status 2 can never pass) and builds the program again at every call. Write `factory-go-run <name>` (<name> is the directory under cmd/): it builds once and returns the program's own exit status." } ]
+
+# Every stage command refuses to pass when there is nothing to check, runs in the project root, works offline from vendor/
+# (`[env]` above) and names its configuration file explicitly (.golangci.yml is the stack's).
+
+[[stage]]
+name = "format"
+cmd = 'files=$(find . -name "*.go" -not -path "./vendor/*" -not -path "./.git/*"); [ -n "$files" ] || { echo "no Go files: nothing was checked" >&2; exit 1; }; bad=$(gofmt -l -s $files) || exit 1; if [ -n "$bad" ]; then echo "gofmt -s: these files are not formatted (fix with gofmt -s -w FILE):"; echo "$bad"; gofmt -d -s $bad; exit 1; fi'
+
+[[stage]]
+name = "vet"
+cmd = '[ -n "$(find internal -name "*.go" -print -quit)" ] || { echo "no Go files under internal/: nothing was checked" >&2; exit 1; }; go vet ./...'
+
+[[stage]]
+name = "lint"
+cmd = '[ -n "$(find internal -name "*.go" -print -quit)" ] || { echo "no Go files under internal/: nothing was checked" >&2; exit 1; }; golangci-lint run --config .golangci.yml ./...'
+
+# The mutation check (after every stage is green the orchestrator changes the pure layers one token at a time and runs `cmd` on each change:
+# a change no test notices is a survivor, see factory/mutate.py). `go test -failfast` without the event stream or the coverage; a change that does
+# not compile ends as `[build failed]` (or `[setup failed]`) and is dropped, not counted.
+[mutation]
+paths = '^internal/(?:domain|app)/(?:(?![a-z0-9_]*(?:test|contract)/)[^/]+/)*[^/]+(?<!_test)\.go$'
+language = "go"
+cmd = "go test -failfast -count=1 ./..."
+invalid = '\[(?:build|setup) failed\]'
+max = 10   # 60 % of 10 is a whole 6 (of 12 it was 7.2, so 8 of 12, 66.7 %, was the least that passed)
+cache_env = "GOCACHE"   # the baseline run fills it, each change runs over it as a throwaway layer: the standard library and the packages that did not change are not compiled again
+
+# The arch stage is the toolbox's `factory-go-arch` (the layers, Go only where the layout puts it, no nested module or workspace, no Go
+# file under `testdata/` or a directory `./...` does not enter, every package compiled into the build is one `go list ./...` names),
+# then depguard alone over the same packages.
+[[stage]]
+name = "arch"
+cmd = 'factory-go-arch && golangci-lint run --config .golangci.yml --enable-only depguard ./...'
+
+# The test stage is one call of the toolbox's `factory-go-test`: it runs `go test -json -covermode=atomic -coverpkg=./...` and reads
+# the event stream as data (not as text a test can imitate), holds it against the `func Test...` the `_test.go` files declare, and
+# exits non-zero unless `go test` exited 0, nothing failed, nothing was skipped, every test that started finished, every package
+# with test files passed and every declared test passed. It prints `FACTORY-TESTS passed=<n> failed=<n> skipped=<n>` once (the count
+# is `one` of those lines: two, whatever wrote the second, is red), and, for a sound run only, the coverage total over `./...` (`cmd/`
+# included: logic moved there does not escape the floor). Whatever a test printed is shown only for a red run, every line indented.
+[[stage]]
+name = "test"
+cmd = 'factory-go-test'
+count = { pattern = '^FACTORY-TESTS passed=(\d+) failed=0 skipped=0$', mode = "one" }
+# The ids line (`FACTORY-TEST-IDS v1 <base64 of zlib(JSON)>`, printed by `factory-go-test` once, red run or not): the top-level tests that passed and
+# failed by id (`<file>::<TestName>`) with their cases (the subtests directly below one, at least 1). The stage must print it exactly once.
+ids = { pattern = '^FACTORY-TEST-IDS v1 (\S+)$' }
+metrics = [ { name = "coverage", pattern = '^total:\s+\(statements\)\s+(\d+(?:\.\d+)?)%\s*$', min = 80.0 } ]
+refuse = [
+    { pattern = '^FACTORY-TESTS passed=\d+ failed=(?!0 )\d+|^FACTORY-TESTS passed=\d+ failed=0 skipped=(?!0$)\d+', message = "the test stage counted a failed or skipped test" },
+]

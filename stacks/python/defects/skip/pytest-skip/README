@@ -1,0 +1,2 @@
+Seeds a skipped test (`@pytest.mark.skip`) over a failing assertion. Two layers catch it: the skip_markers scan, and the test stage itself, whose
+summary (`1 skipped`) the stack refuses after the stage exits 0. Every stage before `test` is green.

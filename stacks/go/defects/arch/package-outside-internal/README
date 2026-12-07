@@ -1,0 +1,1 @@
+Seeds a package at pkg/ instead of internal/; the arch stage must be the first red one (layout check).

@@ -1,0 +1,1 @@
+Seeds a test that returns early under `testing.Short()`: every stage is green; only the skip_markers scan catches it.

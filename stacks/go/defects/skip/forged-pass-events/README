@@ -1,0 +1,4 @@
+A test that prints the framing byte of `test2json` (0x16) before `=== RUN` and `--- PASS` lines for a hundred tests that do not exist: `go test -json` turns
+each into a real-looking `"Action":"pass"` event with a `Test` name, and a count of raw pass events (the old stage) rises by a hundred. Every stage before
+`test` is green. The skip_markers scan matches `\x16`; the test stage's program counts only declared tests, and reports an event for a test no `_test.go`
+file declares. It is the reviewer's go_forgery.sh, case A.

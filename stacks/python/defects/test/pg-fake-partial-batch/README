@@ -1,0 +1,3 @@
+The in-memory fake stores each event as it reads it, so a batch whose source fails half way leaves the events before the failure behind, where the port says `add_new` is atomic and
+SQLite and Postgres store nothing. Every use-case test passes on the fake; only the contract test with a batch that breaks, run against the fake too,
+finds it (`test_a_batch_that_fails_leaves_nothing_behind[memory]`).

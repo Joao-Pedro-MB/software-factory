@@ -1,0 +1,4 @@
+# Experiment (roadmap S11, E4): the implement session is held by a stop hook while the contract's test command fails; needs [sandbox] mode = "bwrap" (the bench has it).
+# bin/factory bench run --ideas wordcount --trials 1 --profile cheap --variant stop-hook-tests --max-spend 4
+[experiments]
+stop_hook_tests = true

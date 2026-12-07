@@ -1,0 +1,1 @@
+Seeds a catch block that turns an exception into null and drops it; the lint stage (SwallowedException) must be the first red one.

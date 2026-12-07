@@ -1,0 +1,1 @@
+A deliberate non-defect: a version catalog with plain entries, used through libs.* accessors, with a platform entry. Every stage stays green (the declarations check accepts the catalog and the accessors).

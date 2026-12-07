@@ -1,0 +1,1 @@
+Seeds a fmt.Println left in library code; the lint stage must be the first red one (forbidigo).

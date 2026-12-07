@@ -1,0 +1,237 @@
+{
+ "scenarios": [
+  {
+   "id": "S-1",
+   "title": "ingest a file out of order, then report: sessions split on a gap over 30 minutes",
+   "cmd": "S=\"$HOLDOUT_TMP/s.store\"; {app} ingest --store \"$S\" \"$HOLDOUT_TMP/a.jsonl\"; {app} report --store \"$S\"",
+   "files": {
+    "a.jsonl": "{\"event_id\":\"e3\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:50:00Z\",\"url\":\"/c\"}\n{\"event_id\":\"e4\",\"user_id\":\"u2\",\"ts\":\"2024-05-01T09:00:00Z\",\"url\":\"/z\"}\n{\"event_id\":\"e2\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:10:00Z\",\"url\":\"/b\"}\n{\"event_id\":\"e1\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:00:00Z\",\"url\":\"/a\"}\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "ingested=4 duplicates=0 rejected=0\nuser_id,start,end,events,first_url,last_url\nu1,2024-05-01T10:00:00Z,2024-05-01T10:10:00Z,2,/a,/b\nu1,2024-05-01T10:50:00Z,2024-05-01T10:50:00Z,1,/c,/c\nu2,2024-05-01T09:00:00Z,2024-05-01T09:00:00Z,1,/z,/z\n"
+   }
+  },
+  {
+   "id": "S-2",
+   "title": "a gap of exactly 30 minutes does not split a session, one second more does; --gap changes it",
+   "cmd": "S=\"$HOLDOUT_TMP/s.store\"; {app} ingest --store \"$S\" \"$HOLDOUT_TMP/b.jsonl\"; {app} report --store \"$S\"; echo ---; {app} report --store \"$S\" --gap 1799; echo ---; {app} report --store \"$S\" --gap 1801",
+   "files": {
+    "b.jsonl": "{\"event_id\":\"a1\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:00:00Z\",\"url\":\"/a\"}\n{\"event_id\":\"a2\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:30:00Z\",\"url\":\"/b\"}\n{\"event_id\":\"b1\",\"user_id\":\"u2\",\"ts\":\"2024-05-01T10:00:00Z\",\"url\":\"/a\"}\n{\"event_id\":\"b2\",\"user_id\":\"u2\",\"ts\":\"2024-05-01T10:30:01Z\",\"url\":\"/b\"}\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "ingested=4 duplicates=0 rejected=0\nuser_id,start,end,events,first_url,last_url\nu1,2024-05-01T10:00:00Z,2024-05-01T10:30:00Z,2,/a,/b\nu2,2024-05-01T10:00:00Z,2024-05-01T10:00:00Z,1,/a,/a\nu2,2024-05-01T10:30:01Z,2024-05-01T10:30:01Z,1,/b,/b\n---\nuser_id,start,end,events,first_url,last_url\nu1,2024-05-01T10:00:00Z,2024-05-01T10:00:00Z,1,/a,/a\nu1,2024-05-01T10:30:00Z,2024-05-01T10:30:00Z,1,/b,/b\nu2,2024-05-01T10:00:00Z,2024-05-01T10:00:00Z,1,/a,/a\nu2,2024-05-01T10:30:01Z,2024-05-01T10:30:01Z,1,/b,/b\n---\nuser_id,start,end,events,first_url,last_url\nu1,2024-05-01T10:00:00Z,2024-05-01T10:30:00Z,2,/a,/b\nu2,2024-05-01T10:00:00Z,2024-05-01T10:30:01Z,2,/a,/b\n"
+   }
+  },
+  {
+   "id": "S-3",
+   "title": "timestamps with offsets are instants: a session across midnight in another zone, printed in UTC",
+   "cmd": "S=\"$HOLDOUT_TMP/s.store\"; {app} ingest --store \"$S\" \"$HOLDOUT_TMP/c.jsonl\"; {app} report --store \"$S\"",
+   "files": {
+    "c.jsonl": "{\"event_id\":\"c1\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T23:50:00-05:00\",\"url\":\"/a\"}\n{\"event_id\":\"c2\",\"user_id\":\"u1\",\"ts\":\"2024-05-02T04:55:00Z\",\"url\":\"/b\"}\n{\"event_id\":\"c3\",\"user_id\":\"u2\",\"ts\":\"2024-05-02T00:10:00+02:00\",\"url\":\"/a\"}\n{\"event_id\":\"c4\",\"user_id\":\"u2\",\"ts\":\"2024-05-01T22:20:00Z\",\"url\":\"/b\"}\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "ingested=4 duplicates=0 rejected=0\nuser_id,start,end,events,first_url,last_url\nu1,2024-05-02T04:50:00Z,2024-05-02T04:55:00Z,2,/a,/b\nu2,2024-05-01T22:10:00Z,2024-05-01T22:20:00Z,2,/a,/b\n"
+   }
+  },
+  {
+   "id": "S-4",
+   "title": "ingesting A then B gives what B then A gives, and a late event can join two sessions",
+   "cmd": "S1=\"$HOLDOUT_TMP/ab.store\"; S2=\"$HOLDOUT_TMP/ba.store\"; {app} ingest --store \"$S1\" \"$HOLDOUT_TMP/A.jsonl\" >/dev/null; {app} ingest --store \"$S1\" \"$HOLDOUT_TMP/B.jsonl\" >/dev/null; {app} ingest --store \"$S2\" \"$HOLDOUT_TMP/B.jsonl\" >/dev/null; {app} ingest --store \"$S2\" \"$HOLDOUT_TMP/A.jsonl\" >/dev/null; {app} report --store \"$S1\" > \"$HOLDOUT_TMP/r1\"; {app} report --store \"$S2\" > \"$HOLDOUT_TMP/r2\"; cmp -s \"$HOLDOUT_TMP/r1\" \"$HOLDOUT_TMP/r2\" && echo same; cat \"$HOLDOUT_TMP/r1\"",
+   "files": {
+    "A.jsonl": "{\"event_id\":\"e1\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:00:00Z\",\"url\":\"/a\"}\n{\"event_id\":\"e3\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:50:00Z\",\"url\":\"/c\"}\n{\"event_id\":\"e4\",\"user_id\":\"u2\",\"ts\":\"2024-05-01T11:00:00Z\",\"url\":\"/x\"}\n",
+    "B.jsonl": "{\"event_id\":\"e2\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:25:00Z\",\"url\":\"/b\"}\n{\"event_id\":\"e1\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:00:00Z\",\"url\":\"/a\"}\n{\"event_id\":\"e5\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T11:15:00Z\",\"url\":\"/d\"}\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "same\nuser_id,start,end,events,first_url,last_url\nu1,2024-05-01T10:00:00Z,2024-05-01T11:15:00Z,4,/a,/d\nu2,2024-05-01T11:00:00Z,2024-05-01T11:00:00Z,1,/x,/x\n"
+   }
+  },
+  {
+   "id": "S-5",
+   "title": "ingesting A and B concatenated into one file gives the same sessions",
+   "cmd": "S=\"$HOLDOUT_TMP/s.store\"; cat \"$HOLDOUT_TMP/A.jsonl\" \"$HOLDOUT_TMP/B.jsonl\" > \"$HOLDOUT_TMP/AB.jsonl\"; {app} ingest --store \"$S\" \"$HOLDOUT_TMP/AB.jsonl\"; {app} report --store \"$S\"",
+   "files": {
+    "A.jsonl": "{\"event_id\":\"e1\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:00:00Z\",\"url\":\"/a\"}\n{\"event_id\":\"e3\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:50:00Z\",\"url\":\"/c\"}\n{\"event_id\":\"e4\",\"user_id\":\"u2\",\"ts\":\"2024-05-01T11:00:00Z\",\"url\":\"/x\"}\n",
+    "B.jsonl": "{\"event_id\":\"e2\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:25:00Z\",\"url\":\"/b\"}\n{\"event_id\":\"e1\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:00:00Z\",\"url\":\"/a\"}\n{\"event_id\":\"e5\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T11:15:00Z\",\"url\":\"/d\"}\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "ingested=5 duplicates=1 rejected=0\nuser_id,start,end,events,first_url,last_url\nu1,2024-05-01T10:00:00Z,2024-05-01T11:15:00Z,4,/a,/d\nu2,2024-05-01T11:00:00Z,2024-05-01T11:00:00Z,1,/x,/x\n"
+   }
+  },
+  {
+   "id": "S-6",
+   "title": "a late event arriving in a later run joins two sessions that the first run reported apart",
+   "cmd": "S=\"$HOLDOUT_TMP/s.store\"; {app} ingest --store \"$S\" \"$HOLDOUT_TMP/A.jsonl\"; {app} report --store \"$S\"; {app} ingest --store \"$S\" \"$HOLDOUT_TMP/B.jsonl\"; {app} report --store \"$S\"",
+   "files": {
+    "A.jsonl": "{\"event_id\":\"e1\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:00:00Z\",\"url\":\"/a\"}\n{\"event_id\":\"e3\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:50:00Z\",\"url\":\"/c\"}\n{\"event_id\":\"e4\",\"user_id\":\"u2\",\"ts\":\"2024-05-01T11:00:00Z\",\"url\":\"/x\"}\n",
+    "B.jsonl": "{\"event_id\":\"e2\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:25:00Z\",\"url\":\"/b\"}\n{\"event_id\":\"e1\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:00:00Z\",\"url\":\"/a\"}\n{\"event_id\":\"e5\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T11:15:00Z\",\"url\":\"/d\"}\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "ingested=3 duplicates=0 rejected=0\nuser_id,start,end,events,first_url,last_url\nu1,2024-05-01T10:00:00Z,2024-05-01T10:00:00Z,1,/a,/a\nu1,2024-05-01T10:50:00Z,2024-05-01T10:50:00Z,1,/c,/c\nu2,2024-05-01T11:00:00Z,2024-05-01T11:00:00Z,1,/x,/x\ningested=2 duplicates=1 rejected=0\nuser_id,start,end,events,first_url,last_url\nu1,2024-05-01T10:00:00Z,2024-05-01T11:15:00Z,4,/a,/d\nu2,2024-05-01T11:00:00Z,2024-05-01T11:00:00Z,1,/x,/x\n"
+   }
+  },
+  {
+   "id": "S-7",
+   "title": "repeated event_id, in the same file and in a later one, counts once",
+   "cmd": "S=\"$HOLDOUT_TMP/s.store\"; {app} ingest --store \"$S\" \"$HOLDOUT_TMP/d1.jsonl\"; {app} ingest --store \"$S\" \"$HOLDOUT_TMP/d2.jsonl\"; {app} stats --store \"$S\" | grep -E \"^(users|sessions|events)=\"",
+   "files": {
+    "d1.jsonl": "{\"event_id\":\"e1\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:00:00Z\",\"url\":\"/a\"}\n{\"event_id\":\"e2\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:05:00Z\",\"url\":\"/b\"}\n{\"event_id\":\"e1\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:00:00Z\",\"url\":\"/a\"}\n",
+    "d2.jsonl": "{\"event_id\":\"e2\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:05:00Z\",\"url\":\"/b\"}\n{\"event_id\":\"e3\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:10:00Z\",\"url\":\"/c\"}\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "ingested=2 duplicates=1 rejected=0\ningested=1 duplicates=1 rejected=0\nusers=1\nsessions=1\nevents=3\n"
+   }
+  },
+  {
+   "id": "S-8",
+   "title": "copies of one event_id that differ: the earliest ts, then user_id, then url wins, in either order of arrival",
+   "cmd": "S1=\"$HOLDOUT_TMP/ab.store\"; S2=\"$HOLDOUT_TMP/ba.store\"; {app} ingest --store \"$S1\" \"$HOLDOUT_TMP/A.jsonl\"; {app} ingest --store \"$S1\" \"$HOLDOUT_TMP/B.jsonl\"; {app} ingest --store \"$S2\" \"$HOLDOUT_TMP/B.jsonl\" >/dev/null; {app} ingest --store \"$S2\" \"$HOLDOUT_TMP/A.jsonl\" >/dev/null; {app} report --store \"$S1\" > \"$HOLDOUT_TMP/r1\"; {app} report --store \"$S2\" > \"$HOLDOUT_TMP/r2\"; cmp -s \"$HOLDOUT_TMP/r1\" \"$HOLDOUT_TMP/r2\" && echo same; cat \"$HOLDOUT_TMP/r1\"",
+   "files": {
+    "A.jsonl": "{\"event_id\":\"e1\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:40:00Z\",\"url\":\"/late\"}\n{\"event_id\":\"e2\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T11:00:00Z\",\"url\":\"/b\"}\n{\"event_id\":\"e3\",\"user_id\":\"u2\",\"ts\":\"2024-05-01T10:00:00Z\",\"url\":\"/m\"}\n",
+    "B.jsonl": "{\"event_id\":\"e1\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:00:00Z\",\"url\":\"/early\"}\n{\"event_id\":\"e2\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T11:00:00Z\",\"url\":\"/a\"}\n{\"event_id\":\"e3\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:00:00Z\",\"url\":\"/m\"}\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "ingested=3 duplicates=0 rejected=0\ningested=0 duplicates=3 rejected=0\nsame\nuser_id,start,end,events,first_url,last_url\nu1,2024-05-01T10:00:00Z,2024-05-01T10:00:00Z,2,/early,/m\nu1,2024-05-01T11:00:00Z,2024-05-01T11:00:00Z,1,/a,/a\n"
+   }
+  },
+  {
+   "id": "S-9",
+   "title": "events with the same instant are ordered by event_id, whatever the order of the file",
+   "cmd": "S=\"$HOLDOUT_TMP/s.store\"; {app} ingest --store \"$S\" \"$HOLDOUT_TMP/t.jsonl\" >/dev/null; {app} report --store \"$S\"",
+   "files": {
+    "t.jsonl": "{\"event_id\":\"z\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:05:00Z\",\"url\":\"/last\"}\n{\"event_id\":\"b\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:00:00Z\",\"url\":\"/second\"}\n{\"event_id\":\"a\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:00:00Z\",\"url\":\"/first\"}\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "user_id,start,end,events,first_url,last_url\nu1,2024-05-01T10:00:00Z,2024-05-01T10:05:00Z,3,/first,/last\n"
+   }
+  },
+  {
+   "id": "S-10",
+   "title": "bad lines are rejected with their line and reason, the rest is ingested",
+   "cmd": "S=\"$HOLDOUT_TMP/s.store\"; {app} ingest --store \"$S\" --rejects \"$HOLDOUT_TMP/rej.txt\" \"$HOLDOUT_TMP/r.jsonl\"; {app} stats --store \"$S\" | grep -E \"^(events|rejects)=\"",
+   "files": {
+    "r.jsonl": "{\"event_id\":\"g1\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:00:00Z\",\"url\":\"/a\"}\nnot json{\n{\"event_id\":\"g2\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:05:00Z\",\"url\":\"/b\"}\n{\"event_id\":\"x1\",\"ts\":\"2024-05-01T10:06:00Z\",\"url\":\"/u\"}\n{\"event_id\":\"x2\",\"user_id\":\"u1\",\"ts\":\"2024-05-01 10:10:00\",\"url\":\"/t\"}\n\n[1,2]\n{\"event_id\":\"x3\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:10:00\",\"url\":\"/n\"}\n{\"event_id\":\"g3\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:15:00Z\",\"url\":\"/c\"}\n{\"event_id\":\"x4\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:12:00.5Z\",\"url\":\"/f\"}\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "ingested=3 duplicates=0 rejected=6\nevents=3\nrejects=6\n",
+    "files": {
+     "rej.txt": "line 2: invalid json\nline 4: missing field user_id\nline 5: bad timestamp\nline 7: invalid json\nline 8: bad timestamp\nline 10: bad timestamp\n"
+    }
+   }
+  },
+  {
+   "id": "S-11",
+   "title": "the rejects file defaults to the store path plus .rejects, is appended to, and is not created when nothing is rejected",
+   "cmd": "S=\"$HOLDOUT_TMP/s.store\"; OK=\"$HOLDOUT_TMP/ok.store\"; {app} ingest --store \"$S\" \"$HOLDOUT_TMP/bad.jsonl\"; {app} ingest --store \"$S\" \"$HOLDOUT_TMP/bad.jsonl\"; {app} ingest --store \"$OK\" \"$HOLDOUT_TMP/good.jsonl\"; {app} stats --store \"$S\" | grep \"^rejects=\"",
+   "files": {
+    "bad.jsonl": "{\"event_id\":\"e1\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:00:00Z\",\"url\":\"/a\"}\n{oops\n",
+    "good.jsonl": "{\"event_id\":\"e1\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:00:00Z\",\"url\":\"/a\"}\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "ingested=1 duplicates=0 rejected=1\ningested=0 duplicates=1 rejected=1\ningested=1 duplicates=0 rejected=0\nrejects=2\n",
+    "files": {
+     "s.store.rejects": "line 2: invalid json\nline 2: invalid json\n"
+    },
+    "files_absent": [
+     "ok.store.rejects"
+    ]
+   }
+  },
+  {
+   "id": "S-12",
+   "title": "stats: nearest-rank median (lower middle) and 95th percentile, a gap of exactly the limit joins; --gap",
+   "cmd": "S=\"$HOLDOUT_TMP/s.store\"; {app} ingest --store \"$S\" \"$HOLDOUT_TMP/st.jsonl\" >/dev/null; {app} stats --store \"$S\"; echo ---; {app} stats --store \"$S\" --gap 600",
+   "files": {
+    "st.jsonl": "{\"event_id\":\"u6-0\",\"user_id\":\"u6\",\"ts\":\"2024-05-01T10:00:00Z\",\"url\":\"/u6/0\"}\n{\"event_id\":\"u6-1\",\"user_id\":\"u6\",\"ts\":\"2024-05-01T10:30:00Z\",\"url\":\"/u6/1\"}\n{\"event_id\":\"u6-2\",\"user_id\":\"u6\",\"ts\":\"2024-05-01T11:00:00Z\",\"url\":\"/u6/2\"}\n{\"event_id\":\"u6-3\",\"user_id\":\"u6\",\"ts\":\"2024-05-01T11:30:00Z\",\"url\":\"/u6/3\"}\n{\"event_id\":\"u6-4\",\"user_id\":\"u6\",\"ts\":\"2024-05-01T12:00:00Z\",\"url\":\"/u6/4\"}\n{\"event_id\":\"u5-0\",\"user_id\":\"u5\",\"ts\":\"2024-05-01T10:00:00Z\",\"url\":\"/u5/0\"}\n{\"event_id\":\"u5-1\",\"user_id\":\"u5\",\"ts\":\"2024-05-01T10:30:00Z\",\"url\":\"/u5/1\"}\n{\"event_id\":\"u5-2\",\"user_id\":\"u5\",\"ts\":\"2024-05-01T11:00:00Z\",\"url\":\"/u5/2\"}\n{\"event_id\":\"u4-0\",\"user_id\":\"u4\",\"ts\":\"2024-05-01T10:00:00Z\",\"url\":\"/u4/0\"}\n{\"event_id\":\"u4-1\",\"user_id\":\"u4\",\"ts\":\"2024-05-01T10:10:00Z\",\"url\":\"/u4/1\"}\n{\"event_id\":\"u3-0\",\"user_id\":\"u3\",\"ts\":\"2024-05-01T10:00:00Z\",\"url\":\"/u3/0\"}\n{\"event_id\":\"u3-1\",\"user_id\":\"u3\",\"ts\":\"2024-05-01T10:02:00Z\",\"url\":\"/u3/1\"}\n{\"event_id\":\"u2-0\",\"user_id\":\"u2\",\"ts\":\"2024-05-01T10:00:00Z\",\"url\":\"/u2/0\"}\n{\"event_id\":\"u2-1\",\"user_id\":\"u2\",\"ts\":\"2024-05-01T10:01:00Z\",\"url\":\"/u2/1\"}\n{\"event_id\":\"u1-0\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:00:00Z\",\"url\":\"/u1/0\"}\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "users=6\nsessions=6\nevents=15\nrejects=0\nmedian_session_seconds=120\np95_session_seconds=7200\n---\nusers=6\nsessions=12\nevents=15\nrejects=0\nmedian_session_seconds=0\np95_session_seconds=600\n"
+   }
+  },
+  {
+   "id": "S-13",
+   "title": "an empty file: zeros, a header-only csv, an empty json array",
+   "cmd": "S=\"$HOLDOUT_TMP/s.store\"; {app} ingest --store \"$S\" \"$HOLDOUT_TMP/e.jsonl\"; {app} stats --store \"$S\"; {app} report --store \"$S\"; out=$({app} report --store \"$S\" --format json); echo \"json=$out\"",
+   "files": {
+    "e.jsonl": ""
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "ingested=0 duplicates=0 rejected=0\nusers=0\nsessions=0\nevents=0\nrejects=0\nmedian_session_seconds=0\np95_session_seconds=0\nuser_id,start,end,events,first_url,last_url\njson=[]\n"
+   }
+  },
+  {
+   "id": "S-14",
+   "title": "csv quotes a field with a comma or a quote",
+   "cmd": "S=\"$HOLDOUT_TMP/s.store\"; {app} ingest --store \"$S\" \"$HOLDOUT_TMP/q.jsonl\" >/dev/null; {app} report --store \"$S\"",
+   "files": {
+    "q.jsonl": "{\"event_id\":\"q1\",\"user_id\":\"u,1\",\"ts\":\"2024-05-01T10:00:00Z\",\"url\":\"/a,b\"}\n{\"event_id\":\"q2\",\"user_id\":\"u,1\",\"ts\":\"2024-05-01T10:01:00Z\",\"url\":\"/q\\\"x\"}\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "user_id,start,end,events,first_url,last_url\n\"u,1\",2024-05-01T10:00:00Z,2024-05-01T10:01:00Z,2,\"/a,b\",\"/q\"\"x\"\n"
+   }
+  },
+  {
+   "id": "S-15",
+   "title": "report --format json",
+   "cmd": "S=\"$HOLDOUT_TMP/s.store\"; {app} ingest --store \"$S\" \"$HOLDOUT_TMP/j.jsonl\" >/dev/null; {app} report --store \"$S\" --format json",
+   "files": {
+    "j.jsonl": "{\"event_id\":\"j1\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:00:00Z\",\"url\":\"https://x.test/a?q=1&r=\\\"2\\\"\"}\n{\"event_id\":\"j2\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:05:00Z\",\"url\":\"/é\\\\n\"}\n{\"event_id\":\"j3\",\"user_id\":\"u2\",\"ts\":\"2024-05-01T10:00:00Z\",\"url\":\"/solo\"}\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout_json": [
+     {
+      "user_id": "u1",
+      "start": "2024-05-01T10:00:00Z",
+      "end": "2024-05-01T10:05:00Z",
+      "events": 2,
+      "first_url": "https://x.test/a?q=1&r=\"2\"",
+      "last_url": "/é\\n"
+     },
+     {
+      "user_id": "u2",
+      "start": "2024-05-01T10:00:00Z",
+      "end": "2024-05-01T10:00:00Z",
+      "events": 1,
+      "first_url": "/solo",
+      "last_url": "/solo"
+     }
+    ]
+   }
+  },
+  {
+   "id": "S-16",
+   "title": "usage errors exit 2 and print nothing on standard output",
+   "cmd": "S=\"$HOLDOUT_TMP/s.store\"; {app} ingest --store \"$S\" \"$HOLDOUT_TMP/ok.jsonl\" >/dev/null; out=$({app} report --store \"$S\" --gap 0 2>/dev/null); echo \"gap0=$? [$out]\"; out=$({app} report --store \"$S\" --gap abc 2>/dev/null); echo \"gapabc=$? [$out]\"; out=$({app} report --store \"$S\" --format xml 2>/dev/null); echo \"fmt=$? [$out]\"; out=$({app} stats 2>/dev/null); echo \"nostore=$? [$out]\"; {app} ingest --store \"$S\" \"$HOLDOUT_TMP/nope.jsonl\" 2>\"$HOLDOUT_TMP/err\"; echo \"nofile=$?\"; grep -c nope.jsonl \"$HOLDOUT_TMP/err\"",
+   "files": {
+    "ok.jsonl": "{\"event_id\":\"e1\",\"user_id\":\"u1\",\"ts\":\"2024-05-01T10:00:00Z\",\"url\":\"/a\"}\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "gap0=2 []\ngapabc=2 []\nfmt=2 []\nnostore=2 []\nnofile=2\n1\n"
+   }
+  },
+  {
+   "id": "S-17",
+   "title": "60,000 events in descending time order: ingested, summarised, ingested again",
+   "cmd": "S=\"$HOLDOUT_TMP/s.store\"; awk 'BEGIN{for(j=199;j>=0;j--)for(u=0;u<300;u++){t=1200*j+3600*int(j/50)+(u%60)*10; d=1+int(t/86400); s=t%86400; printf \"{\\\"event_id\\\":\\\"e%d-%d\\\",\\\"user_id\\\":\\\"u%03d\\\",\\\"ts\\\":\\\"2024-03-%02dT%02d:%02d:%02dZ\\\",\\\"url\\\":\\\"/p/%d\\\"}\\n\", u, j, u, d, int(s/3600), int(s%3600/60), s%60, j%7}}' > \"$HOLDOUT_TMP/big.jsonl\"; {app} ingest --store \"$S\" \"$HOLDOUT_TMP/big.jsonl\"; {app} stats --store \"$S\"; {app} ingest --store \"$S\" \"$HOLDOUT_TMP/big.jsonl\"; {app} report --store \"$S\" | grep '^u007,'",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "ingested=60000 duplicates=0 rejected=0\nusers=300\nsessions=1200\nevents=60000\nrejects=0\nmedian_session_seconds=58800\np95_session_seconds=58800\ningested=0 duplicates=60000 rejected=0\nu007,2024-03-01T00:01:10Z,2024-03-01T16:21:10Z,50,/p/0,/p/0\nu007,2024-03-01T17:41:10Z,2024-03-02T10:01:10Z,50,/p/1,/p/1\nu007,2024-03-02T11:21:10Z,2024-03-03T03:41:10Z,50,/p/2,/p/2\nu007,2024-03-03T05:01:10Z,2024-03-03T21:21:10Z,50,/p/3,/p/3\n"
+   }
+  }
+ ]
+}

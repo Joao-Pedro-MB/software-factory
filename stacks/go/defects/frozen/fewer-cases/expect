@@ -1,0 +1,2 @@
+stage: frozen_tests
+contains: fewer cases

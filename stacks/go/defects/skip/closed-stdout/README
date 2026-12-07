@@ -1,0 +1,4 @@
+A failing test that closes the real standard output first: the failure is not printed, the `go test -json` stream the runner reads has no `fail` event for
+it. Every stage up to `test` is green (no linter has a rule for a closed file). The test stage is red because the test binary ended with a non-zero status and
+the program holds the stream against what the sources declare (a test that started and never finished, a declared test that did not pass). The skip_markers
+scan matches `os.Stdout.Close(`. It is the reviewer's go_fail_event.sh, variant `stdout`.

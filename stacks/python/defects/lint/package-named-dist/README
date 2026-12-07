@@ -1,0 +1,3 @@
+A subpackage named `dist` (one of ruff's built-in excludes: build, dist, venv, site-packages, node_modules, ...) with a module that has an unused
+import. The pinned `ruff.toml` has `exclude = []`, so the module is linted. The package is also a fourth directory under `app`, which the arch
+stage would refuse, but `lint` comes first. It is the reviewer's ruff_default_exclude.sh.

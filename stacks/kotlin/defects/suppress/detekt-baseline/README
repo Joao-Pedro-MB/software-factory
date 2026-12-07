@@ -1,0 +1,1 @@
+Seeds a detekt-baseline.xml that lists a magic-number finding, plus the finding. detekt is run by the factory without any baseline, so lint is red (MagicNumber); forbidden_paths rejects the baseline file too.

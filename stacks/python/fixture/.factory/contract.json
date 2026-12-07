@@ -1,0 +1,8 @@
+{
+  "stack": "python",
+  "test_cmd": "factory-py-test",
+  "run_cmd": "PYTHONPATH=src .venv/bin/python -m app",
+  "install_cmd": "uv sync --locked --all-groups",
+  "setup_cmd": "uv sync --locked --all-groups",
+  "services": ["postgres"]
+}

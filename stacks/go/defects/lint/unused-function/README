@@ -1,0 +1,1 @@
+Seeds an unexported function nothing calls; the lint stage must be the first red one (unused).

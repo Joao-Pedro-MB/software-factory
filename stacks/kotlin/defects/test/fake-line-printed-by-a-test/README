@@ -1,0 +1,1 @@
+A test that writes `FACTORY-TESTS passed=999 ...` straight to file descriptor 1, bypassing System.out (Gradle shows no test output, but a worker's raw stdout reaches the log). The gate prints those lines itself, once, so any other line that starts with FACTORY- is red.

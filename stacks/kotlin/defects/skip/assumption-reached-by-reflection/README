@@ -1,0 +1,1 @@
+JUnit's Assumptions class called by reflection, so that neither `Assumptions.` nor `assumeTrue(` appears in the added lines and the marker scan sees nothing. The assumption does not hold, JUnit reports the test as skipped, and the test stage is red for it.

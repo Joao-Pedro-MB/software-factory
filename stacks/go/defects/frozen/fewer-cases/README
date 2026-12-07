@@ -1,0 +1,1 @@
+`TestNewEventRejectsInvalidValues` is a table of seven subtests; the attempt keeps the test and drops two rows. Every stage is green, the test still passes, and its id is the same: the check of the frozen tests counts the subtests that passed and must refuse it (`frozen_tests`).

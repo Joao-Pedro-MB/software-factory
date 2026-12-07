@@ -1,0 +1,1 @@
+Seeds a file that `ruff format` would rewrite (spacing, one-line def); the format stage must be the first red one.

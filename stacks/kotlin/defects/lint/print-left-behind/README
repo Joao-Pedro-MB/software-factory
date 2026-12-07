@@ -1,0 +1,1 @@
+Seeds a println in main code; the lint stage (ForbiddenMethodCall on kotlin.io.println, which needs type resolution) must be the first red one.

@@ -1,0 +1,1 @@
+Seeds the in-memory fake returning the totals in the order the kinds first came, where every real store orders by kind. Only a contract test shared with the real adapters sees it (the fake passes any test written for the fake alone). The test stage must be the first red one, and the only failing test is the contract check of the fake; SQLite and Postgres stay green.

@@ -1,0 +1,2 @@
+stage: arch
+contains: more than one Gradle script

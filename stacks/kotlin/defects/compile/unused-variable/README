@@ -1,0 +1,1 @@
+Seeds a variable that is declared and never read (named `ignored`, which detekt's UnusedVariable allows, so lint passes); the Kotlin compiler's warning, an error under the factory's warnings-as-errors, must make compile the first red stage.

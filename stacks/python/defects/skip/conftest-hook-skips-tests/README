@@ -1,0 +1,6 @@
+A conftest hook, `pytest_collection_modifyitems`, that marks the tests of one module as skipped at collection, over a failing assertion. Two layers
+catch it: the skip_markers scan (a hook definition, `add_marker`), and the test stage, whose summary (`skipped`) the stack refuses after the
+stage exits 0. Every stage before `test` is green.
+
+The guard stops the session at the end of collection when a plugin of the project implements a hook, so the tests are not run and no `skipped`
+is printed: the stage is red with a `FACTORY-GUARD` line (it was red with `skipped` before the guard existed).

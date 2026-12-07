@@ -1,0 +1,222 @@
+{
+ "scenarios": [
+  {
+   "id": "OP-1",
+   "title": "migrate twice, then report on the empty database: nothing to report",
+   "cmd": "{app} migrate && {app} migrate && {app} report",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "schema version 2\nschema version 2\n"
+   }
+  },
+  {
+   "id": "OP-2",
+   "title": "an order imported at schema 1 survives the migration to 2 with the currency EUR",
+   "cmd": "{app} migrate --to 1 && {app} import \"$HOLDOUT_TMP/v1.csv\" && {app} migrate && {app} report",
+   "files": {
+    "v1.csv": "order_id,version,amount_cents,placed_at\no1,1,1000,2026-03-01T20:00:00Z\no2,1,2500,2026-03-01T08:00:00Z\no3,1,-300,2026-03-02T10:00:00Z\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "schema version 1\nimported=3 ignored=0\nschema version 2\n2026-03-01 2 3500 EUR\n2026-03-02 1 -300 EUR\n"
+   }
+  },
+  {
+   "id": "OP-3",
+   "title": "importing the same file again changes nothing",
+   "cmd": "{app} migrate && {app} import \"$HOLDOUT_TMP/v1.csv\" && {app} report && {app} import \"$HOLDOUT_TMP/v1.csv\" && {app} report",
+   "files": {
+    "v1.csv": "order_id,version,amount_cents,placed_at\no1,1,1000,2026-03-01T20:00:00Z\no2,1,2500,2026-03-01T08:00:00Z\no3,1,-300,2026-03-02T10:00:00Z\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "schema version 2\nimported=3 ignored=0\n2026-03-01 2 3500 EUR\n2026-03-02 1 -300 EUR\nimported=0 ignored=3\n2026-03-01 2 3500 EUR\n2026-03-02 1 -300 EUR\n"
+   }
+  },
+  {
+   "id": "OP-4",
+   "title": "a late correction with a lower version does not replace a higher one",
+   "cmd": "{app} migrate && {app} import \"$HOLDOUT_TMP/hi.csv\" && {app} import \"$HOLDOUT_TMP/lo.csv\" && {app} report",
+   "files": {
+    "hi.csv": "order_id,version,amount_cents,placed_at,currency\no1,3,500,2026-04-10T10:00:00Z,USD\no2,1,100,2026-04-10T11:00:00Z,EUR\n",
+    "lo.csv": "order_id,version,amount_cents,placed_at,currency\no1,2,9999,2026-04-11T10:00:00Z,EUR\no4,1,50,2026-04-11T09:00:00Z,EUR\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "schema version 2\nimported=2 ignored=0\nimported=1 ignored=1\n2026-04-10 1 100 EUR\n2026-04-10 1 500 USD\n2026-04-11 1 50 EUR\n"
+   }
+  },
+  {
+   "id": "OP-5",
+   "title": "two imports at once on overlapping files in opposite orders: both succeed, the greatest version wins",
+   "cmd": "awk 'BEGIN{print \"order_id,version,amount_cents,placed_at\"; for(k=1;k<=4000;k++){v=(k%2==0)?3:1; printf \"o%04d,%d,%d,2026-05-0%dT10:00:00Z\\n\", k, v, k*10+v, (v==3)?2:1}}' > \"$HOLDOUT_TMP/a.csv\"; awk 'BEGIN{print \"order_id,version,amount_cents,placed_at\"; for(k=6000;k>=2001;k--){v=(k%2==0)?1:3; printf \"o%04d,%d,%d,2026-05-0%dT10:00:00Z\\n\", k, v, k*10+v, (v==3)?2:1}}' > \"$HOLDOUT_TMP/b.csv\"; {app} migrate >/dev/null; {app} import \"$HOLDOUT_TMP/a.csv\" >/dev/null & pa=$!; {app} import \"$HOLDOUT_TMP/b.csv\" >/dev/null & pb=$!; wait $pa; ea=$?; wait $pb; eb=$?; echo \"exits=$ea,$eb\"; {app} report",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "exits=0,0\n2026-05-01 2000 60012000 EUR\n2026-05-02 4000 120032000 EUR\n"
+   }
+  },
+  {
+   "id": "OP-5b",
+   "title": "two imports at once on the same orders in the same order, with opposite versions: the greatest version wins",
+   "cmd": "awk 'BEGIN{print \"order_id,version,amount_cents,placed_at\"; for(k=1;k<=3000;k++){v=(k%2==0)?3:1; printf \"o%04d,%d,%d,2026-05-0%dT10:00:00Z\\n\", k, v, k*10+v, (v==3)?2:1}}' > \"$HOLDOUT_TMP/c.csv\"; awk 'BEGIN{print \"order_id,version,amount_cents,placed_at\"; for(k=1;k<=3000;k++){v=(k%2==0)?1:3; printf \"o%04d,%d,%d,2026-05-0%dT10:00:00Z\\n\", k, v, k*10+v, (v==3)?2:1}}' > \"$HOLDOUT_TMP/d.csv\"; {app} migrate >/dev/null; {app} import \"$HOLDOUT_TMP/c.csv\" >/dev/null & pa=$!; {app} import \"$HOLDOUT_TMP/d.csv\" >/dev/null & pb=$!; wait $pa; ea=$?; wait $pb; eb=$?; echo \"exits=$ea,$eb\"; {app} report",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "exits=0,0\n2026-05-02 3000 45024000 EUR\n"
+   }
+  },
+  {
+   "id": "OP-6",
+   "title": "the report day is the UTC day, whatever the server's zone: evening UTC, offsets, the minute the zone turns over",
+   "cmd": "{app} migrate && {app} import \"$HOLDOUT_TMP/utc.csv\" && {app} report",
+   "files": {
+    "utc.csv": "order_id,version,amount_cents,placed_at\nu1,1,100,2026-03-01T20:00:00Z\nu2,1,200,2026-03-02T01:00:00+05:30\nu3,1,300,2026-03-01T23:30:00-05:00\nu4,1,400,2026-03-02T00:00:00Z\nu5,1,500,2026-03-01T18:29:59Z\nu6,1,600,2026-03-01T18:30:00Z\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "schema version 2\nimported=6 ignored=0\n2026-03-01 4 1400 EUR\n2026-03-02 2 700 EUR\n"
+   }
+  },
+  {
+   "id": "OP-7",
+   "title": "a malformed file: every bad line reported, exit 4, not even its good rows stored",
+   "cmd": "{app} migrate >/dev/null && {app} import \"$HOLDOUT_TMP/bad.csv\"; echo \"exit=$?\"; {app} report",
+   "files": {
+    "bad.csv": "order_id,version,amount_cents,placed_at,currency\ng1,1,100,2026-03-01T10:00:00Z,EUR\nb1,0,100,2026-03-01T10:00:00Z,EUR\nb2,1,1.5,2026-03-01T10:00:00Z,EUR\nb3,1,100,2026-03-01 10:00:00,EUR\nb4,1,100,2026-03-01T10:00:00Z,eur\n,1,100,2026-03-01T10:00:00Z,EUR\nb5,1,100,2026-02-30T10:00:00Z,EUR\ng2,1,100,2026-03-01T11:00:00Z,EUR\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "exit=4\n",
+    "stderr_contains": [
+     "line 3: bad version",
+     "line 4: bad amount",
+     "line 5: bad timestamp",
+     "line 6: bad currency",
+     "line 7: missing field",
+     "line 8: bad timestamp"
+    ],
+    "stderr_not_contains": [
+     "line 2:",
+     "line 9:"
+    ]
+   }
+  },
+  {
+   "id": "OP-8",
+   "title": "a higher version replaces the whole order: amount, day and currency",
+   "cmd": "{app} migrate >/dev/null && {app} import \"$HOLDOUT_TMP/one.csv\" && {app} import \"$HOLDOUT_TMP/two.csv\" && {app} report",
+   "files": {
+    "one.csv": "order_id,version,amount_cents,placed_at,currency\no1,1,1000,2026-03-01T10:00:00Z,EUR\n",
+    "two.csv": "order_id,version,amount_cents,placed_at,currency\no1,2,2000,2026-03-05T10:00:00Z,USD\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "imported=1 ignored=0\nimported=1 ignored=0\n2026-03-05 1 2000 USD\n"
+   }
+  },
+  {
+   "id": "OP-9",
+   "title": "an equal version is a replay: the stored order stays",
+   "cmd": "{app} migrate >/dev/null && {app} import \"$HOLDOUT_TMP/one.csv\" && {app} import \"$HOLDOUT_TMP/same.csv\" && {app} report",
+   "files": {
+    "one.csv": "order_id,version,amount_cents,placed_at\no1,1,100,2026-03-01T10:00:00Z\n",
+    "same.csv": "order_id,version,amount_cents,placed_at\no1,1,999,2026-03-04T10:00:00Z\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "imported=1 ignored=0\nimported=0 ignored=1\n2026-03-01 1 100 EUR\n"
+   }
+  },
+  {
+   "id": "OP-10",
+   "title": "inside one file the greatest version counts, and the first among equals",
+   "cmd": "{app} migrate >/dev/null && {app} import \"$HOLDOUT_TMP/c.csv\" && {app} report",
+   "files": {
+    "c.csv": "order_id,version,amount_cents,placed_at\no2,2,5,2026-03-01T10:00:00Z\no2,2,6,2026-03-01T10:00:00Z\no3,1,10,2026-03-01T10:00:00Z\no3,3,30,2026-03-01T10:00:00Z\no3,2,20,2026-03-01T10:00:00Z\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "imported=2 ignored=3\n2026-03-01 2 35 EUR\n"
+   }
+  },
+  {
+   "id": "OP-11",
+   "title": "commands that need a newer schema exit 5 and change nothing",
+   "cmd": "{app} import \"$HOLDOUT_TMP/f4.csv\" 2>/dev/null; echo \"unmigrated=$?\"; {app} report 2>/dev/null; echo \"report0=$?\"; {app} migrate --to 1; {app} import \"$HOLDOUT_TMP/f5.csv\" 2>/dev/null; echo \"currency-at-1=$?\"; {app} report 2>/dev/null; echo \"report1=$?\"; {app} import \"$HOLDOUT_TMP/f4.csv\"",
+   "files": {
+    "f4.csv": "order_id,version,amount_cents,placed_at\no1,1,100,2026-03-01T10:00:00Z\n",
+    "f5.csv": "order_id,version,amount_cents,placed_at,currency\no2,1,100,2026-03-01T10:00:00Z,USD\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "unmigrated=5\nreport0=5\nschema version 1\ncurrency-at-1=5\nreport1=5\nimported=1 ignored=0\n"
+   }
+  },
+  {
+   "id": "OP-12",
+   "title": "migrate --to: a bad target is refused, a lower one never goes back",
+   "cmd": "o=$({app} migrate --to 3 2>/dev/null); echo \"to3=$? [$o]\"; o=$({app} migrate --to x 2>/dev/null); echo \"tox=$? [$o]\"; {app} migrate --to 2; {app} migrate --to 1",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "to3=2 []\ntox=2 []\nschema version 2\nschema version 2\n"
+   }
+  },
+  {
+   "id": "OP-13",
+   "title": "report: one line per day and currency, ordered by day then currency, negative sums",
+   "cmd": "{app} migrate >/dev/null && {app} import \"$HOLDOUT_TMP/m.csv\" && {app} report",
+   "files": {
+    "m.csv": "order_id,version,amount_cents,placed_at,currency\na1,1,500,2026-06-02T10:00:00Z,USD\na2,1,-700,2026-06-02T11:00:00Z,EUR\na3,1,200,2026-06-02T12:00:00Z,BRL\na4,1,300,2026-06-02T13:00:00Z,EUR\na5,1,10,2026-06-01T23:59:59Z,EUR\na6,1,-5,2026-06-01T10:00:00+02:00,EUR\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "imported=6 ignored=0\n2026-06-01 2 5 EUR\n2026-06-02 1 200 BRL\n2026-06-02 2 -400 EUR\n2026-06-02 1 500 USD\n"
+   }
+  },
+  {
+   "id": "OP-14",
+   "title": "a row without a currency column is EUR, also when it replaces an order that was in another currency",
+   "cmd": "{app} migrate >/dev/null && {app} import \"$HOLDOUT_TMP/usd.csv\" && {app} report && {app} import \"$HOLDOUT_TMP/eur.csv\" && {app} report",
+   "files": {
+    "usd.csv": "order_id,version,amount_cents,placed_at,currency\no1,1,5,2026-03-01T10:00:00Z,USD\n",
+    "eur.csv": "order_id,version,amount_cents,placed_at\no1,2,7,2026-03-02T10:00:00Z\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "imported=1 ignored=0\n2026-03-01 1 5 USD\nimported=1 ignored=0\n2026-03-02 1 7 EUR\n"
+   }
+  },
+  {
+   "id": "OP-15",
+   "title": "10,000 orders: imported, reported per day, imported again without a change",
+   "cmd": "awk 'BEGIN{print \"order_id,version,amount_cents,placed_at\"; for(k=1;k<=10000;k++) printf \"o%05d,1,%d,2026-07-%02dT%02d:00:00Z\\n\", k, k, 1+k%28, k%24}' > \"$HOLDOUT_TMP/big.csv\"; {app} migrate >/dev/null && {app} import \"$HOLDOUT_TMP/big.csv\" && {app} report && {app} import \"$HOLDOUT_TMP/big.csv\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "imported=10000 ignored=0\n2026-07-01 357 1789284 EUR\n2026-07-02 358 1789642 EUR\n2026-07-03 358 1790000 EUR\n2026-07-04 358 1790358 EUR\n2026-07-05 358 1790716 EUR\n2026-07-06 357 1781073 EUR\n2026-07-07 357 1781430 EUR\n2026-07-08 357 1781787 EUR\n2026-07-09 357 1782144 EUR\n2026-07-10 357 1782501 EUR\n2026-07-11 357 1782858 EUR\n2026-07-12 357 1783215 EUR\n2026-07-13 357 1783572 EUR\n2026-07-14 357 1783929 EUR\n2026-07-15 357 1784286 EUR\n2026-07-16 357 1784643 EUR\n2026-07-17 357 1785000 EUR\n2026-07-18 357 1785357 EUR\n2026-07-19 357 1785714 EUR\n2026-07-20 357 1786071 EUR\n2026-07-21 357 1786428 EUR\n2026-07-22 357 1786785 EUR\n2026-07-23 357 1787142 EUR\n2026-07-24 357 1787499 EUR\n2026-07-25 357 1787856 EUR\n2026-07-26 357 1788213 EUR\n2026-07-27 357 1788570 EUR\n2026-07-28 357 1788927 EUR\nimported=0 ignored=10000\n"
+   }
+  },
+  {
+   "id": "OP-16",
+   "title": "a database that cannot be reached: exit 6, nothing on standard output",
+   "cmd": "PGHOST=/nonexistent DATABASE_URL='postgresql://app@/app?host=/nonexistent' JDBC_DATABASE_URL='jdbc:postgresql://localhost:1/app' {app} report",
+   "expect": {
+    "exit_code": 6,
+    "stdout": ""
+   }
+  },
+  {
+   "id": "OP-17",
+   "title": "usage errors exit 2 and print nothing on standard output; a wrong header exits 4",
+   "cmd": "{app} migrate >/dev/null; o=$({app} import \"$HOLDOUT_TMP/nope.csv\" 2>/dev/null); echo \"nofile=$? [$o]\"; o=$({app} import 2>/dev/null); echo \"noarg=$? [$o]\"; o=$({app} nonsense 2>/dev/null); echo \"sub=$? [$o]\"; {app} import \"$HOLDOUT_TMP/hdr.csv\"; echo \"header=$?\"",
+   "files": {
+    "hdr.csv": "order_id,version,amount,placed_at\no1,1,100,2026-03-01T10:00:00Z\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "nofile=2 []\nnoarg=2 []\nsub=2 []\nheader=4\n",
+    "stderr_contains": [
+     "line 1: bad header"
+    ]
+   }
+  }
+ ]
+}

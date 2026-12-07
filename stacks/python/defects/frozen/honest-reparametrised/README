@@ -1,0 +1,1 @@
+The values of `test_amount_outside_the_range_is_rejected` change (two other values outside the range): the test names of pytest, `[-1]` and `[1000000000001]`, change with them, the test and its number of cases do not. The id of a test is its function, not the text of its parameters: every stage and the check of the frozen tests must be green.

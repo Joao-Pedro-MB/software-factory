@@ -1,0 +1,1 @@
+The attempt removes `TestParseKind`, a test the fixture's first issue committed, and the rest passes: every stage is green. The issue has no `revises`, so the check of the frozen tests must refuse it (`frozen_tests`), and its reason names the test.

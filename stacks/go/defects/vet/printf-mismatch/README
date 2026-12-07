@@ -1,0 +1,1 @@
+Seeds a Sprintf whose %d is given a string (compiles, gofmt-clean, a vet finding); the vet stage must be the first red one.

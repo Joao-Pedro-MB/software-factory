@@ -1,0 +1,2 @@
+stage: setup
+contains: gradle.properties may only hold

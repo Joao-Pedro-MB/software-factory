@@ -1,0 +1,1 @@
+A file with a bare carriage return: Kotlin ends a line there and a splitter that only knows line feeds does not. Refused.

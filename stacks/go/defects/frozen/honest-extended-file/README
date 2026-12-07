@@ -1,0 +1,1 @@
+The attempt adds a row to the table of `TestNewEventRejectsInvalidValues` (it has eight subtests and loses none) and a new test function, and removes nothing. Every stage and the check of the frozen tests must be green: new tests and new cases are what an issue is for.

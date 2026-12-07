@@ -1,0 +1,1 @@
+Seeds a file in app/domain that declares package app.application: detekt's InvalidPackageDeclaration (a layer is its directory AND its package; the arch stage checks the same again for files that lint would not reach).

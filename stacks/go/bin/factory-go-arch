@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""factory-go-arch: the layout of a Go build, checked by the arch stage before `golangci-lint ... --enable-only depguard`.
+
+Run in the project root with the stage's environment (`GOFLAGS=-mod=vendor GOTOOLCHAIN=local`, the stack's `[env]`). It exits 0 and prints nothing
+when the project is what the stack's other stages assume, else prints one line per problem and exits 1.
+
+The vet, lint, depguard and test stages all run over `./...`, and `./...` is not every package the program is built from: Go leaves out
+of that pattern a directory named `testdata`, one whose name starts with `_` or `.`, and `vendor/`. A package in one of those can still
+be imported by its full path (`app/internal/app/testdata/shortcut`), so code the linters and the coverage never saw is compiled in.
+So, besides the layout:
+
+  * a `.go` file under a directory named `testdata`, or one whose name starts with `_` or `.`, is red (the red check treats `testdata/`
+    as a test fixture; fixtures are data, not Go);
+  * every package of the module that `go list -deps -test ./...` says is compiled into the build (the test binaries included) must be one
+    that `go list ./...` names: a package that is compiled in and is not vetted, linted or measured is red, whatever made it so.
+
+The test side. The frozen-tests check puts back, as the last commit had it, every file the stack's `test_paths` names: the `_test.go` files, `testdata/`
+and the packages of a directory whose name ends in `test` or `contract` (`storecontract`, `httptest`, `dbtest`: the Go habit for code that holds
+assertions the `_test.go` files call, such as the one contract every implementation of a port is run through). Code that holds assertions anywhere else is
+not seen by that check, so:
+
+  * a package outside those directories whose non-test files import `testing` (or `testing/...`) is red: move it to a directory named like that;
+  * a package in one of those directories that a package outside them imports from its non-test files is red: it is test code compiled into the program
+    (a directory of the program whose name happens to end in `test`, like `latest`, is red the same way: name it otherwise).
+
+Layout, as the stage always had it: `internal/domain`, `internal/app` and `internal/adapters` each have Go files; there is Go only under
+`cmd/` and those three; the only `go.mod` is the root one and there is no `go.work` (a nested module or a workspace hides code from
+`./...`).
+
+Standard library only; `python3` and `go` are on the stage's PATH. `--check` prints `factory-go-arch 1 ok`, for the toolbox's check.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+
+VERSION = "1"
+LAYERS = ("internal/domain", "internal/app", "internal/adapters")
+ALLOWED = ("cmd", *LAYERS)
+SKIP_DIRS = ("vendor", ".git")
+MAX_SHOWN = 10
+
+
+def shown(items: list[str]) -> str:
+    items = sorted(items)
+    return ", ".join(items[:MAX_SHOWN]) + (f" and {len(items) - MAX_SHOWN} more" if len(items) > MAX_SHOWN else "")
+
+
+def walk(root: str) -> tuple[list[str], list[str]]:
+    """(every `.go` file, every `go.mod` and `go.work` below the root's own) as `/`-separated paths from the root; `vendor/` and `.git/` are
+    not entered at the root."""
+    gofiles, modules = [], []
+    for here, dirs, files in os.walk(root):
+        rel = os.path.relpath(here, root)
+        if rel == ".":
+            dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        for f in files:
+            path = os.path.normpath(os.path.join(rel, f)).replace(os.sep, "/")
+            if f.endswith(".go"):
+                gofiles.append(path)
+            if f in ("go.mod", "go.work") and path != "go.mod":
+                modules.append(path)
+    return gofiles, modules
+
+
+def layout_problems(gofiles: list[str], modules: list[str]) -> list[str]:
+    problems = []
+    for layer in LAYERS:
+        if not any(f.startswith(layer + "/") for f in gofiles):
+            problems.append(f"{layer} has no Go files: the layers are internal/domain, internal/app and internal/adapters")
+    stray = [f for f in gofiles if not any(f.startswith(a + "/") for a in ALLOWED)]
+    if stray:
+        problems.append("Go files outside cmd/ and the three layers (internal/domain, internal/app, internal/adapters): " + shown(stray))
+    if modules:
+        problems.append("nested modules or workspaces hide code from go vet, lint and test (only ./go.mod is allowed): " + shown(modules))
+    return problems
+
+
+def unseen_dirs(gofiles: list[str]) -> list[str]:
+    """The `.go` files under a directory `./...` does not enter: named `testdata`, or starting with `_` or `.`."""
+    bad = []
+    for f in gofiles:
+        if any(part == "testdata" or part.startswith(("_", ".")) for part in f.split("/")[:-1]):
+            bad.append(f)
+    return bad
+
+
+def run_go(args: list[str]) -> tuple[int, str, str]:
+    p = subprocess.run(["go", *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    return p.returncode, p.stdout, p.stderr
+
+
+def base_package(path: str) -> str:
+    """`app/x [app/x.test]` and `app/x.test` and `app/x_test [app/x.test]` are test variants of `app/x`: the package they are built from."""
+    path = path.split(" ", 1)[0]
+    if path.endswith(".test"):
+        path = path[: -len(".test")]
+    return path[: -len("_test")] if path.endswith("_test") else path
+
+
+def closure_problems(module: str) -> list[str]:
+    code, out, err = run_go(["list", "./..."])
+    if code != 0:
+        return ["go list ./... failed: " + (err.strip().splitlines() or ["no message"])[-1][:200]]
+    listed = {line.strip() for line in out.splitlines() if line.strip()}
+    code, out, err = run_go(["list", "-deps", "-test", "./..."])
+    if code != 0:
+        return ["go list -deps -test ./... failed: " + (err.strip().splitlines() or ["no message"])[-1][:200]]
+    built = {base_package(line.strip()) for line in out.splitlines() if line.strip()}
+    own = sorted(p for p in built if p == module or p.startswith(module + "/"))
+    hidden = [p for p in own if p not in listed]
+    if not hidden:
+        return []
+    return [f"packages of the module that are compiled into the build and that `go list ./...` does not name, so vet, lint, depguard and "
+            f"the coverage never see them: {shown(hidden)}"]
+
+
+TEST_DIR = re.compile(r"(?:^|/)[a-z0-9_]*(?:test|contract)$")   # the last element of a package's directory (`stack.toml` `test_paths` names the same files)
+
+
+def test_side(directory: str) -> bool:
+    """Whether the package directory `directory` (relative to the root, `/`-separated) is on the test side: it or a directory above it is named like `TEST_DIR`."""
+    parts = directory.split("/")
+    return any(TEST_DIR.search("/".join(parts[:i])) for i in range(1, len(parts) + 1))
+
+
+def package_records(out: str) -> list[dict]:
+    """The packages of the concatenated JSON documents `go list -json` prints."""
+    records, decoder, i = [], json.JSONDecoder(), 0
+    while True:
+        while i < len(out) and out[i].isspace():
+            i += 1
+        if i >= len(out):
+            return records
+        doc, i = decoder.raw_decode(out, i)
+        if isinstance(doc, dict):
+            records.append(doc)
+
+
+def test_side_problems(module: str, root: str) -> list[str]:
+    """Code that holds assertions outside the test side, and test code that the program is built from (see the module's docstring); [] when there is none.
+    The imports are the compiler's own reading of the non-test files (`go list -json`: `Imports`), not a search of the text."""
+    code, out, err = run_go(["list", "-json", "./..."])
+    if code != 0:
+        return ["go list -json ./... failed: " + (err.strip().splitlines() or ["no message"])[-1][:200]]
+    try:
+        records = package_records(out)
+    except ValueError:
+        return ["go list -json ./... printed something that is not JSON"]
+    prefix = module + "/"
+    where = {r["ImportPath"]: os.path.relpath(r.get("Dir", ""), root).replace(os.sep, "/") for r in records
+             if isinstance(r.get("ImportPath"), str) and isinstance(r.get("Dir"), str)}
+    importing_testing, compiled_in = [], []
+    for r in records:
+        path = r.get("ImportPath")
+        if path not in where or where[path].startswith(".."):
+            continue
+        imports = [i for i in r.get("Imports") or [] if isinstance(i, str)]
+        if not test_side(where[path]):
+            if any(i == "testing" or i.startswith("testing/") for i in imports):
+                importing_testing.append(where[path])
+            compiled_in += [where[i] for i in imports if i.startswith(prefix) and i in where and test_side(where[i])]
+    problems = []
+    if importing_testing:
+        problems.append("packages outside a directory named like `...test` or `...contract` whose code imports `testing` (assertions the tests call must be on the test side, "
+                        "which the frozen-tests check puts back as the last commit had it): " + shown(importing_testing))
+    if compiled_in:
+        problems.append("packages of a directory named like `...test` or `...contract` that the program is built from (test code compiled into it; a directory "
+                        "of the program that is not test code must not be named so): " + shown(sorted(set(compiled_in))))
+    return problems
+
+
+def module_path() -> str:
+    code, out, _ = run_go(["list", "-m"])
+    return out.strip().splitlines()[0] if code == 0 and out.strip() else "app"
+
+
+def main(argv: list[str]) -> int:
+    if argv[:1] == ["--check"]:
+        print(f"factory-go-arch {VERSION} ok")
+        return 0
+    gofiles, modules = walk(os.getcwd())
+    problems = layout_problems(gofiles, modules)
+    layout_ok = not problems   # the closure needs a module that loads: a layout that is already red is reported without asking go
+    if hidden := unseen_dirs(gofiles):
+        problems.append("Go files under a directory that ./... does not enter (testdata, or a name that starts with _ or .): " + shown(hidden))
+    if layout_ok:
+        module = module_path()
+        problems += closure_problems(module) + test_side_problems(module, os.getcwd())
+    for p in problems:
+        print(f"factory-go-arch: {p}")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

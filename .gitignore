@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+proposals/
+.claude/worktrees/
+/runs/
+config.local.toml
+.scratch/

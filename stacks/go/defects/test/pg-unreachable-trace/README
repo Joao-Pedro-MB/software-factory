@@ -1,0 +1,3 @@
+The composition root does not hand the store's error back: when Postgres cannot be reached it panics with it, so the program ends in a goroutine trace and status 2 where the port's error
+(`app.ErrStoreUnavailable`) is what the entry point prints as one line with status 1. Every test that has a database passes, and so do the SQLite ones; only the tests of the program with an
+unreachable server find it (`TestAnUnreachableServerIsOneLineAndStatus1`, `TestAServerThatNeverAnswersIsGivenUpAtTheConnectTimeout`).

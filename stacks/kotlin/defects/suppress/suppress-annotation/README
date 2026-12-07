@@ -1,0 +1,1 @@
+Seeds @Suppress("MagicNumber") on a function that uses a bare number. detekt honours the suppression for MagicNumber, but ForbiddenAnnotation (kotlin.Suppress) reports the annotation itself: lint must be red, and the marker scan must match the added line.

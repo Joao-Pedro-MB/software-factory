@@ -1,0 +1,1 @@
+Seeds a function with cyclomatic complexity 13 (limit 10) and cognitive complexity 12 (limit 15); the lint stage must be the first red one (gocyclo).

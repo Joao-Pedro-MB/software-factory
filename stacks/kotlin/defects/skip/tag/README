@@ -1,0 +1,1 @@
+A failing test with @Tag("flaky"): a tag is how a test is excluded from a run, so it is a skip marker. (The init script clears tag filters, so the failing test runs and the stage is red as well.)

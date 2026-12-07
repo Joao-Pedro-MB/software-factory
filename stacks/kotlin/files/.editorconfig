@@ -1,0 +1,18 @@
+# The factory's formatting rules for the Kotlin stack (ktlint 1.8.0). A stack file: pinned byte for byte, and no other
+# .editorconfig may exist in the project (a nested one would override this one). Format with: ktlint --editorconfig=.editorconfig -F "src/**/*.kt"
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+
+[*.{kt,kts}]
+indent_style = space
+indent_size = 4
+max_line_length = 120
+ktlint_code_style = ktlint_official
+ij_kotlin_allow_trailing_comma = true
+ij_kotlin_allow_trailing_comma_on_call_site = true
+# Nothing is switched off: every ktlint standard rule applies. Do not add ktlint_standard_* = disabled lines.

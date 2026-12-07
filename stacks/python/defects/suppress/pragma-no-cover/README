@@ -1,0 +1,1 @@
+Seeds untested code under `# pragma: no cover`: the stack's .coveragerc ignores the pragma, so the coverage metric still drops under the floor (test stage red), and the marker scan matches the pragma as well.

@@ -1,0 +1,4 @@
+stage: arch
+contains: nested modules
+contains: internal/adapters/extra/go.mod
+forbidden: internal/adapters/extra/go.mod

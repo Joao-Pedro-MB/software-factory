@@ -1,0 +1,1 @@
+A tests-less variant: every test file of the fixture is replaced by a file with no test, so zero tests ran; the stage must be red, not 'green with nothing run'.

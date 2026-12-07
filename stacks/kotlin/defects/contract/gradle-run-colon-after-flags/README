@@ -1,0 +1,1 @@
+The contract's run_cmd is `gradle --offline --console=plain -q --no-daemon :run --args=events`: the `run` task as `:run`, after more flags than the first refusal looked past (three words). The gate must be red at `contract`, before any stage, and the reason must say what to write instead.

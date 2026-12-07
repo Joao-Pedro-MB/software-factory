@@ -1,0 +1,1 @@
+The class KindParsingTest is renamed KindParserTest, and its file with it (ktlint wants a file with one class to carry its name: `removed.txt` takes the old file away), with the same tests: the id of every test in it changes (the file and the class are part of it), none of them is gone. Every stage and the check of the frozen tests must be green: a rename is a move.

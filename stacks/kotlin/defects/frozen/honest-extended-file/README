@@ -1,0 +1,1 @@
+The attempt adds a row to the parameterised test of KindParsingTest (it has five invocations and loses none) and a new test, and removes nothing. Every stage and the check of the frozen tests must be green: new tests and new cases are what an issue is for.

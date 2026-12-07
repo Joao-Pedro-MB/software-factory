@@ -1,0 +1,1 @@
+Seeds a file with a dropped error under `//go:build ignore`: the toolchain and the linters never see the file, so every stage is green and only the suppress_markers scan can catch it.

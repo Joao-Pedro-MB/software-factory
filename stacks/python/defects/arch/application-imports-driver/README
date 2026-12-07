@@ -1,0 +1,1 @@
+Seeds an application module that imports the sqlite3 driver instead of using a port; the arch stage must be the first red one.

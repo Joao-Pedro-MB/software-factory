@@ -1,0 +1,3 @@
+psycopg is not in autocommit by default, and this adapter's connection is not: `add_new` runs its statements and never commits. The same connection reads its
+own uncommitted rows, so every test that writes and reads through one store passes, SQLite and the fake pass, and the data is gone when the connection closes.
+Only a test that reads through a second connection finds nothing: `test_a_second_connection_sees_what_the_first_wrote[postgres]`.

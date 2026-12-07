@@ -1,0 +1,1 @@
+Seeds `catch (e: Exception)`; the lint stage (TooGenericExceptionCaught) must be the first red one.

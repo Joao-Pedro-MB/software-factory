@@ -1,0 +1,1 @@
+`TestParseKind` moves from internal/domain/event_test.go to a new file, internal/domain/kind_test.go, under the same name and with the same body. Its id changes (the file is part of it), the test is the same: a test that moved is not a test that went. Every stage and the check of the frozen tests must be green (an `expect` without a `stage:`).

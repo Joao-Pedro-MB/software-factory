@@ -1,0 +1,4 @@
+# Experiment (roadmap S11, E7): a green issue is checked against the hidden scenarios for the criteria it claims and gets one more attempt told only the failing ids; needs use_holdouts (the bench has it). Watch the report's agreement figure.
+# bin/factory bench run --ideas wordcount --trials 1 --profile cheap --variant per-issue-holdout --max-spend 4
+[experiments]
+per_issue_holdout = true

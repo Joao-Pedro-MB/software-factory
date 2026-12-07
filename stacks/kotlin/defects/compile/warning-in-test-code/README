@@ -1,0 +1,1 @@
+Seeds an unused variable in a TEST file: the test sources are compiled with warnings as errors too.

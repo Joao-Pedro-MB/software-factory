@@ -1,0 +1,3 @@
+A hook registered under a computed name: `setattr(module, "py" + "test_pyfunc_call", _swallow)` in `tests/conftest.py`. No marker reads it
+(the name never appears in the source), so the layer that refuses it is the guard of the test stage, which looks at what pytest registered. There is
+no `marker:` line on purpose.

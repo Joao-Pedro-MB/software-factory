@@ -1,0 +1,1 @@
+A new domain module with six decisions and a test that calls it and asserts nothing. Every layer is green (the code is covered, so the coverage floor holds, the test passes, the types and the lint are clean); the mutation check changes the new code and no test fails: the gate must be red at `mutation`, and its reason must list the survivors.

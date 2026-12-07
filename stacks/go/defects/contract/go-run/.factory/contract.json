@@ -1,0 +1,8 @@
+{
+  "stack": "go",
+  "test_cmd": "factory-go-test",
+  "setup_cmd": "GOTOOLCHAIN=local go mod vendor",
+  "run_cmd": "GOTOOLCHAIN=local go run ./cmd/events",
+  "install_cmd": "go mod vendor",
+  "services": ["postgres"]
+}

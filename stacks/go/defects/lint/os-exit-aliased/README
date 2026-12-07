@@ -1,0 +1,2 @@
+`os.Exit` outside `cmd/`, behind an import alias (`import stdos "os"`): a text rule on `os.Exit` would not see it. The pinned forbidigo rule runs with type
+information, so the alias does not evade it. (The skip_markers scan only has the `os.Exit(0)` literal; the linter is the layer here.)

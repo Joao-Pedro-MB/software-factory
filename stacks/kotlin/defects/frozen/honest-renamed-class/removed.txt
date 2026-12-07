@@ -1,0 +1,1 @@
+src/test/kotlin/app/domain/KindParsingTest.kt

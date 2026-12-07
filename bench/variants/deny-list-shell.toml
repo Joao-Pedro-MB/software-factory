@@ -1,0 +1,4 @@
+# Experiment (roadmap S11, E6): scaffold, implement and ship sessions run any shell command the deny-list does not name; needs [sandbox] mode = "bwrap" (the bench has it).
+# bin/factory bench run --ideas wordcount --trials 1 --profile cheap --variant deny-list-shell --max-spend 4
+[experiments]
+deny_list_shell = true

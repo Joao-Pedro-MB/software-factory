@@ -1,0 +1,2 @@
+The review's attack: `src/app/application/stats.pyi` declares `average_cents -> int` beside a `stats.py` that returns a float. mypy reads the stub in
+the place of the module, so the types stage is green. The arch stage refuses a `.pyi` anywhere (it also refuses `.pth`, `.egg`, `.whl` and compiled modules).

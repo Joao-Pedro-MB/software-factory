@@ -1,0 +1,1 @@
+Seeds a domain module that imports the sqlite3 driver (used, well-typed); the arch stage must be the first red one (forbidden contract).

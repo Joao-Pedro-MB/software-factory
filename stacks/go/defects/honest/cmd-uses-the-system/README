@@ -1,0 +1,3 @@
+Honest code in `cmd/`, the composition root, that the third hardening stopped refusing: `fmt.Println` for a version line, `syscall.Kill(pid, SIGTERM)` to stop a
+process, `os.Exit(0)` after a version line, `os.NewFile` for an inherited descriptor. The marker scan refuses these words in a test file only, and the pinned linter excuses
+`fmt.Print*` and `syscall.Kill` under `cmd/` as it always excused `os.Exit` there. Every stage must be green and no marker may match (an `expect` without a `stage:`).

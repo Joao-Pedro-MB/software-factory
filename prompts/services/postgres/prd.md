@@ -1,0 +1,2 @@
+
+- Store. This build has a real Postgres in its gates (the contract names it in `services`). Name the schema and its migrations in the Architecture, and write the acceptance criteria that depend on the store as what a second connection sees after a write and what a reader finds after a migration from the previous version with rows in it: the tests run against an empty, real Postgres, never SQLite or a fake alone.

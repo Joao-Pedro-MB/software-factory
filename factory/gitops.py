@@ -1,0 +1,1065 @@
+"""Git operations. Only the orchestrator commits, resets and tags."""
+from __future__ import annotations
+
+import errno
+import functools
+import os
+import re
+import shutil
+import signal
+import stat
+import subprocess
+from collections import Counter
+from pathlib import Path
+from typing import Iterable, NamedTuple
+
+from . import safefs
+from . import sandbox
+from . import treecheck
+from .graph import NodeError
+
+
+_policy: sandbox.Policy | None = None
+_required = False
+_identity: tuple[str, str] = ("software-factory", "factory@localhost")
+DEFAULT_IDENTITY = ("software-factory", "factory@localhost")
+GIT_TIMEOUT = 300   # seconds one git call may take (a huge file an agent left makes add/diff crawl)
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"   # git's well-known empty tree: no attributes at all
+
+
+def _host_identity() -> tuple[str, str]:
+    """The operator's global git identity, read on the host from `/` (never from a workspace an agent controls);
+    what `init` falls back to when it is unset."""
+    def get(key: str, default: str) -> str:
+        r = subprocess.run(["git", "config", "--global", "--get", key], cwd="/", capture_output=True)
+        return r.stdout.decode("utf-8", "replace").strip() or default
+    return get("user.name", DEFAULT_IDENTITY[0]), get("user.email", DEFAULT_IDENTITY[1])
+
+
+def configure(policy: sandbox.Policy | None, *, required: bool = False) -> None:
+    """Run every workspace git call under `policy` (None: unsandboxed, as before). With `required`, a call made
+    while no policy is set raises instead of running unsandboxed (the sandbox is on and something went wrong)."""
+    global _policy, _required, _identity
+    _policy, _required = policy, required
+    if policy is not None:   # the sandboxed home is empty: carry the operator's identity in explicitly
+        _identity = _host_identity()
+
+
+def _argv(args: tuple[str, ...]) -> list[str]:
+    """The per-trick defences: an agent can write .git/config, hooks and .gitmodules (whose `ignore = none` beats
+    the config key), and none of them may make the orchestrator's own git run its code. `--attr-source` with the
+    empty tree makes git ignore every working-tree `.gitattributes` (filters, eol, working-tree-encoding, ident). A cloned project's
+    local config, or the operator's global one when the sandbox is off, must not make a commit wait for a gpg agent
+    (`commit.gpgsign`, `tag.gpgSign`), recurse into submodules on a reset (`submodule.recurse`) or convert line endings while the
+    attributes are ignored (`core.autocrlf`): those are pinned off as well."""
+    i = 0
+    while args[i:i + 1] == ("-c",):   # `-c key=value` options before the subcommand (the diff of `_added_by_diff` pins some)
+        i += 2
+    if args[i:i + 1] and args[i] in ("status", "diff"):
+        args = (*args[:i + 1], "--ignore-submodules=all", *args[i + 1:])
+    return ["git", "--literal-pathspecs", f"--attr-source={EMPTY_TREE}", "-c", "core.quotepath=off", "-c", "core.fsmonitor=false",
+            "-c", "core.hooksPath=/dev/null", "-c", "diff.ignoreSubmodules=all",
+            "-c", "commit.gpgsign=false", "-c", "tag.gpgSign=false", "-c", "submodule.recurse=false", "-c", "core.autocrlf=false", *args]
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)   # git and whatever it started (a filter, a fsmonitor, bwrap)
+    except (ProcessLookupError, PermissionError):
+        proc.kill()
+    try:
+        proc.communicate(timeout=5)
+    except subprocess.TimeoutExpired:   # something outside the group still holds a pipe; do not wait for it
+        for f in (proc.stdout, proc.stderr, proc.stdin):
+            try:
+                f and f.close()
+            except OSError:
+                pass
+
+
+def clear_index_lock(ws: Path) -> None:
+    """Remove `.git/index.lock` of the workspace (best effort). The orchestrator runs one git call at a time, so a lock
+    that is there when it looks is one a killed git (a timeout, a crashed run) left behind. That is safe because the
+    orchestrator holds the build lock and is the only writer of `.git`: sessions and commands see `.git` read-only."""
+    try:
+        safefs.remove(ws, ".git/index.lock")
+    except OSError:
+        pass
+
+
+def git(ws: Path, *args: str, check: bool = True, stdin: str | bytes | None = None, strip: bool = True,
+        raw: bool = False, timeout: float | None = None,
+        env: dict[str, str] | None = None, writable: tuple[Path, ...] = ()) -> str | bytes:
+    """Text is decoded with backslashreplace so it is safe for any UTF-8 sink; `raw=True` returns stdout as the
+    exact bytes (for names that go back to git). With a policy configured the call runs inside bwrap as well
+    (containment under the per-trick defences in `_argv`). A call that takes longer than `timeout` seconds
+    (default GIT_TIMEOUT) is killed with its whole process group and raises RuntimeError. With `check`, a non-zero exit
+    status raises.
+    `env` is added to the process environment (`GIT_INDEX_FILE` for a temporary index). `writable`: directories this one
+    call may write besides the workspace (only `export_tree` is given one: the policy of every other call has none)."""
+    if _required and _policy is None:
+        raise RuntimeError("the sandbox is on but no git policy is configured; refusing to run git unsandboxed")
+    argv, penv = _argv(args), None
+    if _policy is not None:
+        argv[1:1] = ["-c", f"user.name={_identity[0]}", "-c", f"user.email={_identity[1]}"]
+        try:
+            argv = sandbox.wrap(argv, cwd=ws, policy=_policy, extra_writable=writable)
+        except ValueError:   # the message may name a denied path; say nothing about it
+            raise RuntimeError("the sandbox policy does not fit this workspace") from None
+        penv = sandbox.env(_policy, dict(os.environ))
+    if env:
+        penv = {**(os.environ if penv is None else penv), **env}
+    limit = GIT_TIMEOUT if timeout is None else timeout
+    data = stdin.encode("utf-8") if isinstance(stdin, str) else stdin
+    proc = subprocess.Popen(argv, cwd=ws, env=penv, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+                            preexec_fn=sandbox.preexec() if _policy is not None else None)
+    try:
+        out, err = proc.communicate(data, timeout=limit)
+    except subprocess.TimeoutExpired:
+        _kill_group(proc)
+        clear_index_lock(ws)   # a killed `git add` leaves its lock, which would fail every later call
+        raise RuntimeError(f"git {args[0] if args else ''} timed out after {limit:g}s") from None
+    except BaseException:   # Ctrl-C and the like: nothing git started may outlive the orchestrator
+        try:
+            _kill_group(proc)
+        finally:
+            clear_index_lock(ws)   # nor the lock it held: see `clear_index_lock`
+        raise
+    dec = lambda b: b.decode("utf-8", "backslashreplace") if isinstance(b, bytes) else b   # any byte may be in a name
+    if check and proc.returncode != 0:
+        lines = dec(err).splitlines()
+        err_text = "\n".join(l for l in lines if not l.startswith("bwrap:")).strip()   # bwrap lines name mounts
+        if not err_text:   # nothing of git's own to say: a process that was killed (a signal is a negative status) or a wrapper that could not start git
+            err_text = f"exit status {proc.returncode}" + (" (the sandbox wrapper's own message is not shown)" if any(l.startswith("bwrap:") for l in lines) else "")
+        raise RuntimeError(f"git {' '.join(args)} failed: {err_text}")
+    if raw:
+        return out
+    return dec(out).strip() if strip else dec(out)
+
+
+def orchestrated(fn):
+    """A git or file-system failure in an operation a node runs is a retryable NodeError, not a crash."""
+    @functools.wraps(fn)
+    def inner(*a, **k):
+        try:
+            return fn(*a, **k)
+        except (RuntimeError, OSError) as e:
+            raise NodeError(f"{fn.__name__} failed: {str(e)[:300]}") from None
+    return inner
+
+
+def _walk_dirs(ws: Path, visit, visit_dir=None) -> list[str]:
+    """Call `visit(dir, entry)` for every non-directory, non-link entry below the workspace (and `visit_dir(dir)` for
+    every directory, the workspace included); see `safefs.walk`: each directory is opened up to its owner (a mode-000
+    one cannot be listed), nothing is ever followed, no absolute path is built, and an error is raised, not
+    skipped. The top-level `.git` is not entered. Returns the relative paths of the entries that break the
+    structural limit (`safefs.MAX_DEPTH`, `safefs.MAX_REL_BYTES`): they are not entered or visited."""
+    over: list[str] = []
+    for d in safefs.walk(ws):
+        over += map(os.fsdecode, d.over)
+        if d.depth == 0:
+            d.descend[:] = [n for n in d.descend if n != b".git"]
+        if visit_dir is not None:
+            visit_dir(d)
+        if visit is not None:
+            over_here = set(d.over)   # a set: a directory of tens of thousands of entries is one pass, not a quadratic one
+            for e in d.entries:
+                if not e.is_symlink() and not e.is_dir() and d.path(e.name) not in over_here:
+                    visit(d, e)
+    return over
+
+
+OVERLAY_XATTRS = ("user.overlay.", "trusted.overlay.")   # what overlayfs reads as its own bookkeeping
+
+
+def _pinned(name: bytes, dir_fd: int, fn) -> None:
+    """Call `fn(proc_path, st)` on the entry `name` of the directory `dir_fd` itself: it is pinned with O_PATH and
+    never followed (a symlink is skipped), and `fn` reaches it through /proc/self/fd, so nothing it does can land on a
+    link's target."""
+    fd = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISLNK(st.st_mode):
+            fn(f"/proc/self/fd/{fd}", st)
+    finally:
+        os.close(fd)
+
+
+def _strip_overlay_xattrs_of(proc: str) -> None:
+    """Remove every `user.overlay.*` / `trusted.overlay.*` attribute of the entry behind `proc` (a /proc/self/fd
+    path). A file that carries one (say `user.overlay.metacopy`) is unreadable (EPERM) inside a tmp-overlay of its
+    directory, and git does not see it."""
+    try:
+        names = os.listxattr(proc)
+    except OSError as e:
+        if e.errno in (errno.ENOTSUP, errno.ENODATA):
+            return
+        raise
+    for n in names:
+        if n.startswith(OVERLAY_XATTRS):
+            try:
+                os.removexattr(proc, n)
+            except OSError as e:
+                if e.errno not in (errno.ENOTSUP, errno.ENODATA):
+                    raise
+
+
+def _own_file(name: bytes, dir_fd: int) -> None:
+    """Give a regular file owner read and write (a mode-000 file makes git fail on every attempt)."""
+    def fix(proc: str, st: os.stat_result) -> None:
+        if stat.S_ISREG(st.st_mode) and st.st_mode & 0o600 != 0o600:
+            os.chmod(proc, stat.S_IMODE(st.st_mode) | 0o600)
+    _pinned(name, dir_fd, fix)
+
+
+def sweep(ws: Path) -> list[str]:
+    """Remove what git cannot handle and an agent can leave: FIFOs, sockets and devices (never symlinks or
+    regular files), open up directories without owner rwx so that `git clean` can remove them, give regular
+    files owner read/write, and strip overlayfs attributes from files and directories (links are never followed).
+    Returns the relative paths of entries that break the structural limit (see `safefs.walk`); they are left
+    alone for the caller to report and remove (`remove_overlimit`)."""
+    def visit(d: safefs.Dir, e: safefs.Entry) -> None:
+        mode = e.lstat().st_mode
+        if stat.S_ISREG(mode):
+            _own_file(e.name, d.fd)
+            _pinned(e.name, d.fd, lambda proc, st: _strip_overlay_xattrs_of(proc))
+        else:
+            safefs.remove_at(d.fd, e.name)
+    return _walk_dirs(ws, visit, lambda d: _strip_overlay_xattrs_of(f"/proc/self/fd/{d.fd}"))
+
+
+def remove_overlimit(ws: Path) -> list[str]:
+    """Remove every entry that breaks the structural limit (and what is below it), each by its own name through
+    descriptors: git cannot see such a tree (or fails on it), so `reset` and `clean` leave it. Returns what went."""
+    gone = []
+    for rel in sweep(ws):
+        if safefs.remove(ws, rel):
+            gone.append(rel)
+    return gone
+
+
+def nested_repos(ws: Path) -> list[str]:
+    """Relative paths of every `.git` file or directory below the top level. A nested repository carries its
+    own config and attributes (clean filters, fsmonitor) that the orchestrator's git would run."""
+    found = []
+    for d in safefs.walk(ws):
+        if d.depth > 0 and any(e.name == b".git" for e in d.entries):
+            found.append(os.fsdecode(d.path(b".git")))
+        d.descend[:] = [n for n in d.descend if n != b".git"]
+    return found
+
+
+def strip_nested(ws: Path, *, swept: bool = False) -> list[str]:
+    """Delete every nested repository (see `nested_repos`); returns what was removed. `swept`: the caller has just
+    run `sweep`."""
+    if not swept:
+        sweep(ws)
+    gone = nested_repos(ws)
+    for rel in gone:
+        safefs.remove(ws, rel)
+    return gone
+
+
+@orchestrated
+def oversized(ws: Path) -> list[str]:
+    """Relative paths of the regular files that `git add -A` is about to hash and that are larger than
+    `treecheck.MAX_FILE_BYTES` by `st_size` (a sparse file counts by its apparent size): the untracked ones git does
+    not ignore, and the tracked ones that have changed. Ignored files are not looked at (git never reads them), links
+    are not followed. Hygiene only: the tree check refuses such a file in a tree whatever this did."""
+    found = []
+    for listing in (("--others", "--exclude-standard"), ("-m",)):
+        raw = git(ws, "ls-files", "-z", *listing, strip=False, raw=True)
+        for name in dict.fromkeys(n for n in raw.split(b"\0") if n and not n.endswith(b"/")):
+            st = safefs.lstat(ws, name)
+            if st is not None and stat.S_ISREG(st.st_mode) and st.st_size > treecheck.MAX_FILE_BYTES:
+                found.append(os.fsdecode(name))
+    return found
+
+
+def init(ws: Path) -> None:
+    if not (ws / ".git").exists():
+        git(ws, "init", "-q", "-b", "main")
+    if not git(ws, "config", "user.email", check=False):
+        git(ws, "config", "user.email", "factory@localhost")
+        git(ws, "config", "user.name", "software-factory")
+    exclude(ws, ".factory/events.jsonl")
+
+
+def exclude(ws: Path, pattern: str) -> None:
+    """Keep `pattern` out of what `git add -A` stages, for the orchestrator's own files (`.git/info/exclude`: it is
+    not part of any tree, so no ignore file an agent writes can lift it). Idempotent; never fatal."""
+    try:
+        safefs.ensure_dir(ws, ".git/info")
+        try:
+            current = safefs.read(ws, ".git/info/exclude", 1024 * 1024).decode("utf-8", "replace")
+        except (FileNotFoundError, safefs.NotRegular):
+            current = ""
+        if pattern not in current.splitlines():
+            safefs.write(ws, ".git/info/exclude", current + ("" if current.endswith("\n") or not current else "\n") + pattern + "\n")
+    except (OSError, ValueError, safefs.Unsafe):
+        pass
+
+
+def head_tree(ws: Path) -> str:
+    """The tree id of HEAD; the empty tree before the first commit."""
+    out = git(ws, "rev-parse", "--verify", "-q", "HEAD^{tree}", check=False)
+    return out if re.fullmatch(r"[0-9a-f]{40}", out) else EMPTY_TREE
+
+
+@orchestrated
+def stage_all(ws: Path) -> str:
+    """Make the workspace stageable (availability hygiene only: what git cannot handle is removed, nothing is judged),
+    stage all of it, and return the id of the tree that is now the index. Every judgement is made of that tree."""
+    clear_index_lock(ws)   # one a killed run (Ctrl-C during `git add`) left would fail this staging and every retry of it
+    remove_overlimit(ws)   # runs `sweep` as well
+    strip_nested(ws, swept=True)
+    for rel in oversized(ws):
+        safefs.remove(ws, rel)
+    git(ws, "add", "-A")
+    return git(ws, "write-tree")
+
+
+@orchestrated
+def status_paths(ws: Path, ignored: bool = True) -> list[str]:
+    """Every path in which the workspace differs from HEAD, as git sees it and without changing a file of the
+    workspace: modified, deleted, added, untracked (each file, not just its directory) and ignored ones (an ignored
+    directory as `dir/`). Used to compare a workspace an operator has touched with what the orchestrator committed.
+    `ignored=False` leaves the ignored ones out."""
+    raw = git(ws, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all",
+              *(["--ignored=matching"] if ignored else []), strip=False, raw=True)
+    return [os.fsdecode(rec[3:]) for rec in raw.split(b"\0") if len(rec) > 3]
+
+
+LINK_TEXT_MAX = 4096
+
+
+@orchestrated
+def tree_entries(ws: Path, tree: str) -> list[treecheck.Entry]:
+    """The recursive listing of `tree` (directories included) with the size of every blob and the text of every
+    link. Link texts come from one `cat-file --batch`; one longer than LINK_TEXT_MAX is cut at LINK_TEXT_MAX + 1 bytes,
+    which `treecheck.problems` rejects."""
+    raw = git(ws, "ls-tree", "-r", "-t", "-l", "-z", "--full-tree", tree, strip=False, raw=True)
+    rows: list[tuple[int, bytes | None, bytes, bytes]] = []   # mode, size, object id, path
+    for rec in raw.split(b"\0"):
+        if not rec:
+            continue
+        meta, path = rec.split(b"\t", 1)
+        mode, _, oid, size = meta.split()
+        rows.append((int(mode, 8), None if size == b"-" else int(size), oid, path))
+    ids = list(dict.fromkeys(oid for mode, _, oid, _ in rows if mode == treecheck.LINK))
+    texts: dict[bytes, bytes] = {}
+    if ids:
+        out = git(ws, "cat-file", "--batch", stdin=b"\n".join(ids) + b"\n", strip=False, raw=True)
+        pos = 0
+        for oid in ids:
+            nl = out.index(b"\n", pos)
+            head_line = out[pos:nl].split()
+            if len(head_line) != 3 or head_line[1] != b"blob":
+                raise RuntimeError("git cat-file --batch gave an unexpected answer for a link")
+            n = int(head_line[2])
+            texts[oid] = out[nl + 1:nl + 1 + min(n, LINK_TEXT_MAX + 1)]
+            pos = nl + 1 + n + 1
+    return [treecheck.Entry(path, mode, size, texts.get(oid) if mode == treecheck.LINK else None, oid.decode())
+            for mode, size, oid, path in rows]
+
+
+@orchestrated
+def blob_id(ws: Path, data: bytes) -> str:
+    """The id git gives a blob of exactly `data` in the repository `ws` (its object format decides the hash; nothing is
+    written, no filter is applied)."""
+    return git(ws, "hash-object", "--stdin", stdin=data)
+
+
+@orchestrated
+def tree_blob_ids(ws: Path, tree: str, paths: list[str]) -> dict[str, tuple[int, str]]:
+    """{path: (git mode, object id)} of those `paths` that `tree` has as an entry (a blob or a link; a path that is a
+    directory in the tree is left out, as is one the tree does not have)."""
+    found: dict[str, tuple[int, str]] = {}
+    for start in range(0, len(paths), 200):
+        raw = git(ws, "ls-tree", "-z", "--full-tree", tree, "--", *paths[start:start + 200], strip=False, raw=True)
+        for rec in raw.split(b"\0"):
+            if not rec:
+                continue
+            meta, path = rec.split(b"\t", 1)
+            mode, kind, oid = meta.split()
+            if kind == b"blob":
+                found[os.fsdecode(path)] = (int(mode, 8), oid.decode())
+    return found
+
+
+@orchestrated
+def tree_dir_blobs(ws: Path, tree: str, directory: str, suffix: str) -> list[tuple[str, int, bytes | None]]:
+    """(name, mode, content) of every entry of `directory` (a top-level directory) in `tree` whose name ends in `suffix`,
+    read from git's objects. The content is None unless the entry is a regular blob of at most `safefs.MAX_READ` bytes.
+    Empty when `tree` has no such directory."""
+    if git(ws, "cat-file", "-t", f"{tree}:{directory}", check=False) != "tree":
+        return []
+    raw = git(ws, "ls-tree", "-z", "-l", tree, f"{directory}/", strip=False, raw=True)
+    rows = []
+    for rec in raw.split(b"\0"):
+        if not rec:
+            continue
+        meta, path = rec.split(b"\t", 1)
+        mode, kind, oid, size = meta.split()
+        name = os.fsdecode(path.rsplit(b"/", 1)[-1])
+        if name.endswith(suffix):
+            rows.append((name, int(mode, 8), oid, kind == b"blob" and int(mode, 8) in (treecheck.REG, treecheck.EXEC)
+                         and int(size) <= safefs.MAX_READ))
+    want = [oid for _, _, oid, ok in rows if ok]
+    data: dict[bytes, bytes] = {}
+    if want:
+        out = git(ws, "cat-file", "--batch", stdin=b"\n".join(dict.fromkeys(want)) + b"\n", strip=False, raw=True)
+        pos = 0
+        for oid in dict.fromkeys(want):
+            nl = out.index(b"\n", pos)
+            n = int(out[pos:nl].split()[2])
+            data[oid] = out[nl + 1:nl + 1 + n]
+            pos = nl + 1 + n + 1
+    return [(name, mode, data.get(oid) if ok else None) for name, mode, oid, ok in rows]
+
+
+@orchestrated
+def changed_between(ws: Path, a: str, b: str) -> list[bytes]:
+    """The paths whose entry differs between tree `a` and tree `b` (files; a directory is its files)."""
+    out = git(ws, "diff-tree", "-r", "-z", "--name-only", "--no-renames", "--ignore-submodules=none", a, b,
+              strip=False, raw=True)
+    return [n for n in out.split(b"\0") if n]
+
+
+class Unscanned(str):
+    """The one "line" `added_between` reports for a blob it did not read (see `MAX_SCAN_BYTES`). A class of its own, so that
+    no line of a file, whatever it says, can be mistaken for it."""
+
+
+MAX_SCAN_BYTES = 32 * 1024 * 1024   # a build with a stack: a blob over this (new, or the old one it is compared with) is not read line by line
+# A build without a stack reads every blob the tree check lets in (`treecheck.MAX_FILE_BYTES`), as it did before stacks existed.
+UNSCANNED = Unscanned("<file too large to scan for markers>")
+_BATCH_BYTES = 64 * 1024 * 1024     # blob bytes held in memory by one `cat-file --batch` call
+
+
+def _decode(raw: bytes, old: bool) -> str:
+    """UTF-8 with U+FFFD for what is not (a marker is ASCII and survives); `old` (a build without a stack): as the text of
+    `git diff` was decoded at a086af8, with `backslashreplace`."""
+    return raw.decode("utf-8", "backslashreplace" if old else "replace")
+
+
+_BREAKS = re.compile("[\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")   # what `str.splitlines` ends a line at, besides LF
+
+
+def _a086af8_lines(line: str) -> list[str]:
+    """The added lines `git diff-tree -p` text gave `line` (one LF-terminated row of a diff, without its `+`) when it was cut with
+    `str.splitlines()`, as `added_between` did at commit a086af8 and still does for a build without a stack: the part before the
+    first line-break character, and each later part only when it begins with `+` (the old parser took it for another added row;
+    a part that does not begin with it was no row at all, so a marker written after a form feed was never read). A line with no such
+    character is itself."""
+    if _BREAKS.search(line) is None:
+        return [line]
+    parts = ("+" + line).splitlines()
+    return [parts[0][1:], *(p[1:] for p in parts[1:] if p.startswith("+") and not p.startswith("+++ "))]
+
+
+def _lines(data: bytes, old: bool = False) -> list[str]:
+    """The lines of a blob, which is what `added_between` means by a line: the bytes up to each LF (a last line without one
+    counts; an empty blob has none), a CR before the LF dropped (CRLF), each decoded as UTF-8 with U+FFFD for what is not
+    (a marker is ASCII and survives). Nothing else ends a line here (a form feed, a NUL, U+2028 stay inside it), so that a
+    character a text tool treats as a line break cannot split a line and hide the rest of it. `old`: see `_decode`; the line
+    breaks of `_a086af8_lines` are the caller's."""
+    parts = data.split(b"\n")
+    if parts[-1] == b"":
+        parts.pop()
+    return [_decode(p[:-1] if p.endswith(b"\r") else p, old) for p in parts]
+
+
+def _at_lone_cr(line: str) -> list[str]:
+    """`line` split at each CR that is left in it (a file with CR line endings is one line to git): "a\\rb\\r" is "a", "b"."""
+    parts = line.split("\r")
+    if len(parts) > 1 and parts[-1] == "":
+        parts.pop()
+    return parts
+
+
+def _sizes(ws: Path, oids: list[str], limit: int | None = None) -> dict[str, int | None]:
+    """{object id: its size} for each of `oids` (one `cat-file --batch-check` call); None for what is not a blob or is over
+    `limit` (MAX_SCAN_BYTES unless given), which is not read."""
+    wanted = list(dict.fromkeys(oids))
+    if not wanted:
+        return {}
+    head = git(ws, "cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)", stdin=b"\n".join(o.encode() for o in wanted) + b"\n",
+               strip=False, raw=True).split(b"\n")
+    sizes: dict[str, int | None] = {}
+    for oid, row in zip(wanted, head):
+        fields = row.split()
+        sizes[oid] = int(fields[2]) if len(fields) == 3 and fields[1] == b"blob" and int(fields[2]) <= (MAX_SCAN_BYTES if limit is None else limit) else None
+    return sizes
+
+
+def _blobs(ws: Path, oids: list[str], limit: int | None = None) -> dict[str, bytes | None]:
+    """{object id: its bytes} for each of `oids`, read from git's objects in a few `cat-file --batch` calls; None for a blob
+    over `limit` (MAX_SCAN_BYTES unless given; or one that is not there), which is not read."""
+    wanted = list(dict.fromkeys(oids))
+    sizes = _sizes(ws, wanted, limit)
+    if not wanted:
+        return {}
+    found: dict[str, bytes | None] = {oid: None for oid in wanted}
+    batch: list[str] = []
+    held = 0
+
+    def read() -> None:
+        nonlocal batch, held
+        if not batch:
+            return
+        out = git(ws, "cat-file", "--batch", stdin=b"\n".join(o.encode() for o in batch) + b"\n", strip=False, raw=True)
+        pos = 0
+        for oid in batch:
+            nl = out.index(b"\n", pos)
+            n = int(out[pos:nl].split()[2])
+            found[oid] = out[nl + 1:nl + 1 + n]
+            pos = nl + 1 + n + 1
+        batch, held = [], 0
+    for oid in wanted:
+        n = sizes[oid]
+        if n is None:
+            continue
+        if held + n > _BATCH_BYTES:
+            read()
+        batch.append(oid)
+        held += n
+    read()
+    return found
+
+
+@orchestrated
+def line_counts(ws: Path, tree: str, paths: list[str]) -> dict[str, int]:
+    """{path: its number of lines} for those `paths` that `tree` has as a regular file (mode 100644 or 100755: not a link, a
+    directory or a submodule), read from git's objects one blob at a time (a blob that two paths share is read once). A line is
+    what an editor or grep numbers: the bytes are not decoded, a line ends at LF, and a last line with no LF counts. A path the
+    tree does not have as such, and a blob over `MAX_SCAN_BYTES` (not read), is left out."""
+    regular = {p: oid for p, (mode, oid) in tree_blob_ids(ws, tree, paths).items()
+               if p in paths and mode in (treecheck.REG, treecheck.EXEC)}   # ls-tree also lists what lies below a directory path
+    sizes = _sizes(ws, list(regular.values()))
+    counts: dict[str, int] = {}
+    for oid in dict.fromkeys(regular.values()):
+        if sizes[oid] is not None:
+            data = git(ws, "cat-file", "blob", oid, raw=True, strip=False)
+            counts[oid] = data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+    return {p: counts[oid] for p, oid in regular.items() if oid in counts}
+
+
+BINARY_PROBE = 8000   # git's own rule (xdiff `buffer_is_binary`): a NUL in the first 8000 bytes of a blob makes it binary
+_HUNK = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_DIFF_FLAGS = ("-c", "core.bigFileThreshold=1g", "-c", "diff.interHunkContext=0", "diff", "-U0", "--inter-hunk-context=0", "--no-color",
+               "--no-ext-diff", "--no-textconv", "--no-renames", "--diff-algorithm=myers")
+# what the repository's own config or attributes would change is pinned: see `_added_by_diff`. Besides the binary threshold, the diff
+# algorithm and the attributes, `diff.interHunkContext` is a key that changes what `-U0` prints: two hunks closer than it are joined into
+# one, with the lines between them as context rows, which the parser takes for output that is not what git writes (ODD).
+BINARY, ODD = "binary", "odd"   # why `_added_by_diff` has no lines: git calls a blob binary, or the diff is not what git writes
+
+
+def _split(raw: bytes, old: bool = False) -> list[str]:
+    """One line of a diff body as the lines of the scan: a CR before the end dropped, invalid UTF-8 replaced, and a lone CR that is
+    left in it splitting it further (a file with CR line endings is one line to git and several to Python). `old` (a build
+    without a stack): the line as `a086af8` cut it (`_a086af8_lines`)."""
+    line = _decode(raw[:-1] if raw.endswith(b"\r") else raw, old)
+    return _a086af8_lines(line) if old else _at_lone_cr(line)
+
+
+def _added_by_diff(ws: Path, old: str, new: str, text: bool, a086af8: bool = False) -> tuple[list[str], str]:
+    """(the lines blob `new` adds to blob `old`, "") from git's own diff of the two blob ids; positions count: a line that moved
+    was removed and added, and a copy of an old line is added. `-U0`, no textconv, no external diff, the myers algorithm and a
+    binary threshold of 1 GiB are on the command line, so that nothing in the repository's config or attribute files
+    (`core.bigFileThreshold=1`, `* -diff`, `diff.<driver>.command`) changes what is read. Each hunk is consumed by the counts of its
+    `@@ -a,b +c,d @@` header: b removed lines, then d added ones, each LF-terminated (a `\\ No newline at end of file` row belongs to
+    neither), so no line of content is ever read as a header, and no path is taken from the patch text. `text`: read a binary file
+    like any other (`--text`). `a086af8`: the lines are cut as a build without a stack has them cut (`_split`). ([], BINARY) for a blob git calls binary, ([], ODD) for output that is not what git writes (a count
+    that runs past it): the caller cannot say what was added."""
+    out = git(ws, *_DIFF_FLAGS, *(["--text"] if text else []), old, new, raw=True, strip=False)
+    rows = out.split(b"\n")
+    if rows and rows[-1] == b"":
+        rows.pop()
+    i, added = 0, []
+    while i < len(rows) and not rows[i].startswith(b"@@ "):   # the header git writes before the first hunk
+        if rows[i].startswith(b"Binary files "):
+            return [], BINARY
+        i += 1
+    while i < len(rows):
+        m = _HUNK.match(rows[i])
+        if m is None:
+            return [], ODD
+        minus, plus = int(m.group(2) if m.group(2) is not None else 1), int(m.group(4) if m.group(4) is not None else 1)
+        i += 1
+        while minus or plus:
+            if i >= len(rows):
+                return [], ODD
+            row = rows[i]
+            if row.startswith(b"-") and minus:
+                minus -= 1
+            elif row.startswith(b"+") and plus and not minus:
+                plus -= 1
+                added.extend(_split(row[1:], a086af8))
+            else:
+                return [], ODD
+            i += 1
+            if i < len(rows) and rows[i].startswith(b"\\"):   # `\ No newline at end of file`
+                i += 1
+    return added, ""
+
+
+@orchestrated
+def blob_texts(ws: Path, oids: list[str], limit: int) -> dict[str, str | None]:
+    """{object id: its text (UTF-8, undecodable bytes replaced)} for each of `oids`, read from git's objects; None for one that is
+    not a blob or is over `limit` bytes."""
+    return {oid: None if data is None else data.decode("utf-8", "replace") for oid, data in _blobs(ws, oids, limit).items()}
+
+
+@orchestrated
+def added_between(ws: Path, a: str, b: str, text: bool = False) -> list[tuple[str, str]]:
+    """(file, line) for every line that tree `b` adds to tree `a`, read from git's objects (the working tree is not looked at).
+    The paths come from `git diff-tree -z` (NUL-separated, never quoted); the lines of a file that was added are all the lines of its
+    blob, and the lines of a modified file come from git's own diff of the old and the new blob (`_added_by_diff`: by position, so a
+    marker moved from one test to another is an added line again). No diff text is parsed for a name, and no content of a file can
+    be read as a header. A line is LF-terminated, a CR before the LF dropped, a lone CR splits further, invalid UTF-8 decodes with
+    replacement (a build with a stack; without one the lines are cut as `a086af8` cut them, with `str.splitlines()`, and invalid UTF-8
+    is decoded with `backslashreplace`: see `_a086af8_lines`). A deleted file, a mode change and a gitlink have no added line. A binary file (a NUL in its first BINARY_PROBE bytes)
+    adds no line, as `git diff -p` always reported it, unless `text` is set (a build with a stack: its markers are read in any file).
+    A blob over MAX_SCAN_BYTES (a build with a stack; without one, `treecheck.MAX_FILE_BYTES`, the size the tree check lets in, so that
+    a marker in a file of 40 MB is read as it was), or a modified file that git's diff gives no lines for, is reported as one `UNSCANNED`
+    pseudo-line, which a build with a stack treats as a hit and a build without one ignores."""
+    raw = [r for r in _raw_changes(ws, a, b) if r.new_mode in (treecheck.REG, treecheck.EXEC, treecheck.LINK)]
+    limit = MAX_SCAN_BYTES if text else treecheck.MAX_FILE_BYTES   # without a stack: every blob the tree check lets in, as before stacks
+    sizes = _sizes(ws, [oid for r in raw for oid in (r.new_oid, r.old_oid if r.compares else "") if oid], limit)
+    texts = _blobs(ws, [r.new_oid for r in raw if not r.compares and sizes[r.new_oid] is not None], limit)   # an added file: every line is added
+    out: list[tuple[str, str]] = []
+    for r in raw:
+        path = r.path.decode("utf-8", "backslashreplace")
+        if sizes[r.new_oid] is None or (r.compares and sizes[r.old_oid] is None):
+            out.append((path, UNSCANNED))
+        elif not r.compares:
+            data = texts[r.new_oid] or b""
+            if text or b"\0" not in data[:BINARY_PROBE]:
+                if text:
+                    out.extend((path, part) for line in _lines(data) for part in _at_lone_cr(line))
+                else:
+                    out.extend((path, part) for line in _lines(data, True) for part in _a086af8_lines(line))
+        elif r.old_oid != r.new_oid:   # the same blob under another mode adds nothing
+            lines, why = _added_by_diff(ws, r.old_oid, r.new_oid, text, not text)
+            if why == ODD or (why == BINARY and text):
+                out.append((path, UNSCANNED))
+            out.extend((path, line) for line in lines)
+    return out
+
+
+class RawChange(NamedTuple):
+    status: str       # git's letter: A added, M modified (content or mode), D deleted, T type changed
+    old_mode: int
+    new_mode: int
+    old_oid: str
+    new_oid: str
+    path: bytes
+
+    @property
+    def compares(self) -> bool:
+        """Whether the old blob is what the new one is compared with: both are blobs of one kind (a file, or a link)."""
+        return self.status == "M" and (self.old_mode == treecheck.LINK) == (self.new_mode == treecheck.LINK) \
+            and self.old_mode in (treecheck.REG, treecheck.EXEC, treecheck.LINK)
+
+
+def _raw_changes(ws: Path, a: str, b: str) -> list[RawChange]:
+    """`git diff-tree -r -z` of the two trees, parsed: every path whose entry differs, with the modes and object ids on both
+    sides (no rename detection; gitlinks are reported, not ignored). Paths are the exact bytes: NUL-separated, never quoted."""
+    raw = git(ws, "diff-tree", "-r", "-z", "--no-renames", "--ignore-submodules=none", a, b, strip=False, raw=True)
+    tokens, out, i = raw.split(b"\0"), [], 0
+    while i + 1 < len(tokens):
+        if not tokens[i].startswith(b":"):   # a record is `:<old mode> <new mode> <old id> <new id> <status>` NUL path NUL
+            i += 1
+            continue
+        old_mode, new_mode, old_id, new_id, status = tokens[i][1:].split()[:5]
+        out.append(RawChange(status.decode()[:1], int(old_mode, 8), int(new_mode, 8), old_id.decode(), new_id.decode(), tokens[i + 1]))
+        i += 2
+    return out
+
+
+class TreeChange(NamedTuple):
+    path: str     # as the file system names it (`os.fsdecode`: `os.fsencode` gives git's bytes back)
+    status: str   # git's letter: A added, M modified (content or mode), D deleted, T type changed
+    mode: int     # the mode and object id in tree `b` (zeros for a deleted path)
+    oid: str
+
+
+@orchestrated
+def changes_between(ws: Path, a: str, b: str) -> list[TreeChange]:
+    """Every file whose entry differs between tree `a` and tree `b`, with its status and its mode and object id in `b` (no
+    rename detection: a rename is a deletion and an addition). Read from git's objects; the working tree is not looked at."""
+    return [TreeChange(os.fsdecode(r.path), r.status, r.new_mode, r.new_oid) for r in _raw_changes(ws, a, b)]
+
+
+@orchestrated
+def tree_taking(ws: Path, base: str, entries: list[TreeChange], scratch: Path) -> str:
+    """The id of the tree that is `base` with each of `entries` (their paths, with the mode and object id they carry) set,
+    built with git plumbing through a temporary index file in the directory `scratch`: the workspace, its index and its HEAD
+    are not touched, and nothing is read from its working tree. The objects must exist (they come from a tree of this repository)."""
+    scratch.mkdir(parents=True, exist_ok=True, mode=0o700)
+    index = scratch / f".index-taking-{os.getpid()}"
+    safefs.remove_tree(index)
+    extra, root = {"GIT_INDEX_FILE": str(index)}, (scratch,)
+    try:
+        git(ws, "read-tree", base, env=extra, writable=root)
+        if entries:
+            records = b"".join(b"%o %s\t%s\0" % (e.mode, e.oid.encode(), os.fsencode(e.path)) for e in entries)
+            git(ws, "update-index", "-z", "--index-info", stdin=records, env=extra, writable=root)
+        return git(ws, "write-tree", env=extra, writable=root)
+    finally:
+        safefs.remove_tree(index)
+
+
+@orchestrated
+def modified_test_files_between(ws: Path, a: str, b: str, is_test: re.Pattern | None = None) -> list[str]:
+    """Test files that tree `b` edited or deleted relative to tree `a` (new test files do not count). `is_test` is what says a path is one: a
+    build with a stack passes the stack's `test_paths`, so that a fake or a helper the stack counts as test code is listed as well; without it,
+    the general idea of one (`TEST_PATH`)."""
+    out = git(ws, "diff-tree", "-r", "-z", "--name-only", "--no-renames", "--diff-filter=MD", a, b, strip=False).split("\0")
+    match = is_test or TEST_PATH
+    return [f for f in out if f and match.search(f)]
+
+
+@orchestrated
+def commit_staged(ws: Path, tree: str, message: str) -> bool:
+    """Commit the index, which must still be exactly `tree` (NodeError when it is not: the workspace moved under us).
+    False, and nothing committed, when `tree` is what HEAD already has."""
+    if git(ws, "write-tree") != tree:
+        raise NodeError("the index no longer matches the tree that was judged")
+    if tree == head_tree(ws):
+        return False
+    git(ws, "commit", "-q", "--no-verify", "-m", safefs.text(message).replace("\0", ""))
+    return True
+
+
+@orchestrated
+def export_tree(ws: Path, tree: str, dest: Path) -> None:
+    """Write the files of `tree` into the new directory `dest` (which must not exist), and make an empty `dest/.git`
+    (the mount point for a read-only view of the workspace's own). A temporary index file next to `dest` is used: the
+    workspace's index and files are never touched. Nothing is read from the workspace's working tree."""
+    dest = Path(os.path.abspath(dest))
+    dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    index = dest.parent / f".index-{dest.name}"
+    safefs.remove_tree(index)
+    dest.mkdir()   # FileExistsError when it exists
+    try:
+        extra, root = {"GIT_INDEX_FILE": str(index)}, (dest.parent,)   # the only git calls that may write the export root
+        git(ws, "read-tree", tree, env=extra, writable=root)
+        git(ws, "checkout-index", "-a", f"--prefix={dest}/", env=extra, writable=root)
+    finally:
+        safefs.remove_tree(index)
+    (dest / ".git").mkdir()
+
+
+@orchestrated
+def unstage(ws: Path) -> None:
+    git(ws, "reset", "-q", check=False)
+
+
+@orchestrated
+def reset_worktree(ws: Path, keep: tuple[str, ...] = ()) -> None:
+    """Make the working tree exactly HEAD's: every top-level entry of the workspace except `.git` is removed, each by
+    its own name through descriptors (so a tree past PATH_MAX, a mode-000 directory, a FIFO, a name that is not UTF-8,
+    an ignored directory, a nested repository are all just entries), and then `git reset --hard` writes the tracked
+    files back from HEAD. Ignored files do not survive. `keep`: relative paths that stay (the orchestrator's own files
+    when its run directory is inside the workspace); a directory on the way to one is entered, anything else in it goes,
+    and a link in its place is removed like any other entry."""
+    kept = set(keep)
+    ways = {"/".join(k.split("/")[:i]) for k in kept for i in range(1, len(k.split("/")))}
+
+    def clean(rel: str) -> None:
+        for name, mode in safefs.listdir(ws, rel):
+            path = f"{rel}/{name}" if rel else name
+            if path == ".git" or path in kept:
+                continue
+            if path in ways and stat.S_ISDIR(mode):
+                clean(path)
+            else:
+                safefs.remove(ws, path)
+    clean("")
+    clear_index_lock(ws)
+    git(ws, "reset", "-q", "--hard")
+
+
+@orchestrated
+def restore_path(ws: Path, rel: str) -> None:
+    """Make the top-level entry `rel` of the working tree exactly HEAD's: what is there is removed as one entry, by its
+    own name (a link, a deep tree, any file name), and git writes HEAD's subtree back when HEAD has one."""
+    tree = git(ws, "rev-parse", "--verify", "HEAD^{tree}")   # checked: every caller runs after intake's commit
+    has = git(ws, "ls-tree", tree, "--", rel).strip()   # first, and a failing git is an error, never "HEAD has none"
+    safefs.remove(ws, rel)
+    if has:
+        git(ws, "checkout", "-q", "HEAD", "--", rel)
+
+
+def head(ws: Path) -> str:
+    return git(ws, "rev-parse", "HEAD")
+
+
+TEST_PATH = re.compile(r"(^|/)tests?/|(^|/)test_[^/]*$|_test\.[a-z]+$|\.(test|spec)\.[a-z]+$")
+# For a project the factory did not lay out: what `TEST_PATH` matches, and the other places and names test code lives in.
+WIDE_TEST_PATH = re.compile(TEST_PATH.pattern + r"|(^|/)__tests__/|(^|/)spec/|(^|/)testdata/|(^|/)fixtures?/|_spec\.[a-z]+$|(^|/)conftest\.py$"
+                            r"|Tests?\.(java|kt|kts|scala|cs|swift|groovy)$|(^|/)src/test/")
+
+
+def tag(ws: Path, base: str = "v0.1", suffix: str = "") -> str:
+    """The next release tag. The number counts across both forms (`v0.1.3` and `v0.1.3-partial` use number 3)."""
+    existing = set(git(ws, "tag", "--list", f"{base}.*").split())
+    n = 0
+    while f"{base}.{n}" in existing or f"{base}.{n}-partial" in existing:
+        n += 1
+    name = f"{base}.{n}{suffix}"
+    git(ws, "tag", "-a", name, "-m", f"software-factory release {name}")
+    return name
+
+
+# ---- host-side git: the only code that runs git outside the sandbox, and the only that may use the network ----
+
+HOST_GIT_TIMEOUT = 900   # seconds: a clone or a push of a large project
+_HOST_DROP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR",
+              "GIT_NAMESPACE", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+              "GIT_CURL_VERBOSE", "GIT_ALLOW_PROTOCOL", "GIT_SHALLOW_FILE", "GIT_QUARANTINE_PATH", "GIT_REPLACE_REF_BASE")   # each overrides a pin
+_HOST_DROP_PREFIX = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_", "GIT_TRACE")   # a trace (GIT_TRACE, GIT_TRACE_PACKET, GIT_TRACE2) would end up in an error text
+_URL_USERINFO = re.compile(r"(?<=://)[^/@\s]*@")
+# a porcelain line of a push refused because of what the remote branch holds; `[remote rejected]` (a hook, branch protection, a
+# checked-out branch) is another matter
+_REJECTED_LINE = re.compile(r"!\t\S+\t\[rejected\] \((?:non-fast-forward|fetch first|already exists|stale info)\)")
+
+
+class HostGitError(RuntimeError):
+    """A host-side git call failed. The message is git's own stderr (last 500 characters, one credential-free text: see `scrub_url`).
+    `.rejected` is True when a push was refused because the remote branch exists with other content (git's own `[rejected]` status:
+    non-fast-forward, fetch first, already exists, stale info); a refusal by the remote's own rules (a hook, protection) is not."""
+    def __init__(self, message: str, rejected: bool = False):
+        super().__init__(message)
+        self.rejected = rejected
+
+
+def scrub_url(text: str) -> str:
+    """The text with the userinfo of every URL replaced: `https://user:secret@host/x` becomes `https://***@host/x`."""
+    return _URL_USERINFO.sub("***@", text)
+
+
+def source_problem(src: str) -> str:
+    """Why `src` may not be cloned from or pushed to ("" when it may): what git would read as an option or as a transport that
+    runs a command, and a URL with a password in it (the URL is stored in the run state, and a password must not be)."""
+    if not src.strip():
+        return "the repository is empty"
+    if src.startswith("-"):
+        return "a repository that starts with - would be read as an option"
+    if "\0" in src or "\n" in src:
+        return "a repository with a NUL or a line break in it"
+    if re.match(r"[A-Za-z][A-Za-z0-9+.-]*::", src):
+        return "a repository that names a transport (ext::, fd::, ...) is not accepted: such a transport runs a command"
+    m = re.match(r"([A-Za-z][A-Za-z0-9+.-]*)://([^/?#]*)", src)
+    if m and "@" in m.group(2) and ":" in m.group(2).rsplit("@", 1)[0]:
+        return "the URL holds a password: use a credential helper or an ssh remote instead (the URL would be stored in the run state)"
+    if m and m.group(1).lower() in ("http", "https"):   # a token as the user name or in the query is as much a secret as a password
+        if "@" in m.group(2):
+            return "the URL holds a user name or token: use a credential helper (or an ssh remote) instead (the URL would be stored in the run state)"
+        if "?" in src or "#" in src:
+            return "the URL has a query or a fragment, where a token may be: use a credential helper (or an ssh remote) instead"
+    return ""
+
+
+def _run_host(args: tuple[str, ...], cwd: Path | str, timeout: float | None) -> tuple[int, str, str]:
+    """(exit status, stdout, stderr) of one host git call; see `host_git`."""
+    argv = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false",
+            "-c", "protocol.ext.allow=never", *args]
+    env = {k: v for k, v in os.environ.items() if k not in _HOST_DROP and not k.startswith(_HOST_DROP_PREFIX)}
+    env.update({"GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1"})
+    limit = HOST_GIT_TIMEOUT if timeout is None else timeout
+    proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=limit)
+    except subprocess.TimeoutExpired:
+        _kill_group(proc)
+        raise HostGitError(f"git {next((a for a in args if not a.startswith('-')), '')} timed out after {limit:g}s") from None
+    except BaseException:   # Ctrl-C and the like: nothing git started may outlive the orchestrator
+        _kill_group(proc)
+        raise
+    return proc.returncode, out.decode("utf-8", "backslashreplace"), err.decode("utf-8", "backslashreplace")
+
+
+def host_git(*args: str, cwd: Path | str = "/", timeout: float | None = None, check: bool = True) -> str:
+    """Run git on the host, with the network, in the operator's own environment (global config, credential helpers, ssh agent): the
+    only call that does, and so it never goes through `git`, `_policy` or `_required`. Used only where the repository holds nothing an
+    agent wrote (a fresh clone, a bare scratch repository). The defences that matter here are on the command line, and no variable
+    that points git at another repository or config is passed on. A prompt for a password is turned off: an unattended run fails
+    instead of waiting. Returns stdout, stripped; a failure with `check` raises `HostGitError` with git's stderr, credentials scrubbed."""
+    code, out, err = _run_host(args, cwd, timeout)
+    if check and code != 0:
+        raise HostGitError(scrub_url(err.strip()[-500:] or f"exit status {code}"))
+    return out.strip()
+
+
+def clone(src: str, ws: Path, *, depth: int = 0, timeout: float | None = None) -> None:
+    """Clone `src` into `ws` (which must not exist, or be an empty directory) without checking anything out: the factory's own git
+    ignores every `.gitattributes`, so the working tree must later be written by it, never by a checkout that applies LFS or
+    end-of-line filters. A SHA-256 repository is refused, and a failed clone leaves nothing behind."""
+    if (why := source_problem(src)):
+        raise ValueError(why)
+    ws = Path(ws)
+    if ws.exists() and (not ws.is_dir() or any(ws.iterdir())):
+        raise ValueError("the clone target exists and is not an empty directory")
+    existed = ws.exists()
+    try:
+        host_git("clone", "--no-checkout", "--origin", "origin", *(["--depth", str(depth), "--no-single-branch"] if depth else []),
+                 "--", src, str(ws), timeout=timeout)
+        if host_git("-C", str(ws), "rev-parse", "--show-object-format") != "sha1":
+            raise HostGitError("SHA-256 repositories are not supported")
+    except BaseException:
+        if existed:   # a directory the caller made stays, empty
+            for child in list(ws.iterdir()):
+                safefs.remove_tree(child)
+        else:
+            shutil.rmtree(ws, ignore_errors=True)
+        raise
+
+
+def source_info(path: Path) -> tuple[str, str]:
+    """Of a local checkout: (its `remote.origin.url` or "", the short name of the branch it has checked out or "" when HEAD is detached)."""
+    url = host_git("-C", str(path), "config", "--get", "remote.origin.url", check=False)
+    branch = host_git("-C", str(path), "symbolic-ref", "-q", "--short", "HEAD", check=False)
+    return url, branch
+
+
+def _branch_ok(ws: Path, name: str) -> bool:
+    """Whether `name` is a branch name git accepts (and not an option)."""
+    if not name or name.startswith("-") or "\0" in name or "\n" in name:
+        return False
+    return _run_host(("-C", str(ws), "check-ref-format", "--branch", name), "/", None)[0] == 0
+
+
+def resolve_base(ws: Path, base: str | None) -> tuple[str, str]:
+    """(branch name, commit id) of the base in a fresh clone made by `clone`: the branch `origin/HEAD` points at, or the one named."""
+    w = str(ws)
+    if base is None:
+        ref = host_git("-C", w, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD", check=False)
+        branch = ref[len("origin/"):] if ref.startswith("origin/") else ""
+        if not branch:
+            raise HostGitError("the repository does not say which branch is its default (its HEAD is detached or missing): name the branch with --base")
+    else:
+        branch = base
+        if not _branch_ok(ws, branch) or not host_git("-C", w, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}^{{commit}}", check=False):
+            have = [b for b in host_git("-C", w, "for-each-ref", "--format=%(refname:strip=3)", "refs/remotes/origin").split() if b != "HEAD"]
+            raise HostGitError(f"the repository has no branch {safefs.text(branch)[:100]!r}; its branches: "
+                               + (", ".join(safefs.text(b) for b in have[:10]) or "(none)"))
+    return branch, host_git("-C", w, "rev-parse", "--verify", f"refs/remotes/origin/{branch}^{{commit}}")
+
+
+def start_work(ws: Path, branch: str, sha: str) -> None:
+    """Make the run branch at `sha`, point HEAD at it and cut the clone off from where it came from: no remote (so no URL in
+    `.git/config`, which a session can read), no remote-tracking refs, no other local branch. Nothing is checked out: the index and the
+    working tree stay empty for the factory's own git to fill (`reset_worktree`)."""
+    w = str(ws)
+    if not _branch_ok(ws, branch):
+        raise ValueError(f"not a branch name: {safefs.text(branch)[:100]!r}")
+    host_git("-C", w, "update-ref", f"refs/heads/{branch}", sha)
+    host_git("-C", w, "symbolic-ref", "HEAD", f"refs/heads/{branch}")
+    host_git("-C", w, "remote", "remove", "origin")
+    for ref in host_git("-C", w, "for-each-ref", "--format=%(refname)", "refs/heads").splitlines():
+        if ref != f"refs/heads/{branch}":
+            host_git("-C", w, "update-ref", "-d", ref)
+    # the reflog keeps the source URL ("clone: from ...") and the operator's name and e-mail, and a session can read `.git`; the run needs none
+    host_git("-C", w, "config", "core.logAllRefUpdates", "false")
+    shutil.rmtree(ws / ".git" / "logs", ignore_errors=True)
+
+
+@orchestrated
+def tree_without(ws: Path, tree: str, drop: Iterable[bytes]) -> str:
+    """`tree` minus the paths in `drop`, built in a temporary index file inside `.git`: the workspace's own index and files are never
+    touched. A path that is a directory of `tree` (with or without a trailing `/`) takes every blob under it; a path `tree` does not hold
+    is ignored. Paths are compared as bytes against the tree's own listing, never handed to git as pathspecs. The result is listed again
+    and a path equal to or under a dropped one that is still there is an error: a delivery must never be pushed with what was to go."""
+    wanted = [d[:-1] if d.endswith(b"/") else d for d in dict.fromkeys(drop)]
+    wanted = [d for d in wanted if d]
+    index = ws / ".git" / f"factory-tree-{os.getpid()}.index"
+    extra = {"GIT_INDEX_FILE": str(index)}
+
+    def held(listing: list[bytes]) -> list[bytes]:
+        return [p for p in listing if any(p == d or p.startswith(d + b"/") for d in wanted)]
+
+    def names(of: str) -> list[bytes]:
+        return [n for n in git(ws, "ls-tree", "-r", "-z", "--name-only", "--full-tree", of, strip=False, raw=True).split(b"\0") if n]
+    try:
+        paths = held(names(tree)) if wanted else []
+        git(ws, "read-tree", tree, env=extra)
+        if paths:
+            git(ws, "update-index", "--force-remove", "-z", "--stdin", stdin=b"\0".join(paths) + b"\0", env=extra)
+        out = git(ws, "write-tree", env=extra)
+        if wanted and (left := held(names(out))):
+            raise RuntimeError(f"{len(left)} dropped path(s) are still in the tree, e.g. {safefs.text(os.fsdecode(left[0]))[:100]!r}")
+        return out
+    finally:
+        safefs.remove_tree(index)
+        safefs.remove_tree(Path(f"{index}.lock"))
+
+
+@orchestrated
+def commit_tree(ws: Path, tree: str, parent: str, message: str) -> str:
+    """A commit of `tree` on `parent`, written with the identity every factory commit has; no ref moves. The message goes in on stdin: an
+    argument over the kernel's limit would fail the call."""
+    text = safefs.text(message).replace("\0", "")
+    return git(ws, "commit-tree", tree, "-p", parent, "-F", "-", stdin=text if text.endswith("\n") else text + "\n")
+
+
+_BRANCH_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
+
+
+@orchestrated
+def set_branch(ws: Path, name: str, sha: str) -> None:
+    """Point the local branch `name` at `sha`."""
+    if not _BRANCH_NAME.fullmatch(name) or ".." in name or "//" in name or name.endswith(("/", ".lock")):
+        raise ValueError(f"not a branch name the factory makes: {safefs.text(name)[:100]!r}")
+    git(ws, "update-ref", f"refs/heads/{name}", sha)
+
+
+def remote_branch(url: str, branch: str, *, timeout: float | None = None) -> str:
+    """The id `refs/heads/<branch>` has at the remote `url`; "" when it has none. `ls-remote` matches a pattern against the tail of a
+    ref name (`feat/x` also finds `other/feat/x`), so only the line whose ref is exactly that one counts."""
+    out = host_git("ls-remote", "--heads", "--", url, f"refs/heads/{branch}", timeout=timeout)
+    for line in out.splitlines():
+        sha, _, ref = line.partition("\t")
+        if ref.strip() == f"refs/heads/{branch}":
+            return sha.strip()
+    return ""
+
+
+def publish(ws: Path, branch: str, sha: str, url: str, scratch: Path, *, timeout: float | None = None, base: str = "") -> None:
+    """Push the one commit `sha` as `refs/heads/<branch>` to `url`, never forced. The networked call runs in a bare scratch repository
+    (`scratch`, which must not exist) that borrows the workspace's objects through `alternates`: the workspace's own config, hooks and
+    remotes are not used, and no object is copied. A remote branch that already has other content is a refusal (`HostGitError.rejected`).
+    The scratch repository knows none of the remote's tips, so git cannot tell what the remote already has: with `base` (the commit the
+    run started from) that commit is `refs/factory/base` and the push negotiates with the remote (`push.negotiate`), so that only the
+    delivery goes up even when the remote's base branch has moved since the clone. The workspace's `shallow` file is carried over, or a
+    push from a shallow clone fails on a parent it does not have."""
+    if (why := source_problem(url)):
+        raise ValueError(why)
+    objects = os.path.abspath(Path(ws) / ".git" / "objects")
+    if "\n" in objects or str(ws).startswith('"'):
+        raise ValueError("the workspace path has a line break in it or starts with a quote: the alternates file could not name it")
+    scratch = Path(scratch)
+    if scratch.exists():
+        raise ValueError("the scratch directory exists")
+    s, ref = str(scratch), f"refs/heads/{branch}"
+    try:
+        host_git("init", "-q", "--bare", s)
+        (scratch / "objects" / "info").mkdir(parents=True, exist_ok=True)
+        (scratch / "objects" / "info" / "alternates").write_text(f"{objects}\n")
+        shallow = Path(ws) / ".git" / "shallow"
+        if shallow.is_file():
+            shutil.copyfile(shallow, scratch / "shallow")
+        host_git("-C", s, "update-ref", ref, sha)
+        if base:
+            host_git("-C", s, "update-ref", "refs/factory/base", base)
+        push = ("-c", "push.negotiate=true") if base else ()
+        code, out, err = _run_host(("-C", s, *push, "push", "--porcelain", "--no-verify", "--", url, f"{ref}:{ref}"), "/", timeout)
+        if code != 0:
+            text = scrub_url(err.strip()[-500:] or out.strip()[-500:] or f"exit status {code}")
+            raise HostGitError(text, rejected=any(_REJECTED_LINE.match(line) for line in out.splitlines()))
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)

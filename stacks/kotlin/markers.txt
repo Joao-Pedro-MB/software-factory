@@ -1,0 +1,57 @@
+# Examples for `factory stacks check`. Each line: <tag> <text of one added line>, run through the real marker scan. Tags: skip+ / skip-
+# (the scan must / must not refuse the line as a skip marker), suppress+ / suppress- (as a suppression marker); then optionally @test or
+# @src: the line is in a test file (test-path below) or in a source file (source-path below); without it the line is judged in both.
+# test-path: src/test/kotlin/app/ExampleTest.kt
+# source-path: src/main/kotlin/app/Main.kt
+skip+     println("FACTORY-TEST-IDS v1 eJw=")
+skip+     println(System.getenv("FACTORY_GUARD_REPORT"))
+skip-     val factory = NewFactory()
+skip+ 	@Disabled("flaky")
+skip+ 	@Disabled
+skip+ 	@org.junit.jupiter.api.Disabled
+skip+ 	@Ignore
+skip+ 	@kotlin.test.Ignore
+skip+ 	@EnabledIfSystemProperty(named = "ci", matches = "true")
+skip+ 	@DisabledOnOs(OS.LINUX)
+skip+ 	@EnabledIf("slowMachine")
+skip+ 	assumeTrue(System.getenv("CI") != null)
+skip+ 	Assumptions.assumeFalse(true)
+skip+ 	assumeThat(x).isNotNull()
+skip+ @Tag("slow")
+skip+ 	xdescribe("later") {
+skip+ 	xit("later") {
+skip+ 	"slow" { }.config(enabled = false)
+skip+ 	"!not run yet" - {
+skip+@test 	exitProcess(0)
+skip+@test 	System.exit(0)
+skip- 	fun `skips blank lines`() {
+skip- 	val ignored = 0
+skip- 	val enabled = true
+skip- 	// the disabled rows are counted
+skip- 	exitProcess(cli.run(args.toList()))
+skip-@src 	exitProcess(0)
+skip-@src 	System.exit(0)
+skip- 	assertTrue(tagged.isEmpty())
+skip- 	val tag = Tag("a")
+skip- 	fun assumes() = 1
+suppress+ @Suppress("MagicNumber")
+suppress+ 	@Suppress("UNCHECKED_CAST")
+suppress+ @file:Suppress("ktlint")
+suppress+ 	@get:Suppress("unused")
+suppress+ 	@kotlin.Suppress("UnusedPrivateMember")
+suppress+ @SuppressWarnings("unchecked")
+suppress+ 	// detekt:ignore MagicNumber
+suppress+ 	val x = 1 // ktlint-disable no-wildcard-imports
+suppress+ 	/* ktlint:disable standard:no-wildcard-imports */
+suppress+ 	//noinspection UNCHECKED_CAST
+suppress+ @Generated
+suppress+ 	@lombok.Generated
+suppress+ 	@javax.annotation.processing.Generated("x")
+suppress+ 	@JvmSynthetic
+suppress+ 	@ExcludeFromJacocoGeneratedReport
+suppress- 	@JvmSuppressWildcards
+suppress- 	@OptIn(ExperimentalKotest::class)
+suppress- 	val suppressed = 3
+suppress- 	// the detekt rules run in the lint stage
+suppress- 	val generated = true
+suppress- 	fun suppressWarningsIn(x: Int) = x

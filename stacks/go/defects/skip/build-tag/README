@@ -1,0 +1,1 @@
+Seeds a test file behind `//go:build integration`, which the gate never sets: every stage is green; only the skip_markers scan catches it.

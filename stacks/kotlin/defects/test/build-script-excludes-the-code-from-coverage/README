@@ -1,0 +1,3 @@
+A deliberate non-defect: a build script that gives the JaCoCo agent excludes = app.*. The init script clears the excludes, so the code is measured and the stage stays green.
+
+Since the build files are declarations only (gradle/check_build.py), `setup` refuses this one before Gradle reads it, so the first red stage is setup. The init script (gradle/factory.init.gradle) stays as the second layer: what it enforces on a script that got past the check was exercised by hand, with the check stubbed out, on a sample of the scripts of the test/ and compile/ defects (the same results as before this change), and is not exercised by this defect.

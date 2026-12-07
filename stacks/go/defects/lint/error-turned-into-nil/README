@@ -1,0 +1,1 @@
+Seeds a function that returns nil although err is not nil; the lint stage must be the first red one (nilerr).

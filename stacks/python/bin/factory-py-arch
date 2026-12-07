@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""factory-py-arch: the layout and the lock of a Python build, checked by the arch stage before `lint-imports`.
+
+Run in the project root. It exits 0 and prints nothing when the project is what the stack's other stages assume, else prints one
+line per problem and exits 1.
+
+Layout. The stages format, lint, type-check and measure `src/` and `tests/`, and import-linter reads `src/app`. A Python file anywhere
+else (a module next to pyproject.toml, one under `docs/`, one in a directory named `dist`) is code that runs when it is imported
+and that none of them looks at, so there is none: every `*.py` is under `src/app/` or `tests/` (the project's own `.venv/` aside),
+and `src/` holds only the package `app`.
+
+The lock. The setup is `uv sync --locked`, which runs whatever the lock names: a path dependency with a build backend of its own
+installs by running that backend, and a package from another index is whatever that index serves. So every package of `uv.lock`
+comes from the registry `https://pypi.org/simple` (its files from `https://files.pythonhosted.org/`), except exactly one: the project
+itself (the name in pyproject.toml), a `virtual` package, which has no build step. `pyproject.toml` has no `[build-system]`, which
+is what makes a project virtual. The test runner in `.venv` is then the published one.
+
+The test side. `tests/` is the one place that holds assertions the frozen-tests check puts back as the last commit had them (the backward run
+sets every file there to HEAD's version). A module of `src/app/` that imports a test library (`pytest`, `unittest`, `hypothesis`, `doctest`, ...) could hold
+assertions that the tests call, and no judge would put them back; so there is none: it is a problem, with the file and the line.
+
+Standard library only (`tomllib`, Python 3.11 or later).
+"""
+from __future__ import annotations
+
+import ast
+import importlib.machinery
+import os
+import re
+import sys
+import tomllib
+
+REGISTRY = "https://pypi.org/simple"
+FILE_HOSTS = ("https://files.pythonhosted.org/",)
+SKIP_DIRS = (".venv", ".git")
+MAX_SHOWN = 10
+# A file whose name ends in one of these is code, or what stands in the place of code, that none of the judges reads: a compiled module
+# (importable from the project root, from `src/app/` through `pythonpath = src`, or from any directory that is on `sys.path`), a stub that
+# mypy reads in the place of the module beside it, a `.pth` file or an egg that runs or adds code when the interpreter starts. The
+# suffixes the running interpreter imports (`importlib.machinery.all_suffixes()`: the tag in `.cpython-314-x86_64-linux-gnu.so` is the
+# tag of the python3 this program runs under, which need not be the project's, so `.so` itself is listed) and the kinds below.
+NOT_SOURCE = (".so", ".pyd", ".pyc", ".pyo", ".pyi", ".pyw", ".pyx", ".pxd", ".pth", ".egg", ".whl")
+KIND_SUFFIXES = tuple(sorted({s for s in importlib.machinery.all_suffixes() if s != ".py"} | set(NOT_SOURCE)))
+
+
+TEST_LIBRARIES = frozenset({"pytest", "_pytest", "unittest", "doctest", "hypothesis", "nose", "nose2", "testtools", "pluggy"})
+
+
+def test_imports(path: str) -> list[int]:
+    """The lines of the Python file `path` that import a test library (`import pytest`, `from unittest import mock`: read from the syntax tree, as the
+    interpreter reads it; `importlib.import_module("pytest")` is beyond this check). A file that does not parse has none here: ruff and mypy refuse it."""
+    try:
+        with open(path, "rb") as f:
+            tree = ast.parse(f.read())
+    except (OSError, SyntaxError, ValueError, RecursionError):
+        return []
+    lines = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names = [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom) and not node.level:
+            names = [node.module or ""]
+        else:
+            continue
+        if any(n.split(".")[0] in TEST_LIBRARIES for n in names):
+            lines.append(node.lineno)
+    return sorted(lines)
+
+
+def test_library_problems(root: str) -> list[str]:
+    """One problem when a file of `src/app/` imports a test library: the files are named with the first line, at most MAX_SHOWN."""
+    found: list[str] = []
+    for here, dirs, files in os.walk(os.path.join(root, "src", "app")):
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
+        for f in sorted(files):
+            if f.endswith(".py") and (lines := test_imports(os.path.join(here, f))):
+                found.append(f"{os.path.relpath(os.path.join(here, f), root)}:{lines[0]}")
+    if not found:
+        return []
+    shown = ", ".join(sorted(found)[:MAX_SHOWN]) + (f" and {len(found) - MAX_SHOWN} more" if len(found) > MAX_SHOWN else "")
+    return [f"files under src/app/ that import a test library (assertions belong in tests/, which the frozen-tests check puts back as the last commit had it): {shown}"]
+
+
+def layout_problems(root: str) -> list[str]:
+    problems: list[str] = []
+    app = os.path.join(root, "src", "app")
+    if not any(f.endswith(".py") for _, _, files in os.walk(app) for f in files):
+        problems.append("no Python files under src/app/: nothing was checked")
+    src = os.path.join(root, "src")
+    if os.path.isdir(src):
+        other = sorted(n for n in os.listdir(src) if n not in ("app", "__pycache__"))
+        if other:
+            problems.append("src/ holds only the package app; found: " + ", ".join(other))
+    stray: list[str] = []
+    kinds: list[str] = []
+    for here, dirs, files in os.walk(root):
+        rel = os.path.relpath(here, root)
+        dirs[:] = [d for d in dirs if d != "__pycache__" and (rel != "." or d not in SKIP_DIRS)]   # the interpreter's own caches: the tree check refuses them in a tree, and a session that ran the program has them
+        parts = [] if rel == "." else rel.split(os.sep)
+        kinds += [os.path.normpath(os.path.join(rel, f)) for f in files if f.lower().endswith(KIND_SUFFIXES)]
+        inside = parts[:2] == ["src", "app"] or parts[:1] == ["tests"]
+        if not inside:
+            stray += [os.path.normpath(os.path.join(rel, f)) for f in files if f.lower().endswith((".py", ".pyw"))]
+    if stray:
+        shown = ", ".join(sorted(stray)[:MAX_SHOWN]) + (f" and {len(stray) - MAX_SHOWN} more" if len(stray) > MAX_SHOWN else "")
+        problems.append(f"Python files outside src/app/ and tests/ (no stage would look at them): {shown}")
+    if kinds:
+        shown = ", ".join(sorted(kinds)[:MAX_SHOWN]) + (f" and {len(kinds) - MAX_SHOWN} more" if len(kinds) > MAX_SHOWN else "")
+        problems.append(f"files of a kind that is code no judge reads (a compiled module, a stub beside a module, .pth, .egg, .whl): {shown}")
+    return problems
+
+
+def _load(text: str, what: str) -> tuple[dict, str]:
+    try:
+        doc = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        return {}, f"{what} is not valid TOML ({e})"
+    return doc, ""
+
+
+def lock_problems(lock_text: str | None, pyproject_text: str | None) -> list[str]:
+    """Why the lock (uv.lock) and the manifest (pyproject.toml) are not what the stack runs a setup from; [] when they are."""
+    if pyproject_text is None:
+        return ["pyproject.toml is missing"]
+    if lock_text is None:
+        return ["uv.lock is missing (the setup is `uv sync --locked`)"]
+    project, why = _load(pyproject_text, "pyproject.toml")
+    lock, why2 = _load(lock_text, "uv.lock")
+    if why or why2:
+        return [w for w in (why, why2) if w]
+    problems: list[str] = []
+    if "build-system" in project:
+        problems.append("pyproject.toml has a [build-system]: the project must be virtual (no build backend of its own runs at setup)")
+    name = (project.get("project") or {}).get("name") if isinstance(project.get("project"), dict) else None
+    if not isinstance(name, str) or not name:
+        problems.append("pyproject.toml has no [project] name")
+    virtual = []
+    for pkg in lock.get("package", []) if isinstance(lock.get("package"), list) else []:
+        pname = pkg.get("name") if isinstance(pkg, dict) else None
+        source = pkg.get("source") if isinstance(pkg, dict) else None
+        if not isinstance(pname, str) or not isinstance(source, dict):
+            problems.append(f"uv.lock has a package without a name or a source: {str(pname)[:40]}")
+        elif source == {"virtual": "."}:
+            virtual.append(pname)
+        elif source.get("registry") == REGISTRY and set(source) == {"registry"}:
+            for url in _urls(pkg):
+                if not url.startswith(FILE_HOSTS):
+                    problems.append(f"uv.lock: {pname} has a file from {url[:60]}, not from {FILE_HOSTS[0]}")
+        else:
+            problems.append(f"uv.lock: {pname} does not come from {REGISTRY} (its source is {_show(source)}); "
+                            "a path, git or other index package runs code the build wrote or the factory did not pin")
+    if len(virtual) != 1 or (isinstance(name, str) and [normal(v) for v in virtual] != [normal(name)]):
+        problems.append(f"uv.lock must hold exactly one package that is not from the registry, the project itself ({name!r}), "
+                        f"as a virtual package; found {', '.join(map(repr, virtual)) or 'none'}")
+    return problems
+
+
+def normal(name: str) -> str:
+    """A project name as PEP 503 normalises it (and uv writes it in the lock): runs of `-`, `_` and `.` become one `-`, lower case.
+    `events_app` in pyproject.toml is `events-app` in uv.lock: the same package."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _urls(pkg: dict) -> list[str]:
+    found = []
+    for key in ("sdist", "wheels"):
+        entries = pkg.get(key)
+        for e in entries if isinstance(entries, list) else [entries]:
+            if isinstance(e, dict):
+                found.append(str(e.get("url", "")))
+    return found
+
+
+def _show(source: dict) -> str:
+    return ", ".join(f"{k} = {str(v)[:40]!r}" for k, v in sorted(source.items()))[:120]
+
+
+def _read(path: str) -> str | None:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def main(argv: list[str]) -> int:
+    if argv[:1] == ["--check"]:
+        print("factory-py-arch ok")
+        return 0
+    root = os.getcwd()
+    problems = layout_problems(root) + test_library_problems(root) + lock_problems(_read(os.path.join(root, "uv.lock")), _read(os.path.join(root, "pyproject.toml")))
+    for p in problems:
+        print(f"factory-py-arch: {p}")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

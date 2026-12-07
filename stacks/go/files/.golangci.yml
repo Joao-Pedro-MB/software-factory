@@ -1,0 +1,179 @@
+# Factory-owned golangci-lint configuration (stack `go`, golangci-lint v2). Pinned byte for byte: do not edit.
+# Two stages use this one file: `lint` runs the linters in `enable`; `arch` runs depguard alone (`--enable-only depguard`).
+# depguard is deliberately not in `enable`: a layering violation is reported by `arch` and by nothing before it. `go vet` and gofmt are their own stages, so govet and the formatters are not enabled here.
+# Thresholds: research_notes/Quality gates for Kotlin Go Python/static_and_structural_gates.md section 3.1 and 3.3.
+version: "2"
+
+run:
+  timeout: 10m
+  tests: true
+  modules-download-mode: vendor
+
+output:
+  formats:
+    text:
+      path: stdout
+      print-linter-name: true
+      colors: false
+
+issues:
+  # The defaults (50 per linter, 3 identical) truncate the output and hide findings.
+  max-issues-per-linter: 0
+  max-same-issues: 0
+
+linters:
+  default: none
+  enable:
+    - errcheck        # unchecked errors and unchecked type assertions
+    - staticcheck     # staticcheck + gosimple + stylecheck (v2 merged them): bugs, deprecated APIs, simplifications
+    - unused          # unused constants, variables, functions, types, fields
+    - ineffassign     # assignments whose value is never used
+    - gocyclo         # cyclomatic complexity
+    - gocognit        # cognitive complexity
+    - funlen          # function length
+    - nestif          # nesting depth of if statements
+    - revive          # argument-limit and exported-symbol hygiene (settings below)
+    - gosec           # security: SQL built by formatting, weak crypto, file permissions, ...
+    - nolintlint      # a //nolint must be specific, explained and used (it is still rejected by the stack's scan)
+    - errorlint       # errors.Is/As instead of == and type assertions on errors
+    - nilerr          # returns nil although err != nil
+    - forbidigo       # fmt.Print*, print, println left in code (output goes to an io.Writer)
+    - gochecknoglobals
+    - gochecknoinits
+    - exhaustive      # switch over an enum must name every value
+    - noctx           # database/http calls without a context
+    - sqlclosecheck   # rows/statements not closed
+    - rowserrcheck    # rows.Err() not checked
+    - dupl            # duplicated code
+  settings:
+    errcheck:
+      check-type-assertions: true
+      exclude-functions:           # a failed write to a diagnostic stream cannot be acted on
+        - fmt.Fprint
+        - fmt.Fprintf
+        - fmt.Fprintln
+    gocyclo:
+      min-complexity: 10           # functions above 10 are reported; McCabe's limit (NIST SP 500-235)
+    gocognit:
+      min-complexity: 15           # SonarSource cognitive complexity, the tools' usual threshold
+    funlen:
+      lines: 60
+      statements: 40               # golangci-lint documented defaults
+    nestif:
+      min-complexity: 4            # nested ifs
+    revive:
+      rules:
+        - name: argument-limit
+          arguments: [5]
+        - name: exported
+        - name: package-comments
+    forbidigo:
+      analyze-types: true          # match what the name resolves to: `import x "os"; x.Exit(0)` is os.Exit as well
+      forbid:
+        - pattern: ^(fmt\.Print(f|ln)?|print|println)$
+          msg: write to an io.Writer passed in, not to stdout; remove debug output
+        - pattern: ^os\.Exit$
+          pkg: ^os$
+          msg: os.Exit ends the process wherever it is called; only cmd/ (the composition root) exits, with the status a function returned
+        - pattern: ^(syscall\.(Exit|Kill|Syscall|Syscall6|RawSyscall|RawSyscall6))$
+          msg: no process is ended, signalled or called into the kernel directly
+    dupl:
+      threshold: 100               # tokens (golangci-lint's default is 150)
+    gosec:
+      excludes: []
+    depguard:
+      rules:
+        # Dependencies point inward: domain imports only the standard library, minus everything that does I/O.
+        domain:
+          list-mode: strict
+          files:
+            - "**/internal/domain/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - app/internal/domain
+          deny:
+            - pkg: database/sql
+              desc: the domain is pure; storage belongs to an adapter
+            - pkg: os
+              desc: the domain is pure; files and the environment belong to an adapter
+            - pkg: net
+              desc: the domain is pure; networking belongs to an adapter
+            - pkg: io/ioutil
+              desc: the domain is pure
+            - pkg: syscall
+              desc: the domain is pure
+            - pkg: log
+              desc: the domain is pure; return errors
+            - pkg: log/slog
+              desc: the domain is pure; return errors
+            - pkg: encoding/csv
+              desc: parsing input formats belongs to an adapter
+            - pkg: encoding/json
+              desc: serialisation belongs to an adapter
+            - pkg: flag
+              desc: command lines belong to an adapter
+        # No file anywhere reaches below the language: unsafe, cgo (import "C") and the system-call packages. The standard
+        # library `syscall` is refused in test files only (cmd/ may name syscall.SIGTERM); forbidigo names its functions.
+        no-low-level:
+          files:
+            - $all
+          deny:
+            - pkg: unsafe
+              desc: no unsafe memory access in this stack
+            - pkg: C
+              desc: no cgo in this stack
+            - pkg: golang.org/x/sys
+              desc: no direct system calls in this stack
+        no-syscall-in-tests:
+          files:
+            - $test
+          deny:
+            - pkg: syscall
+              desc: a test does not call the system; it cannot end the test binary or change its output that way
+        # The application layer sees the domain and its own ports; no driver, no adapter.
+        application:
+          list-mode: strict
+          files:
+            - "**/internal/app/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - app/internal/domain
+            - app/internal/app
+          deny:
+            - pkg: database/sql
+              desc: reach storage through a port declared in this layer
+            - pkg: os
+              desc: reach files through a port declared in this layer
+            - pkg: net
+              desc: reach the network through a port declared in this layer
+            - pkg: syscall
+              desc: reach the system through a port declared in this layer
+            - pkg: flag
+              desc: command lines belong to an adapter
+
+  exclusions:
+    generated: disable             # a "Code generated ... DO NOT EDIT" header must not hide a file from the linters
+    presets: []                    # no built-in exclusions
+    warn-unused: false
+    rules:
+      # The composition root ends the process with the status `run` returned; nowhere else may call os.Exit.
+      - path: ^cmd/
+        linters:
+          - forbidigo
+        text: os\.Exit
+      # The composition root may also print a line of its own (a usage, a version) and stop the process it started with a signal;
+      # every other layer writes to a writer it was given. (A test under cmd/ cannot import syscall: depguard refuses it.)
+      - path: ^cmd/
+        linters:
+          - forbidigo
+        text: '`(?:fmt\.Print(?:f|ln)?|print|println|syscall\.Kill)`'
+      # Tests may be long, repetitive, use literals and permissive file modes; nothing else is relaxed for them.
+      - path: _test\.go$
+        linters:
+          - funlen
+          - dupl
+          - gosec
+          - gochecknoglobals
+          - gocognit

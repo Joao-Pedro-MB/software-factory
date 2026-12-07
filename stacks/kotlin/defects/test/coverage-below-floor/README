@@ -1,0 +1,1 @@
+Seeds 90 lines of public, lint-clean code that no test calls: every test passes, but line coverage falls under the floor of 80, so the test stage must be the first red one and say which metric.

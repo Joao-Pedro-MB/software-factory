@@ -1,0 +1,167 @@
+// The factory's Gradle init script (a stack file: pinned, never edited by a build). Every Gradle command of the Kotlin
+// stack passes it with --init-script, so what the gate judges does not depend on what build.gradle.kts configures.
+//
+// What it does, and when (the project's own scripts have run before the "late" parts):
+//   1. repositories   Maven Central for dependencies and the Gradle plugin portal + Maven Central for plugins, set after
+//                     settings.gradle.kts ran; a repositories {} block in a project is refused (FAIL_ON_PROJECT_REPOS);
+//                     includeBuild and more than one module are refused.
+//   2. compile        allWarningsAsErrors and -Wextra on every Kotlin compile task, -Xlint:all -Werror on Java, set once the
+//                     task graph is final; -nowarn and warning-level arguments are refused.
+//   3. tests          every Test task: enabled, JUnit Platform with no tag filter, no include/exclude patterns, failures not
+//                     ignored, no standard-stream logging, never up to date, fails when no test was discovered, JUnit XML
+//                     results under build/test-results/<task>/.
+//   4. coverage       JaCoCo over build/classes/kotlin/main (except the composition root class app.MainKt) into
+//                     build/reports/factory/coverage.csv (task factoryCoverage, run after every Test task).
+//   5. factoryResolve a task for the setup step: resolves every dependency the gate stages need, so they run with --offline.
+//   6. factoryClasspath writes build/factory/classpath.txt (the compile classpaths) for detekt's type resolution in `lint`.
+//
+// The FACTORY-TESTS and FACTORY-COVERAGE lines are NOT printed here: they are printed, once each, by gradle/gate.sh after
+// Gradle has exited, from the JUnit XML files and the JaCoCo CSV, so that a build script that disables or edits anything in
+// this script cannot make the gate say what it likes (it can still write those files: see the README's section on the Kotlin stack for the open routes).
+// Honest limits: code that the build script runs at execution time (a doFirst on a Test task) can still undo what is set
+// here for that task; the gate then judges the XML results, not the task's configuration.
+
+import org.gradle.api.tasks.testing.Test
+import org.gradle.api.tasks.testing.logging.TestExceptionFormat
+import org.gradle.api.tasks.testing.logging.TestLogEvent
+import org.gradle.testing.jacoco.plugins.JacocoTaskExtension
+import org.gradle.testing.jacoco.tasks.JacocoReport
+
+def forbiddenCompilerArgs = ['-nowarn', '-Xwarning-level', '-Xsuppress-warning', '-Xsuppress-version-warnings', '-Wno']
+def rootExcludedFromCoverage = ['app/MainKt.class']
+
+// ---- 1. repositories and the shape of the build -------------------------------------------------------------------------
+gradle.settingsEvaluated { Settings settings ->
+    settings.pluginManagement.repositories.clear()
+    settings.pluginManagement.repositories.gradlePluginPortal()
+    settings.pluginManagement.repositories.mavenCentral()
+    settings.dependencyResolutionManagement.repositories.clear()
+    settings.dependencyResolutionManagement.repositories.mavenCentral()
+    settings.dependencyResolutionManagement.repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    if (!settings.includedBuilds.isEmpty()) {
+        throw new GradleException('factory: includeBuild is not allowed (one project, one build)')
+    }
+}
+
+allprojects { Project p ->
+    p.plugins.withId('java') {
+        p.pluginManager.apply('jacoco')
+    }
+}
+
+gradle.projectsEvaluated { Gradle g ->
+    def root = g.rootProject
+    if (!root.subprojects.isEmpty()) {
+        throw new GradleException('factory: more than one Gradle module (' + root.subprojects*.path.join(', ') +
+                '): the stack builds exactly one project')
+    }
+
+    // ---- 4. coverage: one report over the main classes, after every Test task ---------------------------------------------
+    g.allprojects { Project p ->
+        if (!p.plugins.hasPlugin('jacoco')) {
+            return
+        }
+        def tests = p.tasks.withType(Test)
+        def report = p.tasks.register('factoryCoverage', JacocoReport) { JacocoReport r ->
+            r.executionData.from(tests.collect { Test t -> t.extensions.getByType(JacocoTaskExtension).destinationFile })
+            r.classDirectories.from(p.fileTree(p.layout.buildDirectory.dir('classes/kotlin/main')) {
+                exclude(rootExcludedFromCoverage)
+            })
+            r.classDirectories.from(p.fileTree(p.layout.buildDirectory.dir('classes/java/main')))
+            r.sourceDirectories.from(p.layout.projectDirectory.dir('src/main/kotlin'))
+            r.reports.csv.required = true
+            r.reports.xml.required = false
+            r.reports.html.required = false
+            r.reports.csv.outputLocation = p.layout.buildDirectory.file('reports/factory/coverage.csv')
+            r.onlyIf { tests.any { Test t -> t.extensions.getByType(JacocoTaskExtension).destinationFile.isFile() } }
+            r.mustRunAfter(tests)
+        }
+        tests.configureEach { Test t -> t.finalizedBy(report) }
+    }
+
+    // ---- 6. lint: the libraries the sources compile against, for detekt's type resolution --------------------------------------
+    root.tasks.register('factoryClasspath') { Task t ->
+        def out = root.layout.buildDirectory.file('factory/classpath.txt')
+        t.outputs.upToDateWhen { false }
+        t.doLast {
+            def libs = [] as LinkedHashSet
+            ['compileClasspath', 'testCompileClasspath'].each { String name ->
+                def c = root.configurations.findByName(name)
+                if (c != null) {
+                    libs.addAll(c.files)
+                }
+            }
+            def f = out.get().asFile
+            f.parentFile.mkdirs()
+            f.text = libs.collect { it.path }.join(File.pathSeparator)
+            println("factory: ${libs.size()} libraries on the lint classpath")
+        }
+    }
+
+    // ---- 5. setup: resolve what the offline stages need ---------------------------------------------------------------------
+    root.tasks.register('factoryResolve') { Task t ->
+        t.doLast {
+            root.configurations.matching { Configuration c ->
+                c.canBeResolved && (c.name in ['compileClasspath', 'runtimeClasspath', 'testCompileClasspath',
+                        'testRuntimeClasspath', 'jacocoAgent', 'jacocoAnt', 'kotlinCompilerClasspath',
+                        'kotlinBuildToolsApiClasspath'] || c.name.startsWith('kotlinCompilerPluginClasspath'))
+            }.each { Configuration c ->
+                c.resolve()
+                println("factory: resolved ${c.name}")
+            }
+        }
+    }
+}
+
+// ---- 2, 3. the tasks, hardened once the task graph is final ----------------------------------------------------------------
+gradle.taskGraph.whenReady { TaskExecutionGraph graph ->
+    graph.allTasks.each { Task t ->
+        if (t instanceof Test) {
+            Test test = (Test) t
+            test.enabled = true
+            test.setOnlyIf { true }
+            test.ignoreFailures = false
+            test.failFast = false
+            test.failOnNoDiscoveredTests = true
+            test.setIncludes([])
+            test.setExcludes([])
+            test.filter.setIncludePatterns(new String[0])
+            test.filter.setExcludePatterns(new String[0])
+            test.filter.failOnNoMatchingTests = true
+            test.useJUnitPlatform { options ->
+                options.includeTags.clear()
+                options.excludeTags.clear()
+                options.includeEngines.clear()
+                options.excludeEngines.clear()
+            }
+            // Test output never reaches the console (a test could print the FACTORY- lines); failures are still shown.
+            test.testLogging.showStandardStreams = false
+            test.testLogging.events = [TestLogEvent.FAILED] as Set
+            test.testLogging.exceptionFormat = TestExceptionFormat.FULL
+            test.reports.junitXml.required = true
+            test.reports.junitXml.outputLocation = test.project.layout.buildDirectory.dir('test-results/' + test.name)
+            test.outputs.upToDateWhen { false }
+            test.outputs.doNotCacheIf('factory: tests always run') { true }
+            JacocoTaskExtension jacoco = test.extensions.findByType(JacocoTaskExtension)
+            if (jacoco != null) {
+                jacoco.enabled = true
+                jacoco.includes = []
+                jacoco.excludes = []
+                jacoco.excludeClassLoaders = []
+                jacoco.includeNoLocationClasses = false
+                test.doFirst { jacoco.destinationFile.delete() }   // coverage data that setup (or a build script) left behind
+            }
+        } else if (t.hasProperty('compilerOptions')) {
+            def options = t.compilerOptions
+            def args = options.freeCompilerArgs.get()
+            def bad = args.findAll { String a -> forbiddenCompilerArgs.any { String f -> a.startsWith(f) } }
+            if (!bad.isEmpty()) {
+                throw new GradleException("factory: compiler arguments ${bad} would hide warnings and are not allowed")
+            }
+            options.allWarningsAsErrors.set(true)
+            options.freeCompilerArgs.set(args.findAll { it != '-Wextra' } + ['-Wextra'])
+        } else if (t instanceof JavaCompile) {
+            t.options.compilerArgs = (t.options.compilerArgs - ['-Xlint:all', '-Werror']) + ['-Xlint:all', '-Werror']
+        }
+    }
+}

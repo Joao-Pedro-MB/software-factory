@@ -1,0 +1,3 @@
+The entry point does not catch the store's errors: when Postgres cannot be reached the driver's `StoreUnavailableException` leaves `Cli.run` and the program ends in a stack trace
+(`Exception in thread "main"`) where the CLI prints `error: cannot connect to the database: ...` as one line and returns 1. Every test that has a database passes, and so do the
+SQLite ones; only the tests of the program with an unreachable server find it (`an unreachable server is one line and status 1`).

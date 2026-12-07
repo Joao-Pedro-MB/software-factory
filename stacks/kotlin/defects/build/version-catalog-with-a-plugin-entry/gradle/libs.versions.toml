@@ -1,0 +1,2 @@
+[plugins]
+evil = { id = "org.example.evil", version = "1.0" }

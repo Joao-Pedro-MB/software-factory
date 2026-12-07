@@ -1,0 +1,12 @@
+{
+  "scenarios": [
+    {"id": "WC-1", "title": "counts a file", "cmd": "python3 wc2.py \"$HOLDOUT_TMP/in.txt\"",
+     "files": {"in.txt": "one two\nthree\n"}, "expect": {"exit_code": 0, "stdout": "2 3 14\n"}},
+    {"id": "WC-2", "title": "reads standard input", "cmd": "python3 wc2.py", "stdin": "a b c\n",
+     "expect": {"exit_code": 0, "stdout": "1 3 6\n"}},
+    {"id": "WC-3", "title": "counts code points, not bytes", "cmd": "python3 wc2.py \"$HOLDOUT_TMP/in.txt\"",
+     "files": {"in.txt": "café\n"}, "expect": {"exit_code": 0, "stdout": "1 1 5\n"}},
+    {"id": "WC-4", "title": "a missing file exits 2", "cmd": "python3 wc2.py nope.txt",
+     "expect": {"exit_code": 2, "stdout": "", "stderr_contains": ["nope.txt"]}}
+  ]
+}

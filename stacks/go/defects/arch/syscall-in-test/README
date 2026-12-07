@@ -1,0 +1,2 @@
+A test file that imports `syscall` and calls only `syscall.Getpid()`: no function the forbidigo rule names, no marker, nothing for format, vet or lint to see.
+The `arch` stage's depguard rule refuses the import of `syscall` in test files (cmd/ may name `syscall.SIGTERM`; the rule is for `_test.go` files only).

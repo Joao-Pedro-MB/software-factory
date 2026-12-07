@@ -1,0 +1,1 @@
+Seeds a 70-line function (limit 60); the lint stage (LongMethod) must be the first red one.

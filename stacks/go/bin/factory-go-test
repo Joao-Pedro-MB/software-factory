@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""factory-go-test: the test stage of the factory's Go stack, run by the orchestrator in the project root.
+
+The stage is a program of the factory's own because the code under test runs inside `go test`, and what that code does to the
+runner's report cannot be told from the report: a test can print the framing byte of `test2json` and be believed to have passed
+tests it never ran, exit the binary with status 0 over a failing test, or close its standard output. So this program does not
+read what the runner says as text: it runs `go test -json`, reads the event stream as data, and holds it against what the
+source declares (`go list` names the test files of each package; each `func TestX(` in them, read from the code with comments and literals
+removed, must have passed, and nothing that no file declares may have). No file may declare `TestMain`: it runs the tests itself and can
+rewrite the coverage profile after they ran.
+
+It prints, once and unindented, `FACTORY-TESTS passed=<n> failed=<n> skipped=<n>`, then (also for a red run) the ids of the tests that passed
+and failed as `FACTORY-TEST-IDS v1 <base64 of zlib(JSON)>` (`{"passed": {id: cases}, "failed": [id]}`; an id is `<file>::<TestName>` for a top-level
+`Test*` or `Fuzz*` and the file that declares it, its cases the passed subtests directly below it, at least 1) and, when everything is sound, the
+coverage total of `go tool cover -func` (`total: (statements) 83.3%`). Everything a test printed is shown only for a red run, every line
+indented by four spaces, so that nothing a test prints can look like either line. The exit status is 0 only when `go test` exited
+0, no test or package failed, no test was skipped, every test that started finished, every package with test files passed, every
+declared top-level test passed and no test passed that is not declared.
+
+Standard library only; `python3` is on the stage's PATH.
+"""
+from __future__ import annotations
+
+import base64
+import collections
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import zlib
+
+VERSION = "1"
+MODULE = "app"                      # the module path of every build of this stack (the architecture rules name it)
+DECLARED = re.compile(r"^func\s+((?:Test|Fuzz|Example)[A-Za-z0-9_]*)\s*\(", re.MULTILINE)
+# `func TestMain(`, however the source is spelled between the words (`func /* c */ TestMain`, a line break): read from the text with comments
+# and literals removed, so neither a comment nor a string can hide one or make one up. A TestMain runs the tests itself and can rewrite
+# the coverage profile after they ran, so no file of the project may declare one.
+TEST_MAIN = re.compile(r"\bfunc\s+TestMain\b")
+SKIP_DIRS = ("vendor", ".git")
+MUST_RUN = ("Test", "Fuzz")         # declared names that must have passed (an Example without an output comment is only compiled)
+KEEP_LINES = 60                     # lines of output kept per test, the last ones
+KEEP_TOTAL = 20000                  # lines kept altogether
+SHOW_PROBLEMS = 20
+TERMINAL = ("pass", "fail", "skip")
+TOTAL_LINE = re.compile(r"^total:\s+\(statements\)\s+(\d+(?:\.\d+)?)%\s*$")
+
+
+def strip_go(src: str) -> str:
+    """`src` with every comment, string, raw string and rune literal replaced by one space (line breaks inside them are kept, so the
+    lines of what is left are the lines of the file). What is left is the code: what a declaration looks like to the compiler, whatever a
+    comment between its words says. An unterminated literal or comment runs to the end of the file (the compiler would refuse it)."""
+    out: list[str] = []
+    i, n = 0, len(src)
+    while i < n:
+        c = src[i]
+        if c == "/" and src.startswith("//", i):
+            j = src.find("\n", i)
+            i = n if j < 0 else j            # the line break itself stays
+            out.append(" ")
+        elif c == "/" and src.startswith("/*", i):
+            j = src.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            out.append(" " + "\n" * src.count("\n", i, j))
+            i = j
+        elif c == "`":
+            j = src.find("`", i + 1)
+            j = n if j < 0 else j + 1
+            out.append(" " + "\n" * src.count("\n", i, j))
+            i = j
+        elif c in "\"'":
+            j = i + 1
+            while j < n and src[j] != c and src[j] != "\n":
+                j += 2 if src[j] == "\\" else 1
+            out.append(" ")
+            i = min(j + 1, n) if j < n and src[j] == c else j
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def read_code(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return strip_go(f.read())
+    except OSError:
+        return ""
+
+
+def declared_tests(files: list[str]) -> set[str]:
+    """The names of the top-level tests, fuzz tests and examples that `files` declare (`func TestX(`), read from the code of the files
+    (a `func TestX(` inside a comment or a string is not a declaration)."""
+    names: set[str] = set()
+    for path in files:
+        names.update(DECLARED.findall(read_code(path)))
+    names.discard("TestMain")        # refused by name (test_main_files); not one more test that "did not pass"
+    return names
+
+
+def test_main_files(root: str) -> list[str]:
+    """The `.go` files under `root` (vendor/ and .git/ aside) that declare `func TestMain`, as paths from the root."""
+    found: list[str] = []
+    for here, dirs, files in os.walk(root):
+        if os.path.relpath(here, root) == ".":
+            dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        for f in files:
+            path = os.path.join(here, f)
+            if f.endswith(".go") and TEST_MAIN.search(read_code(path)):
+                found.append(os.path.relpath(path, root).replace(os.sep, "/"))
+    return sorted(found)
+
+
+class Verdict:
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+        self.skipped = 0
+        self.problems: list[str] = []
+        self.shown: dict[tuple[str, str | None], list[str]] = {}
+
+
+def judge(events: list[dict], packages: dict[str, tuple[set[str], bool]], exit_code: int) -> Verdict:
+    """Hold the events of `go test -json` (parsed lines) against `packages` ({import path: (the top-level test names its _test.go files
+    declare, whether it has test files)}) and the exit status of `go test`. Pure: no file is read, no process is started."""
+    v = Verdict()
+    seen: dict[tuple[str, str | None], set[str]] = collections.defaultdict(set)
+    output: dict[tuple[str, str | None], collections.deque] = collections.defaultdict(lambda: collections.deque(maxlen=KEEP_LINES))
+    kept = 0
+    for ev in events:
+        action, pkg, test = ev.get("Action"), ev.get("Package"), ev.get("Test")
+        if not isinstance(action, str) or not isinstance(pkg, str) or not (test is None or isinstance(test, str)) or not pkg:
+            v.problems.append(f"an event that is not what `go test -json` writes: {json.dumps(ev)[:120]}")
+            continue
+        key = (pkg, test)
+        if action == "output":
+            if kept < KEEP_TOTAL and isinstance(ev.get("Output"), str):
+                output[key].append(ev["Output"])
+                kept += 1
+        else:
+            seen[key].add(action)
+    for (pkg, test), actions in sorted(seen.items(), key=lambda kv: (kv[0][0], kv[0][1] or "")):
+        label = pkg if test is None else f"{pkg} {test}"
+        if "fail" in actions:
+            v.failed += 1
+            v.problems.append(f"failed: {label}")
+        if test is not None and "skip" in actions:
+            v.skipped += 1
+            v.problems.append(f"skipped: {label} (a skipped test is not a passed one)")
+        if test is not None and "run" in actions and not actions & set(TERMINAL):
+            v.problems.append(f"started and never finished: {label} (the test binary ended in the middle of it)")
+        if test is not None and "pass" in actions and "fail" in actions:
+            v.problems.append(f"both passed and failed: {label}")
+    for pkg, (names, has_tests) in sorted(packages.items()):
+        if has_tests and "pass" not in seen.get((pkg, None), set()):
+            v.problems.append(f"package {pkg} has test files and did not report a pass")
+    tops = {(pkg, test) for (pkg, test) in seen if test is not None and "/" not in test}
+    for pkg, test in sorted(tops):
+        names = packages.get(pkg, (set(), False))[0]
+        if test not in names:
+            v.problems.append(f"an event for {test} in {pkg}, which no test file declares (a test cannot report what it did not run)")
+        elif "pass" in seen[(pkg, test)]:
+            v.passed += 1
+    for pkg, (names, _) in sorted(packages.items()):
+        for name in sorted(names):
+            if name.startswith(MUST_RUN) and "pass" not in seen.get((pkg, name), set()):
+                v.problems.append(f"declared in {pkg} and did not pass: {name}")
+    if exit_code != 0:
+        v.problems.append(f"go test exited {exit_code}")
+    v.shown = {k: list(lines) for k, lines in output.items() if "fail" in seen.get(k, set()) or (k[1] is None and exit_code != 0)}
+    return v
+
+
+def render(v: Verdict) -> list[str]:
+    """What a red run prints besides its count line: the problems, then the output of what failed, every line indented."""
+    lines = [f"factory-go-test: {len(v.problems)} problem(s)"]
+    lines += [f"    {p}" for p in v.problems[:SHOW_PROBLEMS]]
+    if len(v.problems) > SHOW_PROBLEMS:
+        lines.append(f"    ... and {len(v.problems) - SHOW_PROBLEMS} more")
+    lines.append("output of what failed, indented:")
+    for (pkg, test), out in v.shown.items():
+        lines.append(f"    --- {pkg}" + (f" {test}" if test else ""))
+        for chunk in out:
+            lines += [f"        {l}" for l in chunk.rstrip("\n").split("\n")]
+    return lines
+
+
+def test_ids(events: list[dict], where: dict[tuple[str, str], str]) -> tuple[dict[str, int], list[str]]:
+    """({id: cases} of the tests that passed, [id] of the tests that failed) from the events of `go test -json`. A test is a top-level `Test*` or
+    `Fuzz*` that a test file declares (`where`: {(import path, name): the file that declares it, from the root}); its id is `<file>::<name>`, and its
+    cases are the subtests that passed directly below it (`Name/sub`), at least 1. A test that both passed and failed is only failed. Pure."""
+    seen: dict[tuple[str, str], set[str]] = collections.defaultdict(set)
+    below: dict[tuple[str, str], int] = collections.defaultdict(int)
+    for ev in events:
+        action, pkg, test = ev.get("Action"), ev.get("Package"), ev.get("Test")
+        if action not in ("pass", "fail") or not isinstance(pkg, str) or not isinstance(test, str):
+            continue
+        if "/" not in test:
+            seen[(pkg, test)].add(action)
+        elif test.count("/") == 1 and action == "pass":
+            below[(pkg, test.split("/", 1)[0])] += 1
+    passed: dict[str, int] = {}
+    failed: list[str] = []
+    for (pkg, test), actions in sorted(seen.items()):
+        file = where.get((pkg, test))
+        if file is None or not test.startswith(MUST_RUN):
+            continue
+        name = f"{file}::{test}"
+        if "fail" in actions:
+            failed.append(name)
+        elif "pass" in actions:
+            passed[name] = max(1, below[(pkg, test)])
+    return passed, failed
+
+
+def ids_line(passed: dict[str, int], failed: list[str]) -> str:
+    """The line that carries the ids to the orchestrator: base64 of the zlib-compressed JSON, on one line."""
+    raw = json.dumps({"passed": passed, "failed": failed}, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return "FACTORY-TEST-IDS v1 " + base64.b64encode(zlib.compress(raw, 9)).decode("ascii")
+
+
+def list_packages(run_go, where: dict[tuple[str, str], str] | None = None) -> tuple[dict[str, tuple[set[str], bool]], str]:
+    """({import path: (declared tests, has test files)}, "") from `go list`, or ({}, why not). With `where`, it is filled with the file
+    (path from the working directory, with `/`) that declares each test: {(import path, name): file}."""
+    code, out, err = run_go(["list", "-json=ImportPath,Dir,TestGoFiles,XTestGoFiles", "./..."])
+    if code != 0:
+        return {}, "go list failed: " + (err.strip().splitlines() or ["no message"])[-1][:200]
+    packages: dict[str, tuple[set[str], bool]] = {}
+    dec, pos = json.JSONDecoder(), 0
+    text = out.strip()
+    try:
+        while pos < len(text):
+            doc, end = dec.raw_decode(text, pos)
+            pos = end
+            while pos < len(text) and text[pos].isspace():
+                pos += 1
+            files = [os.path.join(doc["Dir"], f) for f in (doc.get("TestGoFiles") or []) + (doc.get("XTestGoFiles") or [])]
+            packages[doc["ImportPath"]] = (declared_tests(files), bool(files))
+            if where is not None:
+                for path in files:
+                    for name in DECLARED.findall(read_code(path)):
+                        where.setdefault((doc["ImportPath"], name), os.path.relpath(path).replace(os.sep, "/"))
+    except (ValueError, KeyError, TypeError):
+        return {}, "go list printed something that is not what it writes"
+    return packages, ""
+
+
+def module_problem(root: str) -> str:
+    try:
+        with open(os.path.join(root, "go.mod"), encoding="utf-8", errors="replace") as f:
+            m = re.search(r"^module\s+(\S+)\s*$", f.read(), re.MULTILINE)
+    except OSError:
+        return "go.mod cannot be read"
+    return "" if m and m.group(1) == MODULE else f"the module path must be {MODULE!r} (the architecture rules name it), not {m.group(1)!r}" if m else "go.mod has no module line"
+
+
+def run_go(args: list[str]) -> tuple[int, str, str]:
+    p = subprocess.run(["go", *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    return p.returncode, p.stdout, p.stderr
+
+
+def main(argv: list[str]) -> int:
+    if argv[:1] == ["--check"]:
+        print(f"factory-go-test {VERSION} ok")
+        return 0
+    root = os.getcwd()
+    problems: list[str] = []
+    if why := module_problem(root):
+        problems.append(why)
+    if mains := test_main_files(root):
+        problems.append("TestMain is declared in " + ", ".join(mains[:5]) + ": it runs the tests itself and can change what is reported after them; "
+                        "a test that needs a setup uses a helper with t.Cleanup")
+    where: dict[tuple[str, str], str] = {}
+    packages, why = list_packages(run_go, where)
+    if why:
+        problems.append(why)
+    with tempfile.TemporaryDirectory(prefix="factory-go-test-") as tmp:
+        profile = os.path.join(tmp, "cover.out")
+        proc = subprocess.Popen(["go", "test", "-count=1", "-json", "-covermode=atomic", "-coverpkg=./...", f"-coverprofile={profile}", "./..."],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                encoding="utf-8", errors="replace")
+        events: list[dict] = []
+        stray: list[str] = []
+        assert proc.stdout is not None and proc.stderr is not None
+        # stderr is read after stdout ends: `go test` writes little to it, and a full pipe would only stall it until then
+        for raw in proc.stdout:
+            raw = raw.rstrip("\n")
+            try:
+                doc = json.loads(raw)
+            except ValueError:
+                stray.append(raw)
+                continue
+            events.append(doc if isinstance(doc, dict) else {})
+        err = proc.stderr.read()
+        code = proc.wait()
+        v = judge(events, packages, code)
+        v.problems = problems + v.problems
+        if stray:
+            v.problems.append(f"{len(stray)} line(s) of standard output that are not events (first: {stray[0][:100]!r})")
+        total = ""
+        if not v.problems:
+            c, out, cerr = run_go(["tool", "cover", f"-func={profile}"])
+            last = out.strip().splitlines()[-1] if out.strip() else ""
+            if c != 0 or not TOTAL_LINE.match(last):
+                v.problems.append("go tool cover did not give a coverage total: " + (cerr.strip() or last or "no output")[:120])
+            else:
+                total = last.strip()
+        print(f"FACTORY-TESTS passed={v.passed} failed={v.failed} skipped={v.skipped}")
+        print(ids_line(*test_ids(events, where)))   # once, unindented, red run or not: nothing a test prints reaches this stream as a line of its own
+        if v.problems:
+            for line in render(v):
+                print(line)
+            if err.strip():
+                print("standard error of go test, indented:")
+                for line in err.strip().splitlines()[-40:]:
+                    print(f"    {line}")
+            for line in stray[:20]:
+                print(f"    stray: {line[:200]}")
+            return 1
+        print(total)
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

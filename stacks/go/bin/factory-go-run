@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""factory-go-run: the run command of a Go build (the contract's `run_cmd` is `factory-go-run <name>`).
+
+    factory-go-run NAME [ARGS...]   run the program of `cmd/NAME` with ARGS and exit with the program's own exit status
+    factory-go-run --build          build every program under `cmd/` once into `.factory-run/` (the stack's `[run] prepare`: the hidden
+                                    scenarios run in a copy that has them, so the program is built once and not at every scenario)
+    factory-go-run --check          print `factory-go-run 1 ok` (the toolbox's check)
+
+Why not `go run ./cmd/NAME`: `go run` reports every non-zero exit of the program as 1 (it prints `exit status 2` and exits 1), so a program that
+returns 2 for a usage error cannot be told from one that failed, and it compiles the program again at every call. Here the program is a
+binary, started by this one and waited for: its status is this program's status (a program killed by signal N is 128+N, as a shell says),
+and a program that was built into `.factory-run/` (and is newer than every source) is not built again. Without a build a binary is made in a temporary directory for the call
+(a session that runs its own program sees its latest code). Run in the project root with the stage's environment (`GOFLAGS=-mod=vendor`).
+
+Standard library only; `go` is on PATH.
+"""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+VERSION = "1"
+OUT = ".factory-run"
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def commands(root: str) -> list[str]:
+    """The directories of `cmd/` that hold a `.go` file."""
+    base = os.path.join(root, "cmd")
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return []
+    return [n for n in names if NAME.fullmatch(n) and os.path.isdir(os.path.join(base, n))
+            and any(f.endswith(".go") for f in os.listdir(os.path.join(base, n)))]
+
+
+def fresh(root: str, binary: str) -> bool:
+    """Whether `binary` is at least as new as every Go source and `go.mod`/`go.sum` of the project (outside `vendor/`): a binary that
+    someone built and then edited the code under is not run."""
+    built = os.path.getmtime(binary)
+    for here, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in ("vendor", ".git", OUT)]
+        if any(os.path.getmtime(os.path.join(here, f)) > built for f in files if f.endswith(".go") or f in ("go.mod", "go.sum")):
+            return False
+    return True
+
+
+def build(root: str, name: str, out: str) -> int:
+    return subprocess.run(["go", "build", "-o", out, f"./cmd/{name}"], cwd=root, stdin=subprocess.DEVNULL).returncode
+
+
+def build_all(root: str) -> int:
+    names = commands(root)
+    if not names:
+        print("factory-go-run: there is no program under cmd/ to build", file=sys.stderr)
+        return 1
+    os.makedirs(os.path.join(root, OUT), exist_ok=True)
+    for name in names:
+        if build(root, name, os.path.join(root, OUT, name)) != 0:
+            print(f"factory-go-run: cmd/{name} does not build", file=sys.stderr)
+            return 1
+    return 0
+
+
+def status(code: int) -> int:
+    return 128 - code if code < 0 else code   # subprocess says -N for a program ended by signal N: a shell says 128+N
+
+
+def main(argv: list[str]) -> int:
+    if argv[:1] == ["--check"]:
+        print(f"factory-go-run {VERSION} ok")
+        return 0
+    root = os.getcwd()
+    if argv[:1] == ["--build"]:
+        return build_all(root)
+    if not argv or not NAME.fullmatch(argv[0]) or argv[0] in (".", ".."):
+        print("usage: factory-go-run NAME [ARGS...]   (NAME is a directory under cmd/)", file=sys.stderr)
+        return 2
+    name, args = argv[0], argv[1:]
+    if name not in commands(root):
+        print(f"factory-go-run: there is no program cmd/{name} (the programs: {', '.join(commands(root)) or 'none'})", file=sys.stderr)
+        return 2
+    prebuilt = os.path.join(root, OUT, name)
+    if os.path.isfile(prebuilt) and os.access(prebuilt, os.X_OK) and fresh(root, prebuilt):
+        return status(subprocess.run([prebuilt, *args]).returncode)
+    tmp = tempfile.mkdtemp(prefix="factory-go-run-")
+    try:
+        binary = os.path.join(tmp, name)
+        if build(root, name, binary) != 0:
+            return 1
+        return status(subprocess.run([binary, *args]).returncode)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

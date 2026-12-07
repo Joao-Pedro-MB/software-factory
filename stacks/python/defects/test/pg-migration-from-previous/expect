@@ -1,0 +1,3 @@
+stage: test
+contains: test_migrating_from_version_one_with_rows_keeps_and_fills_them
+contains: contains null values

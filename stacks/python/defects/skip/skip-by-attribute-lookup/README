@@ -1,0 +1,3 @@
+`getattr(unittest, "skip")` bound to a name and used as a decorator, over a failing assertion: no marker pattern matches (no `unittest.skip`, no
+`import ... skip`, no `@skip`), so the scan sees nothing. The only layer that catches it is the test stage's own refusal of a run whose summary says
+`skipped`. It shows why the second layer exists; the marker scan is expected to find nothing here (the defect has no `marker:` line).

@@ -1,0 +1,3 @@
+Version 2 adds `day date NOT NULL` with no default and no backfill. On an empty database it works, so every test that migrates from nothing passes. On a
+database that holds version 1 with rows it fails ("column "day" of relation "events" contains null values"): the only test that starts from version 1 with rows
+is `test_migrating_from_version_one_with_rows_keeps_and_fills_them`.

@@ -1,0 +1,3 @@
+A test that skips itself and an empty test next to it: the number of tests that reported `pass` is the same as without the skip (the empty one makes
+up for it), so a gate that counted passes would see nothing. The test stage's program refuses any skip; the skip_markers scan matches `t.Skip` too.
+Every stage before `test` is green.

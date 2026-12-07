@@ -1,0 +1,2 @@
+stage: arch
+contains: outside app/domain

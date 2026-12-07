@@ -1,0 +1,2 @@
+A test that creates a database of its own, migrates it, uses the adapter and drops it. The role has CREATEDB and the factory's reset (which drops every database but `app` before
+each command) does not mind a test that cleans up after itself. A non-defect: every stage must be green, so the stack does not teach a build to refuse it.

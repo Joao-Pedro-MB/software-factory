@@ -1,0 +1,1 @@
+Seeds a function with 45 statements (funlen limit 40); the lint stage must be the first red one (funlen).

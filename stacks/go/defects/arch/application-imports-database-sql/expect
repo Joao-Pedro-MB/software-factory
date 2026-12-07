@@ -1,0 +1,3 @@
+stage: arch
+contains: depguard
+contains: database/sql

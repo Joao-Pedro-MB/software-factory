@@ -1,0 +1,3 @@
+stage: contract
+contains: factory-go-run <name>
+contains: reports every non-zero exit status of the program as 1

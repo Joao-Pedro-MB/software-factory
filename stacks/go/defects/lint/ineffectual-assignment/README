@@ -1,0 +1,1 @@
+Seeds a value that is assigned and overwritten before it is read; the lint stage must be the first red one (ineffassign).

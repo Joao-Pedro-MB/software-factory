@@ -1,0 +1,1 @@
+Seeds SQL built by string formatting from caller input; the lint stage must be the first red one (hardcoded-sql-expression, S608).

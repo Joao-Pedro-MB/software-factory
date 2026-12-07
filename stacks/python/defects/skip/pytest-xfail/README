@@ -1,0 +1,2 @@
+Seeds an xfail test over a failing assertion. Two layers catch it: the skip_markers scan, and the test stage itself, whose summary (`1 xfailed`)
+the stack refuses after the stage exits 0. Every stage before `test` is green.

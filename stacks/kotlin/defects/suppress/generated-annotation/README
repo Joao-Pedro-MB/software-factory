@@ -1,0 +1,1 @@
+A `@Generated` annotation, which JaCoCo (and detekt, in some versions) treat as 'skip me': the marker scan catches it.

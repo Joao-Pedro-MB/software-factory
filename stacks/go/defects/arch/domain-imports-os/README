@@ -1,0 +1,1 @@
+Seeds a domain file that reads the environment through os; the arch stage must be the first red one (depguard deny).

@@ -1,0 +1,19 @@
+# Factory-owned coverage configuration (stack `python`). Pinned byte for byte: do not edit.
+# The test stage passes it with --cov-config, so [tool.coverage.*] in pyproject.toml is not read.
+[run]
+branch = True
+# A directory, not a package name: modules no test imports still appear in the report, as 0%.
+source = src/app
+relative_files = False
+
+[report]
+precision = 2
+# exclude_lines REPLACES coverage's default list, which contains `# pragma: no cover`. Only these two lines are excluded,
+# so a pragma comment excludes nothing. partial_branches is emptied for the same reason (default has `# pragma: no branch`).
+exclude_lines =
+    ^if __name__ == .__main__.:$
+    ^\s*if TYPE_CHECKING:$
+partial_branches =
+exclude_also =
+show_missing = True
+skip_covered = False

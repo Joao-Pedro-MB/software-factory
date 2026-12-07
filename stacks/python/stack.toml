@@ -1,0 +1,124 @@
+name = "python"
+setup_cmd = "uv sync --locked --all-groups"
+
+# The services this stack has a guide (guide-postgres.md), a fixture and seeded defects (defects/test/pg-*) for. A run has one only when it chose it
+# (`Services: postgres` in docs/decisions.md, or `factory new --service postgres`) and config.toml has a [services.postgres] table; the fixture's
+# contract names it, so `factory stacks check python` starts a container for every judgement. psycopg is the project's own dependency (uv.lock):
+# the setup installs it with the network, the stages connect through the PG* variables the factory sets.
+services = ["postgres"]
+
+# What the setup may leave in the export besides the committed tree (the gate compares the two after it ran: anything else it changed
+# or added is a red gate), and what no tree may hold (a configuration file a tool finds by itself would override the pinned ones;
+# a .pth file or sitecustomize.py runs code at every interpreter start). The stack's own files (ruff.toml, mypy.ini, pytest.ini,
+# .coveragerc and .importlinter at the root) are pinned by the stack-files check, so the pattern names them only below a directory.
+setup_outputs = [".venv/"]
+forbidden_paths = '(^|/)(\.ruff\.toml|\.mypy\.ini|setup\.cfg|tox\.ini|importlinter\.ini|pyrightconfig\.json|sitecustomize\.py|usercustomize\.py)$|/(ruff\.toml|mypy\.ini|pytest\.ini|\.coveragerc|\.importlinter)$|\.pth$'
+# Dependency manifests: neither a test nor an implementation for the red check.
+neutral_paths = '^(pyproject\.toml|uv\.lock)$'
+
+# Which paths are tests (for the red check): the layout allows no other directory (the arch stage refuses Python anywhere but
+# src/app/ and tests/), so this is a root-relative path and `src/app/tests/` or `docs/tests/` is not one.
+test_paths = '^tests/'
+
+# Regexes over added lines; a match is a red gate. Python `re`, MULTILINE. Each added line is NFKC-folded before it is matched, as Python
+# folds identifiers (`@pytest.mark.ｓkip` is a skip).
+# suppress_markers also refuses a coding cookie that names an encoding other than UTF-8 (`# -*- coding: utf-7 -*-`): the marker
+# scan reads bytes as UTF-8 and a source in another encoding could hide a `# noqa` from it.
+#
+# skip_markers apply to every added line, wherever it is: the spellings of a skip or an xfail (and their aliases: `import pytest as p`,
+# `from unittest import skip as later`, `mark.skip`), an exit that no handler sees (`os._exit` however it was imported, `os.abort`), and
+# the coverage API (`import coverage`: a test can add to the data pytest-cov reports; an import under a computed name is what is left,
+# the README says so). Words of an honest program (`sys.exit(main())` in the composition root, `atexit` and `os.exec*` in an adapter,
+# `self.outcome = outcome`, a `wrapper = True` flag, `--ignore-case`) are not refused here.
+skip_markers = 'pytest\.mark\.(?:skip|skipif|xfail)|pytest\.(?:skip|xfail|importorskip|exit)\b|\bunittest\.(?:skip|skipIf|skipUnless|expectedFailure)|\.skipTest\(|@(?:skip|skipIf|skipUnless|expectedFailure)\b|\bimport\s+(?:unittest|pytest)\s+as\b|\bfrom\s+(?:unittest|pytest)(?:\.\w+)*\s+import\b[^#\n]*(?:\b(?:skip|skipIf|skipUnless|expectedFailure|xfail|importorskip|exit)\b|\*)|\bmark\.(?:skip|skipif|xfail)\b|\b_exit\b|\bos\.abort\b|\bfrom\s+(?:os|posix)\s+import\b[^#\n]*\babort\b|^\s*(?:import\s+(?:[\w.]+\s*,\s*)*coverage\b|from\s+coverage\b)|\b(?:__import__|import_module)\(\s*["\x27]coverage\b|\bFACTORY[-_](?:TESTS?|GUARD|COVERAGE)|\bfactory_pytest_guard\b'
+# test_markers apply to the added lines of the files `test_paths` names (tests/): everything that changes what the runner reports from a
+# test file. A hook in any position (`pytest_<name>`, def, assignment, import as, a name built from pieces), hookimpl and its kin, a
+# plugin or a plugin manager, `specname`, `addopts`, a marker added or applied at run time, a report's outcome, `wrapper=True`, an exit
+# or an exec, and a deselection (`--ignore`, `--ignore-glob`, `--deselect`, `collect_ignore`). The test stage's guard (factory_pytest_guard)
+# refuses a registered hook whatever it was called, and the stage refuses a summary with anything but passed tests, so this is the second
+# layer for hooks and the first for the rest. A build needs fixtures, not hooks: use `raise SystemExit(code)` in the composition root.
+test_markers = '\bfactory_pytest_guard\b|\bpytest_|\b(?:hookimpl|hookspec|hookwrapper|tryfirst|trylast|pluginmanager|specname|addopts|add_marker|applymarker|collect_ignore\w*)\b|\.outcome\s*=(?!=)|\bwrapper\s*=\s*True\b|\bsys\.exit\b|\batexit\b|\bos\.(?:exec\w*|posix_spawn\w*)|--(?:ignore(?:-glob)?|deselect)(?![-\w])'
+suppress_markers = '#\s*(?:noqa|ruff\s*:|flake8\s*:|type\s*:\s*ignore|mypy\s*:|pyright\s*:|pragma\s*:\s*no\s*(?:cover|branch|mutate)|nosec|nosem|fmt\s*:\s*(?:off|skip)|isort\s*:)|@(?:typing\.)?no_type_check\b|^[ \t\f]*#.*?coding[:=][ \t]*(?!(?i:utf[-_]?8)\b)[-\w.]+'
+
+bash_allow = ["Bash(uv *)", "Bash(.venv/bin/*)", "Bash(PYTHONPATH=src .venv/bin/*)", "Bash(PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 .venv/bin/*)",
+              "Bash(ruff *)", "Bash(mypy *)", "Bash(lint-imports *)", "Bash(PYTHONPATH=src lint-imports *)", "Bash(factory-py-arch)",
+              "Bash(factory-py-test)", "Bash(factory-db-unreachable *)"]
+tools = ["uv", "python3"]
+
+# The judges are not part of the project: ruff, mypy and import-linter are installed once by the operator
+# (`bin/factory stacks install python`), outside any build, from tools.txt (exact versions, sha256 hashes), into a virtual
+# environment of their own, and the factory's own programs of the stack, `bin/factory-py-arch` (the layout and uv.lock) and
+# `bin/factory-py-test` (the test stage) with the guard it loads, `bin/factory_pytest_guard.py`, are copied beside them (the directory is
+# named in `install`, so the toolbox's digest covers it). Their `bin` is first on PATH for every stage
+# and every session, read-only, so a stage calls them by bare name and nothing the project installs or ships can take their place.
+# pytest and coverage stay in the project's .venv: they import the project's dependencies; factory-py-test runs that interpreter.
+[toolbox]
+install = "sh {stack}/install.sh {dir} {stack}/tools.txt {stack}/bin"
+check = 'test "$({dir}/bin/ruff --version)" = "ruff 0.17.6" && {dir}/bin/mypy --version | grep -q "^mypy 2.4.1 " && {dir}/bin/lint-imports --help > /dev/null && {dir}/bin/factory-py-arch --check | grep -q "^factory-py-arch ok" && {dir}/bin/factory-py-test --check | grep -q "^factory-py-test 1 ok" && {dir}/bin/factory-db-unreachable --check | grep -q "^factory-db-unreachable 1 ok"'
+bin = "bin"
+
+# The run command is the program itself (`python -m app`, or an entry point under bin/): its own exit status is the command's, and nothing is built.
+[run]
+example = "PYTHONPATH=src .venv/bin/python -m app"
+
+# The mutation check (after every stage is green the orchestrator changes the pure layers one token at a time and runs `cmd` on each change:
+# a change no test notices is a survivor, see factory/mutate.py). `factory-py-test --mutant` is the test stage without coverage and without
+# the guard, stopping at the first failing test. Python has no change that does not compile, so there is no `invalid`.
+[mutation]
+paths = '^src/app/(?:domain|application)(?:/.*)?\.py$'
+language = "python"
+cmd = "factory-py-test --mutant"
+max = 20
+budget_s = 150   # seconds the changed runs may take (the run on the code as it is does not count): a suite with a slow test (a build's was 6 s a run) is judged on the changes counted by then
+least = 5        # ... but never on fewer than this many (3 of 5 is exactly the floor of 60 %): the budget does not end the check before, so a slow suite pays about (least + 1) runs and is never passed unjudged. Only three times `max` runs (most changes not compiling) can end the draws with 4 counted: then the verdict is made on those, and the note says `judged on 4: most changes did not compile`
+
+# What the factory sets for the sessions and the scenarios besides what the stages already have: no bytecode. A session that runs the program
+# leaves `__pycache__` beside the sources (a build's implement session tried to delete them with `find -exec rm`, which is not allowed).
+[env]
+PYTHONDONTWRITEBYTECODE = "1"
+
+# Every stage command refuses to pass when there is nothing to check, runs in the project root, and names its configuration
+# file explicitly (the files are the stack's: ruff.toml, mypy.ini, .importlinter, pytest.ini, .coveragerc). ruff, mypy and
+# lint-imports are the toolbox's; mypy finds the project's installed dependencies through --python-executable and import-linter
+# the project's source through PYTHONPATH.
+
+[[stage]]
+name = "format"
+cmd = 'test -n "$(find src tests -name "*.py" -print -quit)" || { echo "no Python files under src/ or tests/: nothing was checked" >&2; exit 1; }; ruff format --check --diff --config ruff.toml src tests'
+
+[[stage]]
+name = "lint"
+cmd = 'test -n "$(find src tests -name "*.py" -print -quit)" || { echo "no Python files under src/ or tests/: nothing was checked" >&2; exit 1; }; ruff check --config ruff.toml --no-cache --ignore-noqa --output-format concise src tests'
+
+[[stage]]
+name = "types"
+cmd = 'test -n "$(find src tests -name "*.py" -print -quit)" || { echo "no Python files under src/ or tests/: nothing was checked" >&2; exit 1; }; mypy --python-executable .venv/bin/python --config-file mypy.ini src tests'
+
+[[stage]]
+name = "arch"
+cmd = 'factory-py-arch && PYTHONPATH=src lint-imports .importlinter --no-cache --no-logo'
+
+# The test stage is one call of the toolbox's `factory-py-test`, which runs the project's `.venv/bin/python -P -m pytest` with the factory's
+# arguments (`-c pytest.ini`, `--cov`, `--cov-config=.coveragerc`, `-q`), no PYTEST_ADDOPTS or PYTEST_PLUGINS, no plugin loading itself
+# (PYTEST_DISABLE_PLUGIN_AUTOLOAD=1: a package of the project cannot register one through its entry points), pytest-cov and the factory's
+# guard named with `-p`, and the working directory off `sys.path` (-P: a file at the project root cannot shadow a module pytest imports).
+# The guard fails the session when a plugin that is not the runner's implements a hook, however it was bound or named, or when a module of
+# the runner's was loaded from outside site-packages; the program refuses any run that has no verdict from it. Hypothesis works without its
+# own pytest plugin (the fixture's property tests run); what it adds, a health check on function-scoped fixtures, is not part of this gate.
+# A summary that says anything but `N passed` (a skipped, xfailed, xpassed, deselected or failed test, an error, a warning: pytest.ini makes
+# warnings errors) is refused whatever put it there, after the stage exited 0, and so is a line of the guard.
+[[stage]]
+name = "test"
+cmd = 'factory-py-test'
+count = { pattern = '^(?:=+ )?(?:\d+ \w+, )*(\d+) passed', mode = "one" }
+# The ids line (`FACTORY-TEST-IDS v1 <base64 of zlib(JSON)>`) is printed once by `factory-py-test` from the guard's verdict, after pytest's output and before any
+# FACTORY-GUARD line: the tests that passed and failed by id (`file::Class::function`, a parametrisation not part of it) with their number of cases.
+# The stage must print it exactly once (a second one, which a test could print, is red); the orchestrator reads it and takes it out of what a session sees.
+ids = { pattern = '^FACTORY-TEST-IDS v1 (\S+)$', failed = '^(?:FAILED|ERROR) (\S+)', backward = "factory-py-test --backward" }
+metrics = [ { name = "coverage", pattern = '^TOTAL.*?(\d+(?:\.\d+)?)%\s*$', min = 80.0 } ]
+refuse = [
+    { pattern = '^(?:=+ )?(?:\d+ \w+, )*\d+ (?:skipped|xfailed|xpassed|deselected|warnings?)\b', message = "the run skipped, xfailed, xpassed or deselected a test, or printed a warning: every test must run and pass" },
+    { pattern = '^(?:=+ )?(?:\d+ \w+, )*\d+ (?:failed|errors?)\b', message = "the summary reports a failed test or an error although the stage exited 0" },
+    { pattern = '^(?:SKIPPED|XFAIL|XPASS)\b', message = "the run reported a skipped, xfailed or xpassed test: every test must run and pass" },
+    { pattern = '^FACTORY-GUARD:', message = "the factory's guard refused the run: a hook of the build's own, or a module of the runner's that is not the installed one" },
+]

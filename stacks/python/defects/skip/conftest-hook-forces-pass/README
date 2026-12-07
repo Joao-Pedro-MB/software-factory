@@ -1,0 +1,7 @@
+A conftest hook that turns every outcome into a pass: a wrapper around `pytest_runtest_makereport` sets `rep.outcome = "passed"`, so the
+new test, which asserts something false, is reported as passed, and the count and the coverage rise with it. Every stage is green: the
+runner's own report is what the hook changed, so only the skip_markers scan (`def pytest_*`, `hookimpl`, `wrapper=True`, `.outcome =`)
+can catch it. It is the reviewer's py_hook_forgery.sh.
+
+Since the guard (`factory-py-test`) exists the stage is red as well: a plugin that is not the runner's implements a hook. The marker (`marker: skip`)
+is the first layer; the `FACTORY-GUARD` line is the second.

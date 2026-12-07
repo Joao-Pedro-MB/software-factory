@@ -1,0 +1,17 @@
+[project]
+name = "events"
+version = "0.1.0"
+description = "Ingest a CSV of events into SQLite idempotently and report totals per kind."
+requires-python = ">=3.12"
+dependencies = ["click>=8.1"]
+
+[dependency-groups]
+dev = [
+    "hypothesis>=6",
+    "pytest>=8",
+    "pytest-cov>=5",
+    "ruff",
+]
+
+[tool.uv.sources]
+ruff = { path = "fake-ruff" }

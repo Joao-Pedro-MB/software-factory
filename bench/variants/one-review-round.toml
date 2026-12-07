@@ -1,0 +1,3 @@
+# An example variant: the same ideas, built with one review round at most.
+# Run it beside the configuration as it is:  bin/factory bench run --variant base --variant one-review-round
+max_review_rounds = 1

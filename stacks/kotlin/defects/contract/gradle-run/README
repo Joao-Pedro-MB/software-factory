@@ -1,0 +1,1 @@
+The contract's run_cmd is `gradle --offline run`: Gradle's `run` task reports a program that exits with a status as a failed build (status 1), so a scenario that expects the program's own status could never pass. The gate must be red at `contract`, before any stage, and the reason must say what to write instead.

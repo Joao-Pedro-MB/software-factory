@@ -1,0 +1,196 @@
+{
+ "scenarios": [
+  {
+   "id": "I-1",
+   "title": "load, then levels: every kind's effect, a pair back at zero still listed, ordered by sku then warehouse",
+   "cmd": "D=\"$HOLDOUT_TMP/i.db\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/a.csv\"; {app} levels --db \"$D\"",
+   "files": {
+    "a.csv": "movement_id,sku,warehouse,kind,quantity,occurred_at,transfer_ref\nm1,SKU-A,W1,RECEIPT,100,2024-01-01T08:00:00Z,\nm2,SKU-A,W1,SHIPMENT,30,2024-01-02T09:00:00Z,\nm3,SKU-A,W2,RECEIPT,10,2024-01-02T09:30:00Z,\nm4,SKU-B,W1,RECEIPT,20,2024-01-03T10:00:00Z,\nm5,SKU-B,W1,ADJUSTMENT,-5,2024-01-04T10:00:00Z,\nm6,SKU-B,W2,RECEIPT,3,2024-01-04T11:00:00Z,\nm7,SKU-B,W2,SHIPMENT,3,2024-01-05T11:00:00Z,\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "loaded=7 duplicates=0\nSKU-A\tW1\t70\nSKU-A\tW2\t10\nSKU-B\tW1\t15\nSKU-B\tW2\t0\n"
+   }
+  },
+  {
+   "id": "I-2",
+   "title": "the same file twice, then an overlapping file whose copy differs: nothing stored twice, the first stays",
+   "cmd": "D=\"$HOLDOUT_TMP/i.db\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/a.csv\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/a.csv\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/b.csv\"; {app} levels --db \"$D\"",
+   "files": {
+    "a.csv": "movement_id,sku,warehouse,kind,quantity,occurred_at,transfer_ref\nm1,SKU-A,W1,RECEIPT,10,2024-02-01T08:00:00Z,\nm2,SKU-A,W1,SHIPMENT,3,2024-02-02T08:00:00Z,\n",
+    "b.csv": "movement_id,sku,warehouse,kind,quantity,occurred_at,transfer_ref\nm1,SKU-A,W1,RECEIPT,99,2024-02-01T08:00:00Z,\nm3,SKU-A,W1,RECEIPT,5,2024-02-03T08:00:00Z,\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "loaded=2 duplicates=0\nloaded=0 duplicates=2\nloaded=1 duplicates=1\nSKU-A\tW1\t12\n"
+   }
+  },
+  {
+   "id": "I-3",
+   "title": "a movement_id repeated inside one file: the first row stays",
+   "cmd": "D=\"$HOLDOUT_TMP/i.db\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/a.csv\"; {app} levels --db \"$D\"",
+   "files": {
+    "a.csv": "movement_id,sku,warehouse,kind,quantity,occurred_at,transfer_ref\nm1,SKU-A,W1,RECEIPT,10,2024-02-01T08:00:00Z,\nm1,SKU-A,W1,RECEIPT,20,2024-02-01T09:00:00Z,\nm2,SKU-A,W1,RECEIPT,2,2024-02-01T10:00:00Z,\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "loaded=2 duplicates=1\nSKU-A\tW1\t12\n"
+   }
+  },
+  {
+   "id": "I-4",
+   "title": "invalid rows: every one reported with its line, exit 4, nothing of the file stored",
+   "cmd": "D=\"$HOLDOUT_TMP/i.db\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/g0.csv\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/bad.csv\"; echo \"exit=$?\"; {app} levels --db \"$D\"",
+   "files": {
+    "g0.csv": "movement_id,sku,warehouse,kind,quantity,occurred_at,transfer_ref\ng0,SKU-A,W1,RECEIPT,5,2024-02-01T08:00:00Z,\n",
+    "bad.csv": "movement_id,sku,warehouse,kind,quantity,occurred_at,transfer_ref\ng1,SKU-A,W1,RECEIPT,1,2024-03-01T08:00:00Z,\nb1,SKU-A,W1,RETURN,1,2024-03-01T08:00:00Z,\nb2,SKU-A,W1,RECEIPT,0,2024-03-01T08:00:00Z,\nb3,SKU-A,W1,SHIPMENT,-3,2024-03-01T08:00:00Z,\nb4,SKU-A,W1,TRANSFER_OUT,2,2024-03-01T08:00:00Z,\nb5,SKU-A,W1,RECEIPT,1,2024-03-01 08:00,\nb6,SKU-A,W1,ADJUSTMENT,0,2024-03-01T08:00:00Z,\nb7,SKU-A,W1,RECEIPT,1.5,2024-03-01T08:00:00Z,\ng2,SKU-A,W1,ADJUSTMENT,-2,2024-03-01T09:00:00Z,\nb8,,W1,RECEIPT,1,2024-03-01T08:00:00Z,\nb9,SKU-A,W1,RECEIPT,1,2024-02-30T08:00:00Z,\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "loaded=1 duplicates=0\nexit=4\nSKU-A\tW1\t5\n",
+    "stderr_contains": [
+     "line 3: unknown kind",
+     "line 4: bad quantity",
+     "line 5: bad quantity",
+     "line 6: missing field",
+     "line 7: bad instant",
+     "line 8: bad quantity",
+     "line 9: bad quantity",
+     "line 11: missing field",
+     "line 12: bad instant"
+    ],
+    "stderr_not_contains": [
+     "line 2:",
+     "line 10:"
+    ]
+   }
+  },
+  {
+   "id": "I-5",
+   "title": "a wrong header is refused, a header-only file loads nothing",
+   "cmd": "D=\"$HOLDOUT_TMP/i.db\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/w.csv\"; echo \"exit=$?\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/h.csv\"; {app} levels --db \"$D\"",
+   "files": {
+    "w.csv": "id,sku,warehouse,kind,quantity,occurred_at,transfer_ref\nm1,A,W1,RECEIPT,1,2024-01-01T00:00:00Z,\n",
+    "h.csv": "movement_id,sku,warehouse,kind,quantity,occurred_at,transfer_ref\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "exit=4\nloaded=0 duplicates=0\n",
+    "stderr_contains": [
+     "line 1: bad header"
+    ]
+   }
+  },
+  {
+   "id": "I-6",
+   "title": "levels --as-of: inclusive, offsets are instants, before everything prints nothing",
+   "cmd": "D=\"$HOLDOUT_TMP/i.db\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/m.csv\"; {app} levels --db \"$D\" --as-of 2024-03-02T10:00:00Z; echo ---; {app} levels --db \"$D\" --as-of 2024-03-03T12:00:00+02:00; echo ---; {app} levels --db \"$D\" --as-of 2024-03-03T00:30:00+05:00; echo ---; {app} levels --db \"$D\" --as-of 2024-02-29T23:59:59Z",
+   "files": {
+    "m.csv": "movement_id,sku,warehouse,kind,quantity,occurred_at,transfer_ref\nm1,A,W1,RECEIPT,10,2024-03-01T10:00:00Z,\nm2,A,W1,SHIPMENT,4,2024-03-02T10:00:00Z,\nm3,A,W2,RECEIPT,7,2024-03-03T12:00:00+02:00,\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "loaded=3 duplicates=0\nA\tW1\t6\n---\nA\tW1\t6\nA\tW2\t7\n---\nA\tW1\t6\n---\n"
+   }
+  },
+  {
+   "id": "I-7",
+   "title": "negative stock: each crossing below zero once, the same-instant order by movement_id, adjustments, warehouses apart",
+   "cmd": "D=\"$HOLDOUT_TMP/i.db\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/n.csv\" >/dev/null; {app} anomalies --db \"$D\"",
+   "files": {
+    "n.csv": "movement_id,sku,warehouse,kind,quantity,occurred_at,transfer_ref\nm1,A,W1,RECEIPT,5,2024-01-01T08:00:00Z,\nm2,A,W1,SHIPMENT,8,2024-01-02T08:00:00Z,\nm3,A,W1,SHIPMENT,1,2024-01-03T08:00:00Z,\nm4,A,W1,RECEIPT,10,2024-01-04T08:00:00Z,\nm5,A,W1,SHIPMENT,9,2024-01-05T08:00:00Z,\nm10,B,W1,SHIPMENT,5,2024-01-06T08:00:00Z,\nm09,B,W1,RECEIPT,5,2024-01-06T08:00:00Z,\nz1,C,W1,RECEIPT,5,2024-01-06T08:00:00Z,\na1,C,W1,SHIPMENT,5,2024-01-06T08:00:00Z,\nd1,D,W1,RECEIPT,2,2024-01-01T08:00:00Z,\nd2,D,W1,ADJUSTMENT,-3,2024-01-02T08:00:00Z,\ne1,E,W1,RECEIPT,1,2024-01-01T08:00:00Z,\ne2,E,W2,SHIPMENT,3,2024-01-02T08:00:00Z,\n"
+   },
+   "expect": {
+    "exit_code": 1,
+    "stdout": "NEGATIVE_STOCK\tA\tW1\t2024-01-02T08:00:00Z\tm2\t-3\nNEGATIVE_STOCK\tA\tW1\t2024-01-05T08:00:00Z\tm5\t-3\nNEGATIVE_STOCK\tC\tW1\t2024-01-06T08:00:00Z\ta1\t-5\nNEGATIVE_STOCK\tD\tW1\t2024-01-02T08:00:00Z\td2\t-1\nNEGATIVE_STOCK\tE\tW2\t2024-01-02T08:00:00Z\te2\t-3\n"
+   }
+  },
+  {
+   "id": "I-8",
+   "title": "transfers: unmatched out and in, a quantity or sku mismatch, the later surplus out, a same-warehouse pair",
+   "cmd": "D=\"$HOLDOUT_TMP/i.db\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/t.csv\" >/dev/null; {app} anomalies --db \"$D\"",
+   "files": {
+    "t.csv": "movement_id,sku,warehouse,kind,quantity,occurred_at,transfer_ref\ns0,X,W1,RECEIPT,1000,2024-01-01T00:00:00Z,\no1,X,W1,TRANSFER_OUT,5,2024-01-02T08:00:00Z,R1\ni1,X,W2,TRANSFER_IN,5,2024-01-02T09:00:00Z,R1\no2,X,W1,TRANSFER_OUT,3,2024-01-02T08:00:00Z,R2\ni3,Y,W2,TRANSFER_IN,4,2024-01-02T09:00:00Z,R3\no4,X,W1,TRANSFER_OUT,6,2024-01-02T08:00:00Z,R4\ni4,X,W2,TRANSFER_IN,5,2024-01-02T09:00:00Z,R4\no5,X,W1,TRANSFER_OUT,2,2024-01-02T08:00:00Z,R5\ni5,X,W1,TRANSFER_IN,2,2024-01-02T09:00:00Z,R5\no6b,X,W1,TRANSFER_OUT,1,2024-01-03T08:00:00Z,R6\no6a,X,W1,TRANSFER_OUT,1,2024-01-02T08:00:00Z,R6\ni6,X,W2,TRANSFER_IN,1,2024-01-04T09:00:00Z,R6\no7,X,W1,TRANSFER_OUT,2,2024-01-02T08:00:00Z,R7\ni7,Y,W2,TRANSFER_IN,2,2024-01-02T09:00:00Z,R7\n"
+   },
+   "expect": {
+    "exit_code": 1,
+    "stdout": "UNMATCHED_TRANSFER_OUT\tR2\tX\t3\to2\nUNMATCHED_TRANSFER_OUT\tR4\tX\t6\to4\nUNMATCHED_TRANSFER_OUT\tR6\tX\t1\to6b\nUNMATCHED_TRANSFER_OUT\tR7\tX\t2\to7\nUNMATCHED_TRANSFER_IN\tR3\tY\t4\ti3\nUNMATCHED_TRANSFER_IN\tR4\tX\t5\ti4\nUNMATCHED_TRANSFER_IN\tR7\tY\t2\ti7\nSAME_WAREHOUSE_TRANSFER\tR5\tX\t2\tW1\n"
+   }
+  },
+  {
+   "id": "I-9",
+   "title": "nothing to report: exit 0 and no output; a matched transfer moves stock between warehouses",
+   "cmd": "D=\"$HOLDOUT_TMP/i.db\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/c.csv\"; {app} levels --db \"$D\"; {app} anomalies --db \"$D\"; echo \"exit=$?\"",
+   "files": {
+    "c.csv": "movement_id,sku,warehouse,kind,quantity,occurred_at,transfer_ref\na,X,W1,RECEIPT,10,2024-01-01T00:00:00Z,\nb,X,W1,TRANSFER_OUT,4,2024-01-02T00:00:00Z,R1\nc,X,W2,TRANSFER_IN,4,2024-01-02T00:00:00Z,R1\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "loaded=3 duplicates=0\nX\tW1\t6\nX\tW2\t4\nexit=0\n"
+   }
+  },
+  {
+   "id": "I-10",
+   "title": "movements are ordered by instant, not by the text of the timestamp",
+   "cmd": "D=\"$HOLDOUT_TMP/i.db\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/z.csv\" >/dev/null; {app} anomalies --db \"$D\"",
+   "files": {
+    "z.csv": "movement_id,sku,warehouse,kind,quantity,occurred_at,transfer_ref\nm1,A,W1,RECEIPT,5,2024-01-01T23:00:00-05:00,\nm2,A,W1,SHIPMENT,5,2024-01-02T01:00:00Z,\n"
+   },
+   "expect": {
+    "exit_code": 1,
+    "stdout": "NEGATIVE_STOCK\tA\tW1\t2024-01-02T01:00:00Z\tm2\t-5\n"
+   }
+  },
+  {
+   "id": "I-11",
+   "title": "export writes the levels as csv, quoting where needed, and prints nothing",
+   "cmd": "D=\"$HOLDOUT_TMP/i.db\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/e.csv\"; out=$({app} export --db \"$D\" --out \"$HOLDOUT_TMP/out.csv\"); echo \"export=$? [$out]\"",
+   "files": {
+    "e.csv": "movement_id,sku,warehouse,kind,quantity,occurred_at,transfer_ref\nm1,A,W1,RECEIPT,5,2024-01-01T00:00:00Z,\nm2,A,W1,SHIPMENT,2,2024-01-02T00:00:00Z,\nm3,\"SKU,C\",W1,SHIPMENT,2,2024-01-02T00:00:00Z,\nm4,\"Q\"\"S\",W2,RECEIPT,9,2024-01-02T00:00:00Z,\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "loaded=4 duplicates=0\nexport=0 []\n",
+    "files": {
+     "out.csv": "sku,warehouse,quantity\nA,W1,3\n\"Q\"\"S\",W2,9\n\"SKU,C\",W1,-2\n"
+    }
+   }
+  },
+  {
+   "id": "I-12",
+   "title": "export of an empty database is the header alone",
+   "cmd": "D=\"$HOLDOUT_TMP/i.db\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/h.csv\"; {app} export --db \"$D\" --out \"$HOLDOUT_TMP/out.csv\"",
+   "files": {
+    "h.csv": "movement_id,sku,warehouse,kind,quantity,occurred_at,transfer_ref\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "loaded=0 duplicates=0\n",
+    "files": {
+     "out.csv": "sku,warehouse,quantity\n"
+    }
+   }
+  },
+  {
+   "id": "I-13",
+   "title": "usage errors exit 2 and print nothing on standard output",
+   "cmd": "D=\"$HOLDOUT_TMP/i.db\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/h.csv\" >/dev/null; out=$({app} levels --db \"$D\" --as-of yesterday 2>/dev/null); echo \"asof=$? [$out]\"; out=$({app} export --db \"$D\" 2>/dev/null); echo \"noout=$? [$out]\"; out=$({app} nonsense 2>/dev/null); echo \"sub=$? [$out]\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/nope.csv\" 2>\"$HOLDOUT_TMP/err\"; echo \"nofile=$?\"; grep -c nope.csv \"$HOLDOUT_TMP/err\"",
+   "files": {
+    "h.csv": "movement_id,sku,warehouse,kind,quantity,occurred_at,transfer_ref\n"
+   },
+   "expect": {
+    "exit_code": 0,
+    "stdout": "asof=2 []\nnoout=2 []\nsub=2 []\nnofile=2\n1\n"
+   }
+  },
+  {
+   "id": "I-14",
+   "title": "50,000 movements: loaded, summed, no anomaly, loaded again without a duplicate stored",
+   "cmd": "D=\"$HOLDOUT_TMP/i.db\"; awk 'BEGIN{print \"movement_id,sku,warehouse,kind,quantity,occurred_at,transfer_ref\"; for(i=1;i<=50000;i++){k=(i%7==0&&i>1000)?\"SHIPMENT,1\":\"RECEIPT,3\"; printf \"M%06d,S%02d,W%d,%s,2024-04-01T%02d:%02d:%02dZ,\\n\", i, i%50, i%3, k, int(i/3600), int(i%3600/60), i%60}}' > \"$HOLDOUT_TMP/big.csv\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/big.csv\"; {app} levels --db \"$D\" | awk -F'\\t' '{n++; s+=$3} END{print n, s}'; {app} anomalies --db \"$D\"; echo \"exit=$?\"; {app} load --db \"$D\" \"$HOLDOUT_TMP/big.csv\"; {app} levels --db \"$D\" | grep '^S07'",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "loaded=50000 duplicates=0\n150 122000\nexit=0\nloaded=0 duplicates=50000\nS07\tW0\t811\nS07\tW1\t814\nS07\tW2\t815\n"
+   }
+  }
+ ]
+}

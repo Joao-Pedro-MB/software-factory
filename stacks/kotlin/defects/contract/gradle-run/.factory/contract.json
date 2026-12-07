@@ -1,0 +1,8 @@
+{
+  "stack": "kotlin",
+  "test_cmd": "sh gradle/gate.sh test",
+  "setup_cmd": "sh gradle/gate.sh setup",
+  "run_cmd": "gradle --offline run",
+  "install_cmd": "sh gradle/gate.sh setup",
+  "services": ["postgres"]
+}

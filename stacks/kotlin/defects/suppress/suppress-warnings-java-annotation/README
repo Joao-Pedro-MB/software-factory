@@ -1,0 +1,1 @@
+Seeds @SuppressWarnings("all") on a function with a bare number. detekt honours it (the MagicNumber finding and even ForbiddenAnnotation, which sits inside the suppressed scope, disappear); ForbiddenSuppress lists "all" and reports it, so lint is red, and the marker scan matches the line.

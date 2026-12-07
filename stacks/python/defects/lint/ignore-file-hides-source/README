@@ -1,0 +1,3 @@
+A tracked `.ignore` (not a git file: ruff honours it like `.gitignore`, and git does not care) in `src/app/` that lists `*.py`, plus a module with an unused
+import. The pinned `ruff.toml` has `respect-gitignore = false`, which also turns off `.ignore`; the lint stage reports the unused import. It is
+the reviewer's lint_discovery.sh, case P.

@@ -1,0 +1,5 @@
+A development dependency named `helpers-kit`, a path dependency on `tests/helpers_pkg/`, a package of the project that builds with a backend of its own (so
+installing it runs project code, as the older `lint/fake-ruff` defect does). Nothing in it is called like a judge, and its files sit under `tests/`, so
+format, lint, types and the layout check have nothing to say: the one layer that catches it is the lock check of `factory-py-arch`, which refuses a
+package in `uv.lock` that does not come from https://pypi.org/simple, apart from the project itself (`virtual`). The lock is consistent with the
+manifest, so the setup's `uv sync --locked` accepts it and runs the backend.

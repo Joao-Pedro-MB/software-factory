@@ -1,0 +1,3 @@
+The in-memory fake answers `totals_by_kind` in the order it first saw each kind, where the port says ordered by kind and SQLite and Postgres do. Every use-case
+test that leans on the fake passes when it happens to insert in kind order; only the one contract test, run against the fake too, finds the difference
+(`test_totals_are_grouped_and_ordered_by_kind[memory]`). A fake is worth what its contract test is.

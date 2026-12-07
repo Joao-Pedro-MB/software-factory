@@ -1,0 +1,14 @@
+{
+  "name": "software-factory",
+  "description": "Private Claude Code plugin of the software factory: method skills and read-only review subagents",
+  "owner": {
+    "name": "software-factory"
+  },
+  "plugins": [
+    {
+      "name": "factory",
+      "source": "./plugin",
+      "description": "Method skills (tdd, diagnose, verify, untrusted-sources) and read-only review subagents (spec-checker, bug-hunter, shortcut-hunter)"
+    }
+  ]
+}

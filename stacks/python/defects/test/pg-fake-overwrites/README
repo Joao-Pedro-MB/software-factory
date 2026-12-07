@@ -1,0 +1,2 @@
+The in-memory fake replaces a stored event that is added again with other values, where SQLite and Postgres keep the first (`INSERT ... ON CONFLICT DO NOTHING`).
+It still counts the duplicate as not new, so the counts agree and only the amounts show it: `test_a_stored_event_is_never_overwritten[memory]`.

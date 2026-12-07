@@ -1,0 +1,2 @@
+stage: setup
+contains: is not printable ASCII

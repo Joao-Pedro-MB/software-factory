@@ -1,0 +1,1 @@
+Seeds a domain module that imports from app.adapters (a used, well-typed import); the arch stage must be the first red one (layers contract).

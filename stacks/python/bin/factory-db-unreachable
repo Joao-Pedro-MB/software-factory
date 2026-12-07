@@ -1,0 +1,39 @@
+#!/bin/sh
+# factory-db-unreachable COMMAND [ARGS...]: runs the program the way a build runs it, with the database the factory's service gives it
+# out of reach. The one way a build, a hidden scenario and a review start a program "with the database unreachable": a program that
+# reads PGHOST, DATABASE_URL or JDBC_DATABASE_URL finds no server in any of them (`PGHOST=/nonexistent prog` alone leaves DATABASE_URL
+# pointing at the real one, and a program that reads it first connects).
+#
+#   factory-db-unreachable factory-go-run events ingest -db x.db events.csv
+#   factory-db-unreachable PYTHONPATH=src .venv/bin/python -m app ingest events.csv
+#   factory-db-unreachable sh gradle/gate.sh run ingest x.db events.csv
+#
+# The command is the program's run command as it is written, with this name in front. Leading NAME=value words are set for it, as `env`
+# would. Only a command that runs the program is accepted (`factory-go-run`, `sh gradle/gate.sh`, `.venv/bin/...`, `python3`, `bin/...`): this is
+# not a way to run anything else.
+set -eu
+if [ "${1:-}" = "--check" ]; then
+    echo "factory-db-unreachable 1 ok"
+    exit 0
+fi
+while [ $# -gt 0 ]; do
+    case "$1" in
+        [A-Za-z_]*=*) export "$1"; shift ;;
+        *) break ;;
+    esac
+done
+if [ $# -eq 0 ]; then
+    echo "usage: factory-db-unreachable [NAME=value ...] COMMAND [ARGS...]" >&2
+    exit 2
+fi
+case "$1" in
+    factory-go-run | bin/* | ./bin/* | .venv/bin/* | python3 | python) ;;
+    sh) [ "${2:-}" = "gradle/gate.sh" ] || { echo "factory-db-unreachable: only 'sh gradle/gate.sh ...' is run with sh" >&2; exit 2; } ;;
+    *) echo "factory-db-unreachable: $1 is not a command that runs the program (the run command, with this name in front of it)" >&2; exit 2 ;;
+esac
+dead=/nonexistent
+export PGHOST="$dead"
+export DATABASE_URL="postgresql://app@/app?host=$dead"
+export JDBC_DATABASE_URL="jdbc:postgresql://localhost/app?user=app&sslmode=disable&socketFactory=org.newsclub.net.unix.AFUNIXSocketFactory\$FactoryArg&socketFactoryArg=$dead/.s.PGSQL.5432"
+unset PGSERVICE PGSERVICEFILE PGPASSFILE PGHOSTADDR
+exec "$@"

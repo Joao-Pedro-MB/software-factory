@@ -1,0 +1,1 @@
+Seeds four nested ifs (nestif limit 4); the lint stage must be the first red one (nestif).

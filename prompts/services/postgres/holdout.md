@@ -1,0 +1,3 @@
+
+
+This build's store is a real Postgres: every scenario starts with a fresh, empty database, and the program finds it in its environment (`DATABASE_URL`, or `JDBC_DATABASE_URL` for the JVM, and the `PG*` variables), which the factory sets. Create the data a scenario needs through the program's own commands, never write a host, a port or a password, and for a scenario about a store that cannot be reached write the program's run command with `factory-db-unreachable` in front of it (`factory-db-unreachable <run_cmd> <arguments>`): it points `PGHOST`, `DATABASE_URL` and `JDBC_DATABASE_URL` at nothing together. Do not set one of them yourself (`PGHOST=/nonexistent <run_cmd>`): a program that reads another of them still finds the real server and the scenario fails.

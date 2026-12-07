@@ -1,0 +1,1 @@
+Seeds an unused import (`import json`); the lint stage must be the first red one (unused-import, F401).

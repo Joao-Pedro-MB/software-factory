@@ -1,0 +1,1 @@
+tasks.register(...) with a doLast: a task of the build's own that anyone can run, or hang on a Test task. Only the one line `tasks.test { useJUnitPlatform() }` may configure a task.

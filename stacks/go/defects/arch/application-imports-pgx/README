@@ -1,0 +1,1 @@
+Seeds a blank import of the Postgres driver in the application layer; the arch stage must be the first red one (depguard strict list): the use cases know the ports, and the driver belongs to an adapter.

@@ -1,0 +1,1 @@
+The contract's run_cmd is `go run ./cmd/events`, which reports every non-zero exit of the program as 1 and builds the program again at every call (the first real Go build lost four scenarios and twelve minutes to it). The gate must be red at `contract`, before any stage, and the reason must say what to write instead.

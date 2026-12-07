@@ -1,0 +1,1 @@
+A block comment that closes in front of code: `/* ... */ tasks.test { ignoreFailures = true }`. Block comments are refused outright (a comment the check strips and Kotlin reads differently is how a line would hide).

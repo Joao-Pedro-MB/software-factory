@@ -1,0 +1,1 @@
+Seeds a nested Go module (internal/adapters/extra/go.mod): `./...` skips it, so vet, lint and test never see its code; the arch stage must be the first red one (layout check).

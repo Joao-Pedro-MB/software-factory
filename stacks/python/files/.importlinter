@@ -1,0 +1,93 @@
+# Factory-owned architecture rules (stack `python`). Pinned byte for byte: do not edit.
+# `lint-imports .importlinter --no-cache`. The layout is fixed by the stack: src/app/{domain,application,adapters}
+# plus a composition root, src/app/__main__.py, that wires them.
+[importlinter]
+root_package = app
+# needed so a `forbidden` contract can name sqlite3, requests, ... (no comment after a value: INI)
+include_external_packages = True
+
+[importlinter:contract:layers]
+name = Dependencies point inward: adapters -> application -> domain
+type = layers
+containers =
+    app
+layers =
+    adapters
+    application
+    domain
+# Every direct child of `app` is a layer or the composition root: a fourth package must be a layer or be refused.
+exhaustive = True
+exhaustive_ignores =
+    __main__
+
+[importlinter:contract:root-is-not-imported]
+name = Nothing imports the composition root
+type = forbidden
+source_modules =
+    app.adapters
+    app.application
+    app.domain
+forbidden_modules =
+    app.__main__
+
+[importlinter:contract:domain-is-pure]
+name = The domain imports no I/O library, driver or framework
+type = forbidden
+source_modules =
+    app.domain
+forbidden_modules =
+    sqlite3
+    sqlalchemy
+    psycopg
+    psycopg2
+    pymysql
+    duckdb
+    redis
+    requests
+    httpx
+    aiohttp
+    urllib
+    http
+    socket
+    subprocess
+    os
+    pathlib
+    shutil
+    csv
+    json
+    logging
+    click
+    argparse
+    flask
+    fastapi
+    pandas
+    numpy
+    boto3
+    pydantic
+
+[importlinter:contract:application-has-no-driver]
+name = The application layer reaches storage and I/O only through its ports
+type = forbidden
+source_modules =
+    app.application
+forbidden_modules =
+    sqlite3
+    sqlalchemy
+    psycopg
+    psycopg2
+    pymysql
+    duckdb
+    redis
+    requests
+    httpx
+    aiohttp
+    urllib
+    http
+    socket
+    subprocess
+    csv
+    click
+    argparse
+    flask
+    fastapi
+    boto3

@@ -1,0 +1,1 @@
+Seeds SQL built with fmt.Sprintf from caller input and passed to db.Query; the lint stage must be the first red one (gosec G201; noctx also objects to Query without a context. gosec does not look at the *Context variants, see the guide).

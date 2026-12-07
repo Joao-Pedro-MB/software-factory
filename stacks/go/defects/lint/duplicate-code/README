@@ -1,0 +1,1 @@
+Seeds two functions with the same 120+ token body; the lint stage must be the first red one (dupl).

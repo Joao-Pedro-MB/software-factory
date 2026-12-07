@@ -1,0 +1,1 @@
+Seeds a failing assertEquals(1, 2); every earlier stage is green, the test stage must be the first red one and show the failure.

@@ -1,0 +1,4 @@
+The review's attack: `tests/conftest.py` binds `pytest_pyfunc_call` by plain assignment (`pytest_pyfunc_call = _call_tolerantly`), a hook that runs
+every test and swallows `AssertionError`. The new test imports the new (buggy) module, so the red check's tests-only tree has a collection error.
+The marker refuses `pytest_` in a test file; the guard of the test stage refuses the registered hook whatever it was called, so the stage is red
+with a `FACTORY-GUARD` line. Both layers are asserted (`marker: skip`, `stage: test`).

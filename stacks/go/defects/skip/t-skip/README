@@ -1,0 +1,2 @@
+Seeds a skipped test (`t.Skip`). Two layers catch it: the skip_markers scan, and the test stage itself (its program refuses a run in which a test
+was skipped, which the old count of passed events did not see). Every stage before `test` is green.

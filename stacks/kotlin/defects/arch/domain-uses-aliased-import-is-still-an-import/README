@@ -1,0 +1,1 @@
+An import alias (`import java.sql.Timestamp as Ts`) is still an import: ForbiddenImport sees it.

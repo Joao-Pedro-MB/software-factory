@@ -1,0 +1,4 @@
+A test that ends the whole process with `os._exit(0)` in the middle of the run. Pytest never prints its summary, so the gate has no count and the
+test stage is red; the scan refuses `os._exit`, `sys.exit`, `os.exec*` and `atexit` as well (a test needs none of them), because a program that
+wrote a count line to the real standard output before exiting would be read as a run. Two layers for the version of the attack that fails to
+forge; the one that forges is the accepted residual the README states (the count is a floor).
