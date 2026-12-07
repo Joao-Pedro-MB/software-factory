@@ -108,8 +108,8 @@ The research behind these is in [`research_notes/`](../research_notes/README.md)
 
 ## 5. Before the repository is published
 
-These are the items that were settled before the first push. Items 27 to 30 are done; item 31 can only be done once the
-repository exists.
+These are the items that were settled before the first push. All five are done; the repository was published on
+2026-12-07 at https://github.com/Joao-Pedro-MB/software-factory.
 
 27. Done. The `LICENSE` holder is `Joao-Pedro-MB`, confirmed by the owner.
 28. Done, as decided. The public repository starts from one fresh commit, so the earlier commits, which contain absolute
@@ -118,8 +118,8 @@ repository exists.
 30. Done. The two values specific to the development machine, the entry for this machine's Go
     toolchain in `[sandbox] home_readable` and the default `builds_dir`, moved to `config.local.toml`, which is untracked
     ([settings.md](settings.md)). `config.toml` now has `builds_dir = "~/software-factory-builds"`.
-31. Open. `SECURITY.md` points to the hosting platform's private vulnerability reporting. Switch it on in the
-    repository settings after the first push.
+31. Done. `SECURITY.md` points to the hosting platform's private vulnerability reporting, which is switched on in the
+    repository settings.
 
 ## 6. Issues in existing projects (`factory change`)
 
