@@ -394,7 +394,8 @@ def limit_probe(ctx, budget: float, model: str = "") -> "limits.Probe":
     nothing usable. Its cost is the caller's to charge (`Probe.cost_usd`)."""
     policy, scratch, cwd = ctx.session_sandbox, None, None
     probe_model = ctx.cfg.get("models", {}).get("limit_probe") or model or limits.PROBE_MODEL
-    if harnesses_mod.name_for(ctx.cfg, "") != "claude" or models_mod.provider(probe_model) != "anthropic":
+    prov = models_mod.provider(probe_model)
+    if harnesses_mod.name_for(ctx.cfg, "") != "claude" or (prov is not None and prov != "anthropic"):
         return limits.Probe("unknown", None, 0.0)   # Claude stream-json probe only applies to Claude/Anthropic
     try:
         parent = policy.home.parent if policy is not None and policy.home is not None else None
