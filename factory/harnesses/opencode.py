@@ -86,6 +86,7 @@ class OpenCodeHarness(Harness):
         used_models: list[str] = []
         error_text = ""
         error_status: int | None = None
+        retry_after_ms: float | None = None
         finish_reason = ""
 
         for raw in (stdout or "").splitlines():
@@ -124,15 +125,19 @@ class OpenCodeHarness(Harness):
                     st = err.get("statusCode") or err.get("status")
                     if isinstance(st, int) and not isinstance(st, bool):
                         error_status = st
+                    ra_ms = err.get("retryAfterMs")
+                    if isinstance(ra_ms, (int, float)) and not isinstance(ra_ms, bool) and ra_ms > 0:
+                        retry_after_ms = float(ra_ms)
                 elif isinstance(err, str):
                     error_text = err
 
         meta = {k: v for k, v in tokens.items() if v > 0}
         if turns:
             meta["turns"] = turns
-        charge, _ = compute_cost(reported_cost, meta, model, budget, cfg)
+        idle_err = (returncode != 0 or bool(error_text)) and not turns and not texts and not meta
+        charge = 0.0 if idle_err else compute_cost(reported_cost, meta, model, budget, cfg)[0]
         combined_err = f"{error_text}\n{stderr}".strip()
-        retry_after = parse_retry_after(combined_err)
+        retry_after = (retry_after_ms / 1000.0) if retry_after_ms is not None else parse_retry_after(combined_err)
 
         if returncode != 0 or error_text:
             fault = ""

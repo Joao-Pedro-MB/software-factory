@@ -32,7 +32,6 @@ class HermesHarness(Harness):
             "--ignore-user-config",
             "--ignore-rules",
             "--yolo",
-            "--no-restore-cwd",
             "-m", model_id,
         ]
         if prov:
@@ -94,20 +93,24 @@ class HermesHarness(Harness):
                 if isinstance(u.get("model"), str):
                     used_models.append(u["model"])
 
-        charge, _ = compute_cost(reported_cost, meta, model, budget, cfg)
+        has_tokens = any(meta.get(k, 0) > 0 for k in ("tokens_in", "tokens_out", "cache_read", "cache_write"))
         combined_err = f"{stderr}\n{stdout[-1500:]}".strip()
         retry_after = parse_retry_after(combined_err)
 
         if returncode != 0:
             fault = llm._fault_in(combined_err[:2000])
+            idle_err = not has_tokens and (not stdout.strip() or bool(fault))
+            charge = 0.0 if idle_err else compute_cost(reported_cost, meta, model, budget, cfg)[0]
             infra = fault in ("limit", "outage")
             why = llm.FAULT_WORDS[fault] if fault else f"hermes exited {returncode}: {(stderr or stdout)[-400:]}"
             return llm.LLMResult(
                 ok=False, cost_usd=charge, error=why, ran=bool(meta or stdout.strip()),
                 infra=infra, models=tuple(used_models[:llm.MAX_MODELS]), meta=meta,
-                idle=returncode in (0, 1) and not meta and not stdout.strip(),
+                idle=returncode in (0, 1) and not has_tokens and not stdout.strip(),
                 fault=fault, retry_after_s=retry_after,
             )
+
+        charge, _ = compute_cost(reported_cost, meta, model, budget, cfg)
 
         full_text = (stdout or "").strip()
         if guards_mod.is_empty_json_glitch(full_text, "stop", g):

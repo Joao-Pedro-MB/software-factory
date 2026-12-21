@@ -64,8 +64,9 @@ FAULT_WORDS = {"login": "the API refused the login", "credit": "the API reports 
 AGENT_ENDINGS = ("error_max_turns", "error_max_budget_usd", "error_during_execution", "error_max_structured_output_retries")   # the model's own last words are in `result`
 _FAULT_WORDS_IN_TEXT = (   # in the order they are tried: what is said about the account before what is said about the load
     ("credit", ("credit balance", "insufficient credit", "payment required")),
-    ("login", ("invalid api key", "please run /login", "oauth token has expired", "token has expired", "authentication_error",
-               "invalid authentication", "not logged in")),
+    ("login", ("invalid api key", "api key not valid", "rejected your api key", "please run /login", "oauth token has expired",
+               "token has expired", "authentication_error", "invalid authentication", "not logged in", "oauth refresh failed",
+               "refresh token not found", "invalid_grant")),
     ("limit", re.compile(r"(?:hit|reached|exceeded) your (?:[a-z0-9-]{1,12} ){0,2}limit"                    # "You've hit your weekly limit", "hit your session limit"
                          r"|\b(?:usage|rate|weekly|daily|monthly|session|opus|sonnet|\d{1,2}-hour|five-hour)[ _]limit[ _]?(?:reached|exceeded|hit|error)"   # "5-hour limit reached", "usage_limit_reached"; not "the session limit is enforced"
                          r"|\btoo many requests\b")),

@@ -127,7 +127,9 @@ class PiHarness(Harness):
         meta = {k: v for k, v in tokens.items() if v > 0}
         if turns:
             meta["turns"] = turns
-        charge, _ = compute_cost(reported_cost, meta, model, budget, cfg)
+        has_tokens = any(tokens[k] > 0 for k in tokens)
+        idle_err = (returncode != 0 or bool(error_text)) and not has_tokens and not texts
+        charge = 0.0 if idle_err else compute_cost(reported_cost, meta, model, budget, cfg)[0]
         combined_err = f"{error_text}\n{stderr}".strip()
         retry_after = parse_retry_after(combined_err)
 

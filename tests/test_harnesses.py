@@ -144,6 +144,14 @@ class AdapterBehaviorTests(unittest.TestCase):
         self.assertEqual(res.fault, "limit")
         self.assertTrue(res.infra)
         self.assertEqual(res.retry_after_s, 45.0)
+        self.assertEqual(res.cost_usd, 0.0)
+        # OpenCode v2.6.6 live format: status + retryAfterMs
+        v26_ndjson = json.dumps({"type": "error", "error": {"status": 429, "message": "Free usage limit reached", "retryAfterMs": 3892000}})
+        res2 = h.parse_output(v26_ndjson, 0, 2.0, spec=spec)
+        self.assertFalse(res2.ok)
+        self.assertEqual(res2.fault, "limit")
+        self.assertAlmostEqual(res2.retry_after_s, 3892.0)
+        self.assertEqual(res2.cost_usd, 0.0)
 
     def test_hermes_cmd_and_usage_file(self):
         h = harnesses.get("hermes")
