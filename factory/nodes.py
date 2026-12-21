@@ -668,9 +668,9 @@ def mutation_checked(ctx, state: dict, stack: stacks.Stack, tree: str, entries, 
         sources = mutation_sources(ctx, stack, tree, entries)
         blobs = {os.fsdecode(e.path): e.oid for e in entries if os.fsdecode(e.path) in sources}
         added: dict[str, set[str]] = {}
-        for path, line in gitops.added_between(ctx.ws, gitops.head_tree(ctx.ws), tree, text=True):
-            if path in sources and line.strip():
-                added.setdefault(path, set()).add(line.strip())
+        for path, added_line in gitops.added_between(ctx.ws, gitops.head_tree(ctx.ws), tree, text=True):
+            if path in sources and added_line.strip():
+                added.setdefault(path, set()).add(added_line.strip())
         scratch = ctx.export_root
         scratch.mkdir(parents=True, exist_ok=True, mode=0o700)   # on a disk: a build cache is hundreds of megabytes, /tmp is memory
         result = gate_mod.run_mutation(

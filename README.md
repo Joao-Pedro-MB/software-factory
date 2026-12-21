@@ -1,21 +1,46 @@
+<div align="center">
+
 # software-factory
+
+**Turn an idea or change request into a tested, reviewed, and tagged git repository — completely unattended.**
 
 [![CI](https://github.com/Joao-Pedro-MB/software-factory/actions/workflows/ci.yml/badge.svg)](https://github.com/Joao-Pedro-MB/software-factory/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
-[![Zero Dependencies](https://img.shields.io/badge/dependencies-stdlib%20only-brightgreen.svg)](pyproject.toml)
-[![Harnesses](https://img.shields.io/badge/harnesses-Claude%20Code%20%7C%20OpenCode%20%7C%20Hermes%20%7C%20Pi-purple.svg)](#multi-harness--multi-model-support)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](pyproject.toml)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-stdlib%20only-2ea44f.svg)](pyproject.toml)
+[![Harnesses](https://img.shields.io/badge/harnesses-Claude%20Code%20%7C%20OpenCode%20%7C%20Hermes%20%7C%20Pi-7c3aed.svg)](#multi-harness--multi-model-support)
 
-**software-factory** turns an idea or change request into a tested, reviewed, and tagged git repository without a human in the loop. It is a zero-dependency, standard-library Python orchestrator that drives a fixed state graph of fresh, headless coding-agent sessions (**Claude Code**, **OpenCode**, **Hermes**, or **Pi**) across **Claude**, **DeepSeek**, **Kimi**, and **GLM** models: research, decisions, a PRD, plan review, scaffold, hidden acceptance scenarios, issues, a TDD implement loop, cross-family review, and shipping. The orchestrator never takes an agent's word that work is done — it runs the tests itself inside an offline `bwrap` sandbox on a clean git export, enforces red-check/frozen-test/mutation gates, makes every git commit itself, and records whether the build is `complete` or `partial`.
+[Quickstart](#quickstart) · [Architecture](#how-it-works) · [Changing an Existing Project](#changing-an-existing-project) · [Multi-Harness](#multi-harness--multi-model-support) · [Documentation](#documentation)
+
+</div>
+
+---
+
+**software-factory** is a zero-dependency, standard-library Python orchestrator that drives a fixed state graph of fresh, headless coding-agent sessions (**Claude Code**, **OpenCode**, **Hermes**, or **Pi**) across **Claude**, **DeepSeek**, **Kimi**, and **GLM** models.
+
+The orchestrator never takes an agent's word that work is done: it stages and exports clean git trees, runs every test and quality gate itself inside an offline `bwrap` sandbox (red-check TDD verification, frozen tests, token-level mutation testing, and hidden acceptance scenarios), enforces cross-family author ≠ judge review, makes every git commit itself, and tags the resulting repository as `complete` or `partial`.
+
+## Quickstart
 
 ```bash
+git clone https://github.com/Joao-Pedro-MB/software-factory.git
+cd software-factory
+
+# 1. Build a new product end-to-end from an idea
 ./bin/factory new "A CLI that dedupes photos by perceptual hash"
+
+# 2. Implement a feature, bug fix, or refactor in an existing repo (writes a clean factory/<slug> branch)
+./bin/factory change --slug leap-day "the date parser rejects 29 February in leap years" /path/to/repo
+
+# 3. Supervise a queue directory of .md/.txt specs unattended (with startup/recovery GC & optional webhooks)
+./bin/factory watch ./incoming-specs --poll 30
 ```
 
-It does three things:
-- **`factory new`** builds a complete product from an idea brief.
-- **`factory change`** implements a bug fix, feature, or refactoring in an existing git repository on a clean `factory/<slug>` branch (see [Changing an existing project](#changing-an-existing-project)).
-- **`factory watch`** supervises a directory of `.md`/`.txt` task specs unattended, running `services.gc` on startup and failure recovery and optionally posting structured JSON webhooks (`[gates] notify_webhook`).
+| Mode | Command | Output |
+|---|---|---|
+| **Greenfield Build** | `bin/factory new "<idea>"` | Tested, reviewed git repo with `README.md`, `CHANGELOG.md`, `FACTORY-REPORT.md`, and release tag |
+| **Existing Repo Change** | `bin/factory change "<request>" [PATH]` | Clean `factory/<slug>` branch in your repo (working tree & `HEAD` untouched) |
+| **Unattended Queue** | `bin/factory watch <dir>` | Processes queued `.md`/`.txt` specs sequentially with automatic `services.gc` and webhook notifications |
 
 ## Status
 
@@ -40,16 +65,19 @@ This project is experimental. Read this section before you spend money on it.
 
 ## How it works
 
-```
-intake → research → decide → prd ⇄ plan_review → scaffold → holdout → issues
-                                    (≤2 revisions)      (optional: hidden acceptance scenarios)
-       → implement ⟲ (one issue per session, TDD, ≤3 attempts per issue, stops early on a repeated failure)
-       → review ──changes──▶ new issues ─▶ implement   (≤4 rounds; also runs the holdout scenarios)
-              └─ship──▶ ship → END (tag v0.1.N, or v0.1.N-partial)
+```mermaid
+flowchart LR
+    intake --> research --> decide --> prd
+    prd <-->|"≤2 revisions"| plan_review
+    plan_review --> scaffold --> holdout["holdout\n(hidden checks)"] --> issues
+    issues --> implement["implement\n(TDD · bwrap · red/frozen/mutation)"]
+    implement -->|"next issue / retry"| implement
+    implement --> review["review\n(cross-family judge)"]
+    review -->|"changes (≤4 rounds)"| implement
+    review -->|"ship"| ship --> tag(["END · v0.1.N"])
 ```
 
-Every language-model node is a fresh `claude -p` session. The git repository on disk is the only memory between
-nodes. The graph, the loop bounds and the budget caps are in the orchestrator and in `config.toml`, not in any prompt.
+Every language-model node is a fresh headless session (`claude`, `opencode`, `hermes`, or `pi`). The git repository on disk is the only memory between nodes. The graph, the loop bounds and the budget caps are in the orchestrator and in `config.toml`, not in any prompt.
 A *gate* is the orchestrator's own judgement of a piece of work: a set of commands and thresholds it runs and reads
 itself. Why its verdict can be trusted:
 
