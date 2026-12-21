@@ -1,0 +1,31 @@
+name: Bug Report
+description: Report a defect, crash, deadlock, or unexpected verdict in software-factory
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug clearly, including what command you ran and what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: harness
+    attributes:
+      label: Harness & Model(s)
+      placeholder: "e.g., opencode v2.6.6 + deepseek/deepseek-reasoner, or claude 2.1.353 + sonnet/opus"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: "e.g., Ubuntu 24.04, Python 3.12, bwrap 0.9.0"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or reproduction steps
+      description: Paste sanitized output (redact any API keys or tokens).
+      render: shell

@@ -5,8 +5,29 @@
 [project]
 name = "software-factory"
 version = "0.1.0"
-description = "A local orchestrator that builds software from an idea with Claude sessions, gated by real tests, hidden checks and review"
+description = "An unattended, stdlib-only Python software factory that builds and modifies repositories across Claude Code, OpenCode, Hermes, and Pi harnesses with real sandboxed gates, hidden acceptance scenarios, and cross-family review"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"   # `tomllib` is the oldest feature the code needs
 dependencies = []
+keywords = ["ai-agents", "autonomous-coding", "software-factory", "claude-code", "opencode", "hermes", "pi", "sandbox", "tdd", "mutation-testing"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Build Tools",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+]
+
+[project.urls]
+Homepage = "https://github.com/Joao-Pedro-MB/software-factory"
+Repository = "https://github.com/Joao-Pedro-MB/software-factory"
+Issues = "https://github.com/Joao-Pedro-MB/software-factory/issues"
+Changelog = "https://github.com/Joao-Pedro-MB/software-factory/blob/main/CHANGELOG.md"

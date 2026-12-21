@@ -1,20 +1,21 @@
 # software-factory
 
-software-factory turns an idea into a tested, reviewed and tagged git repository without a person in the loop. It is a
-plain-Python orchestrator that drives a fixed graph of fresh, headless Claude Code sessions (`claude -p`): research,
-decisions, a product requirements document, a plan review, a scaffold, hidden acceptance scenarios, issues, an
-implement loop, a review and a ship step. The orchestrator does not take the agents' word that work is done. It runs the
-tests itself, decides what counts as green through quality gates it owns, makes every git commit itself, and records
-whether the build is complete or only partial. What you get is a git repository on your own machine with a README, a
-changelog, a factory report and a release tag.
+[![CI](https://github.com/Joao-Pedro-MB/software-factory/actions/workflows/ci.yml/badge.svg)](https://github.com/Joao-Pedro-MB/software-factory/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-stdlib%20only-brightgreen.svg)](pyproject.toml)
+[![Harnesses](https://img.shields.io/badge/harnesses-Claude%20Code%20%7C%20OpenCode%20%7C%20Hermes%20%7C%20Pi-purple.svg)](#multi-harness--multi-model-support)
 
-```
+**software-factory** turns an idea or change request into a tested, reviewed, and tagged git repository without a human in the loop. It is a zero-dependency, standard-library Python orchestrator that drives a fixed state graph of fresh, headless coding-agent sessions (**Claude Code**, **OpenCode**, **Hermes**, or **Pi**) across **Claude**, **DeepSeek**, **Kimi**, and **GLM** models: research, decisions, a PRD, plan review, scaffold, hidden acceptance scenarios, issues, a TDD implement loop, cross-family review, and shipping. The orchestrator never takes an agent's word that work is done — it runs the tests itself inside an offline `bwrap` sandbox on a clean git export, enforces red-check/frozen-test/mutation gates, makes every git commit itself, and records whether the build is `complete` or `partial`.
+
+```bash
 ./bin/factory new "A CLI that dedupes photos by perceptual hash"
 ```
 
-It does two things. `factory new` builds a product from an idea. `factory change` makes one change (a bug fix, a
-feature or a refactoring) to a project that already exists: your own, or one the factory built earlier. See
-[Changing an existing project](#changing-an-existing-project).
+It does three things:
+- **`factory new`** builds a complete product from an idea brief.
+- **`factory change`** implements a bug fix, feature, or refactoring in an existing git repository on a clean `factory/<slug>` branch (see [Changing an existing project](#changing-an-existing-project)).
+- **`factory watch`** supervises a directory of `.md`/`.txt` task specs unattended, running `services.gc` on startup and failure recovery and optionally posting structured JSON webhooks (`[gates] notify_webhook`).
 
 ## Status
 
@@ -242,6 +243,32 @@ intervals overlap and the report says so. See [docs/bench.md](docs/bench.md) and
 - The mutation check samples the pure domain and application layers. A build that keeps its logic in adapters or in the
   entry point gives it little to change, and only the review sees that.
 - Some of the guarantees depend on the sandbox. `docs/sandbox.md` lists what it does not close.
+
+## Multi-Harness & Multi-Model Support
+
+`software-factory` defaults to Claude Code (`harness = "claude"`) and supports **OpenCode**, **Hermes**, and **Pi** via `factory/harnesses/`, with provider-prefixed model specs (`provider/model`), token-based local cost accounting (`[model_prices]`), model-specific reliability guards (DeepSeek, Kimi, GLM), and automatic **cross-family author ≠ judge** enforcement (`judge_separation = "auto"`).
+
+```toml
+# Example config.local.toml: DeepSeek implements on OpenCode, Kimi reviews on Pi
+harness = "opencode"
+judge_separation = "family"
+
+[harnesses]
+review = "pi"
+holdout = "pi"
+
+[models]
+default = "deepseek/deepseek-chat"
+implement = "deepseek/deepseek-reasoner"
+review = "moonshot/kimi-k2.5"
+holdout = "moonshot/kimi-k2.5"
+plan_review = "moonshot/kimi-k2.5"
+
+[model_prices."deepseek/deepseek-reasoner"]
+input = 0.55
+output = 2.19
+cache_read = 0.14
+```
 
 ## Documentation
 
