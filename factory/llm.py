@@ -18,8 +18,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Sequence
 
-from . import egress, procio, safefs
+from . import egress, harnesses, procio, safefs
 from . import sandbox as sb
+from .harnesses import schema as schema_mod
 from .sandbox import SESSION_ENV_KEEP, Policy, wrap
 
 
@@ -38,6 +39,8 @@ class LLMResult:
     env: bool = False   # the session's command never started because the sandbox's memory scope could not be made (`sandbox.scope_failed`): the machine's, not the build's
     egress: object = None   # what the egress proxy refused during this session (`egress.Report`); None when the session had no allow-list
     fault: str = ""   # what the API failure was (`classify_fault`): "", "login", "credit", "limit" or "outage"; never set on a success
+    retry_after_s: float | None = None   # optional provider Retry-After / reset delay in seconds
+    raw_text: str = ""   # raw assistant text from non-native-schema harnesses (for single schema-repair turn)
 
     def __post_init__(self) -> None:
         if self.ok:
@@ -338,9 +341,12 @@ def session_argv(cmd: list[str], cwd: Path, policy: Policy | None) -> list[str]:
     return cmd if policy is None else wrap(cmd, cwd=cwd, policy=policy)
 
 
-def session_env(policy: Policy | None) -> dict | None:
+def session_env(policy: Policy | None, *, harness: str = "claude", model: str = "") -> dict | None:
     """None means inherit the orchestrator's environment (no sandbox)."""
-    return None if policy is None else sb.env(policy, dict(os.environ), keep=SESSION_ENV_KEEP)
+    if policy is None:
+        return None
+    keep = SESSION_ENV_KEEP if harness == "claude" and not model else harnesses.env_keep_for(harness, model)
+    return sb.env(policy, dict(os.environ), keep=keep)
 
 
 def root_of(cwd: Path, log_path: Path) -> Path:
@@ -360,25 +366,52 @@ def claude_runner(prompt: str, *, model: str, schema: dict | None, tools: list[s
                   sandbox: Policy | None = None, persist: bool = True,
                   fallback: list[str] | None = None, output_format: str = "json",
                   parse: Callable = None, settings: str | None = None, path_first: Path | None = None,
-                  extra_env: dict[str, str] | None = None) -> LLMResult:
-    """One session. `output_format` and `parse` are for the session self-check only: with them the result of `parse`
-    (given stdout, the exit code, the budget and stderr) is returned instead of an `LLMResult`, apart from a timeout.
-    `path_first`: a directory put first on the PATH of a session that has no sandbox (a stack's toolbox `bin`; with a sandbox the
-    policy's `toolbox_bin` does it). `extra_env`: a stack's `env`, likewise for a session that has no sandbox."""
-    cmd = build_cmd(model=model, effort=effort, schema=schema, tools=tools, allowed=allowed,
-                    budget=budget, isolation=isolation, plugin_dir=plugin_dir, mcp_config=mcp_config, persist=persist,
-                    fallback=fallback, output_format=output_format, settings=settings)
-    env = session_env(sandbox)
-    if env is None and (path_first is not None or extra_env):
+                  extra_env: dict[str, str] | None = None, harness: str = "claude",
+                  cfg: dict | None = None, node: str = "") -> LLMResult:
+    """One session. Defaults to the `claude` harness; when `harness` names another registered adapter
+    (`opencode`, `hermes`, `pi`), delegates command building, prompt schema instructions, output parsing,
+    and up to one schema-repair turn to that adapter. `output_format` and `parse` are for the session
+    self-check and limit probe. `path_first` and `extra_env` apply when there is no sandbox."""
+    adapter = harnesses.get(harness)
+    usage_file: Path | None = None
+    if adapter.name == "hermes":
+        usage_file = log_path.with_name(log_path.stem + "-usage.json")
+    spec = harnesses.SessionSpec(
+        model=model, effort=effort, schema=schema, tools=tools, allowed=allowed,
+        budget=budget, isolation=isolation, plugin_dir=plugin_dir, mcp_config=mcp_config,
+        persist=persist, fallback=fallback, output_format=output_format, settings=settings,
+        node=node, cfg=cfg, usage_file=usage_file,
+    )
+    if adapter.name == "claude":
+        cmd = build_cmd(model=model, effort=effort, schema=schema, tools=tools, allowed=allowed,
+                        budget=budget, isolation=isolation, plugin_dir=plugin_dir, mcp_config=mcp_config, persist=persist,
+                        fallback=fallback, output_format=output_format, settings=settings)
+        run_prompt = prompt
+        adapter_env: dict[str, str] = {}
+        parser = parse or parse_result
+    else:
+        cmd = adapter.build_cmd(spec)
+        run_prompt = adapter.prepare_prompt(prompt, spec)
+        adapter_env = adapter.extra_env(spec)
+        parser = parse or (lambda out, code, b, stderr="": adapter.parse_output(out, code, b, stderr=stderr, spec=spec))
+        if adapter.name == "hermes":
+            cmd = [*cmd, "-z", run_prompt]
+            run_prompt = ""
+
+    env = session_env(sandbox, harness=adapter.name, model=model if adapter.name != "claude" else "")
+    if env is None and (path_first is not None or extra_env or adapter_env):
         env = dict(os.environ)
         if path_first is not None:
             env["PATH"] = ":".join([str(path_first), *(e for e in env.get("PATH", "").split(":") if e and e != str(path_first))])
-        env = {**sb.service_free(env, extra_env), **(extra_env or {})}
+        env = {**sb.service_free(env, extra_env), **(extra_env or {}), **adapter_env}
+    elif env is not None and adapter_env:
+        env = {**env, **adapter_env}
     config = None
     if sandbox:   # a fresh login copy for this session only, outside the home an agent can write; removed again below
         try:
             config = sb.prepare_session_home(sandbox.home, env, policy=sandbox, cwd=cwd,
-                                             valid_for=timeout + sb.LOGIN_MARGIN_S)   # LoginExpiring stops the run
+                                             valid_for=timeout + sb.LOGIN_MARGIN_S,
+                                             require_claude_login=adapter.needs_claude_login)   # LoginExpiring stops the run
         except (ValueError, OSError) as e:   # a home that cannot be prepared fails this session, not the run
             return LLMResult(ok=False, error=safefs.text(e))
         sandbox = dataclasses.replace(sandbox, session_config=config)
@@ -386,9 +419,35 @@ def claude_runner(prompt: str, *, model: str, schema: dict | None, tools: list[s
     try:
         if sandbox and sandbox.egress:   # an allow-list: the session has no network of its own; its proxy runs until it ends, however it ends
             proxy, sandbox, cmd = egress.begin(sandbox, cmd)
-        res = _run(cmd, prompt, cwd=cwd, timeout=timeout, log_path=log_path, sandbox=sandbox, env=env, budget=budget,
-                   parse=parse or parse_result)
+        res = _run(cmd, run_prompt, cwd=cwd, timeout=timeout, log_path=log_path, sandbox=sandbox, env=env, budget=budget,
+                   parse=parser)
+        # Single schema-repair turn for non-native-schema harnesses when the agent finished cleanly but emitted invalid JSON
+        if (isinstance(res, LLMResult) and not res.ok and not adapter.native_schema and schema is not None
+                and res.ran and not res.infra and not res.fault and res.raw_text and parse is None):
+            left = max(budget - res.cost_usd, 0.0)
+            if left >= 0.05:
+                repair_spec = dataclasses.replace(spec, tools=[], allowed=[], budget=left, usage_file=None)
+                repair_cmd = adapter.build_cmd(repair_spec)
+                repair_text = schema_mod.repair_prompt(schema, res.error, res.raw_text)
+                if adapter.name == "hermes":
+                    repair_cmd = [*repair_cmd, "-z", repair_text]
+                    repair_text = ""
+                repair_log = log_path.with_name(log_path.stem + "-repair.json")
+                repair_parser = lambda out, code, b, stderr="": adapter.parse_output(out, code, b, stderr=stderr, spec=repair_spec)  # noqa: E731
+                fixed = _run(repair_cmd, repair_text, cwd=cwd, timeout=min(timeout, 120), log_path=repair_log,
+                             sandbox=sandbox, env=env, budget=left, parse=repair_parser)
+                if isinstance(fixed, LLMResult):
+                    total_cost = min(res.cost_usd + fixed.cost_usd, budget)
+                    if fixed.ok:
+                        res = dataclasses.replace(fixed, cost_usd=total_cost, models=res.models or fixed.models)
+                    else:
+                        res = dataclasses.replace(res, cost_usd=total_cost, error=f"{res.error}; repair turn failed: {fixed.error}")
     finally:
+        if usage_file is not None:
+            try:
+                usage_file.unlink(missing_ok=True)
+            except OSError:
+                pass
         try:   # the proxy's end may fail; the directory that holds the copied login is cleared whatever happens to it
             if proxy is not None:
                 try:

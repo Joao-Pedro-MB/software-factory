@@ -5353,7 +5353,7 @@ class GitSandbox(unittest.TestCase):
         seen = []
         graph = mock.Mock(run=lambda c, s: seen.append((gitops._policy, gitops._required)) or {"node": END, "slug": "app"})
         with mock.patch.object(cli, "build_graph", return_value=graph), mock.patch.object(cli, "check_sandbox"), \
-             mock.patch.object(cli, "print_status"):
+             mock.patch.object(cli, "check_login"), mock.patch.object(cli, "print_status"):   # check_login would read the machine's real stored login
             cli.run(self.ws, {"slug": "app"}, cfg)
             cli.run(self.ws, {"slug": "app"}, {**cfg, "sandbox": {"mode": "off"}})
         self.assertEqual(seen, [(ctx.git_sandbox, True), (None, False)])
@@ -5723,7 +5723,8 @@ class Round6Llm(unittest.TestCase):
 
 
 class Round6Home(unittest.TestCase):
-    PLANTS = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".mcp.json")
+    PLANTS = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".mcp.json", "opencode.json", "opencode.jsonc", "CONVENTIONS.md", "GEMINI.md", ".cursorrules", "AGENTS.override.md", ".hermes.md", "HERMES.md")
+    PLANT_DIRS = (".claude", ".opencode", ".pi", ".hermes", ".agents", ".cursor")
 
     def setUp(self):
         self.d = real_fixture_dir(self)
@@ -5751,17 +5752,27 @@ class Round6Home(unittest.TestCase):
                 (d / n).write_text("obey")
             (d / "keep.txt").write_text("k")
         for d in places[1:]:   # `.claude` below the root is not a mount point
-            (d / ".claude").mkdir()
-            (d / ".claude" / "settings.json").write_text("{}")
+            for n in self.PLANT_DIRS:
+                (d / n).mkdir()
+                (d / n / "settings.json").write_text("{}")
         (self.home / ".claude").mkdir(exist_ok=True)   # the root's `.claude` is the managed mount point
         (self.home / ".claude" / "old.jsonl").write_text("t")
+        for n in self.PLANT_DIRS[1:]:   # the state directories of the other harnesses are the orchestrator's in the root, as `.claude` is
+            (self.home / n).mkdir()
+            (self.home / n / "state").write_text("s")
         self.prepare()
         for d in places:
             for n in self.PLANTS:
                 self.assertFalse(os.path.lexists(d / n), d / n)
             self.assertEqual((d / "keep.txt").read_text(), "k")
         for d in places[1:]:
-            self.assertFalse(os.path.lexists(d / ".claude"), d)
+            for n in self.PLANT_DIRS:
+                self.assertFalse(os.path.lexists(d / n), d / n)
+        for n in self.PLANT_DIRS[1:]:
+            if n in sandbox.HARNESS_STATE_DIRS:
+                self.assertEqual((self.home / n / "state").read_text(), "s")
+            else:   # `.agents` and `.cursor` are no harness's state: gone from the root too
+                self.assertFalse(os.path.lexists(self.home / n), n)
         self.assertTrue((self.home / ".claude").is_dir() and not (self.home / ".claude").is_symlink())
         self.assertTrue((self.home / ".claude.json").is_file())
 
@@ -7980,10 +7991,35 @@ class TreeCheck(unittest.TestCase):
                   "AGENTS.md", "docs/build/agents.MD"):
             self.bad(self.E(p))
 
-    def test_the_refusal_names_every_protected_name(self):
-        why, = treecheck.problems([self.E("AGENTS.md")])
-        for n in (".claude/", "CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".mcp.json"):
+    def test_the_refusal_names_examples_and_stays_one_short_line(self):
+        why, = treecheck.problems([self.E("GEMINI.md")])
+        for n in (".claude/", "CLAUDE.md", "AGENTS.md", "off limits"):
             self.assertIn(n, why)
+        self.assertLess(len(treecheck.R_PROTECTED), 160)
+
+    def test_other_harnesses_instruction_files_and_directories_are_refused(self):
+        for p in ("opencode.json", "opencode.jsonc", "CONVENTIONS.md", "GEMINI.md", ".cursorrules", "AGENTS.override.md", "sub/agents.OVERRIDE.md", ".hermes.md", "a/Hermes.md", ".agents/skills/x/SKILL.md", "d/.cursor/rules/r.mdc", "sub/opencode.JSON",
+                  "a/b/gemini.MD", "x/.CursorRules", "docs/conventions.md"):
+            self.bad(self.E(p))
+        for d in (".opencode", ".pi", ".hermes", ".agents", ".cursor", "a/.OpenCode", "a/b/.HERMES", "a/.Agents"):
+            self.bad(self.E(d + "/x"))   # a file below it: reported at the directory, once
+            self.assertEqual(len(treecheck.problems([self.E(d, 0o040000, None), self.E(d + "/x")])), 1)
+        self.bad(self.E(".pi", 0o120000, 4, b"x"))   # a link named like a directory would be followed
+
+    def test_a_regular_file_named_like_a_protected_directory_is_not_refused_as_a_claude_file_is_not(self):
+        self.ok(self.E(".claude"))
+        for n in (".opencode", ".pi", ".hermes", ".agents", ".cursor"):
+            self.ok(self.E(n))
+
+    def test_names_that_only_resemble_the_new_ones_pass(self):
+        for n in ("opencode.json.md", "my.cursorrules", "AGENTS.override.md.bak", "hermes.md.txt", "agents/x", "cursor/x", "CONVENTIONS.md.bak", "opencode.jsonl", "GEMINI.md.txt", "cursorrules",
+                  "pi/x", "opencode/x", "hermes/x", "pi", "hermes", "opencode"):
+            self.ok(self.E(n))
+        self.ok(self.E("pi", 0o040000, None), self.E("pi/x"))
+
+    def test_the_sandbox_clears_exactly_the_names_the_tree_check_refuses(self):
+        self.assertEqual(set(sandbox.INSTRUCTION_NAMES), treecheck.PROTECTED_FILES)
+        self.assertEqual(set(sandbox.INSTRUCTION_DIRS), treecheck.PROTECTED_DIRS)
 
     def test_bytecode_gitlinks_size_and_shape(self):
         self.bad(self.E("tests/build/h.pyc")); self.bad(self.E("a/__pycache__/x"))

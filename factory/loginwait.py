@@ -45,9 +45,12 @@ def offset_s() -> int:
 
 
 def renew_model(cfg: dict) -> str:
-    """The cheapest (`models.weight`) of the models the configuration names, the default when it names none the factory can price."""
-    named = [m for m in (cfg.get("models") or {}).values() if isinstance(m, str) and models.weight(m) is not None]
-    return min(named, key=models.weight) if named else DEFAULT_MODEL
+    """The cheapest (`models.weight`) of the Claude models the configuration names, the default when it names none the factory can price. The call renews the
+    stored Claude login and goes to the `claude` CLI, so only a Claude model is asked (a model of another provider could not run on that login), and under the name
+    the CLI takes: `anthropic/<name>` is passed on as `<name>`."""
+    named = [m for m in (cfg.get("models") or {}).values() if isinstance(m, str) and models.tier(m) is not None and models.weight(m, cfg) is not None]
+    best = min(named, key=lambda m: models.weight(m, cfg)) if named else DEFAULT_MODEL
+    return best.strip()[len("anthropic/"):] if best.strip().lower().startswith("anthropic/") else best
 
 
 def enabled(cfg: dict) -> bool:

@@ -69,7 +69,7 @@ class Offending(unittest.TestCase):
         want = [f"{why}: {treecheck._clip(path)}" for path, why in treecheck.offending(es)]
         self.assertEqual(treecheck.problems(es), want)
         self.assertEqual(treecheck.problems(es)[0],
-                         "protected path (.claude/, CLAUDE.md, CLAUDE.local.md, AGENTS.md and .mcp.json are off limits): AGENTS.md")
+                         f"{treecheck.R_PROTECTED}: AGENTS.md")
         self.assertEqual(treecheck.problems([entry("sub", G)]), ["a submodule or nested repository (gitlink): sub"])
         self.assertEqual(treecheck.problems([entry("l", L, 4, "../x")]), ["link that is absolute, too long or leaves the tree: l"])
 
@@ -106,6 +106,13 @@ class SetAside(unittest.TestCase):
               entry("out", L, 6, "../../x"), entry("in", L, 6, "app.py")]
         remove, move, refuse = self.plan(es)
         self.assertEqual(sorted(remove), [".claude", ".mcp.json", "CLAUDE.md", "out", "p/__pycache__", "q/y.pyc", "sub/AGENTS.md"])
+        self.assertEqual((move, refuse), ([], []))
+
+    def test_the_instruction_files_of_other_harnesses_are_set_aside_like_claude_md(self):
+        """An existing project may hold `GEMINI.md` or `.cursorrules`: intake takes them out of the work tree (they come back on the clean branch), never refuses the run."""
+        names = ["GEMINI.md", "sub/CONVENTIONS.md", "opencode.json", "x/opencode.jsonc", ".cursorrules", ".opencode/a.json", ".pi/s", "d/.hermes/c", "AGENTS.override.md", "HERMES.md", ".agents/skills/s/SKILL.md", ".cursor/rules/r.mdc"]
+        remove, move, refuse = self.plan([*listing(*names, "app.py"), entry("GEMINI.md.bak")])
+        self.assertEqual(sorted(remove), sorted(["GEMINI.md", "sub/CONVENTIONS.md", "opencode.json", "x/opencode.jsonc", ".cursorrules", ".opencode", ".pi", "d/.hermes", "AGENTS.override.md", "HERMES.md", ".agents", ".cursor"]))
         self.assertEqual((move, refuse), ([], []))
 
     def test_what_is_under_a_removed_path_is_only_removed(self):

@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping
 
-from . import egress, safefs
+from . import egress, safefs, treecheck
 from .graph import MachineStopped, NodeError
 from .safefs import MAX_READ, covers as _covers
 
@@ -818,8 +818,11 @@ def clear_mount_parents(home: Path, policy: Policy, cwd: Path | None) -> None:
                 break
 
 
-# Sources Claude Code loads from a directory and its ancestors (`AGENTS.md` when it finds no `CLAUDE.md`).
-INSTRUCTION_NAMES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".mcp.json")
+# Sources a coding-agent CLI loads from a directory and its ancestors (Claude Code reads `AGENTS.md` when it finds no
+# `CLAUDE.md`): the names the tree check refuses, so that what a build may not leave is also what a session may not inherit.
+INSTRUCTION_NAMES = treecheck.PROTECTED_FILE_NAMES
+INSTRUCTION_DIRS = treecheck.PROTECTED_DIR_NAMES
+HARNESS_STATE_DIRS = (".claude", ".opencode", ".pi", ".hermes")   # in the root of a session's home these are where a harness keeps its own state: the orchestrator's to manage, never removed there
 
 
 def clear_instruction_files(home: Path, cwd: Path | None) -> None:
@@ -827,7 +830,9 @@ def clear_instruction_files(home: Path, cwd: Path | None) -> None:
     (which is a directory of the private home too); the next session, which may be a less confined one, must not
     inherit them. Removed, each by its own name and never through a link, from the home's root and from every
     ancestor of the workspace as it appears inside the home. The root's `.claude` is the mount point the
-    orchestrator manages (what is in it is hidden by the bind); a `.claude` in an ancestor is removed."""
+    orchestrator manages (what is in it is hidden by the bind), and the root's `.opencode`, `.pi` and `.hermes` are the
+    state directories the orchestrator will manage the same way for those harnesses (`HARNESS_STATE_DIRS`), so none of those is
+    removed from the root; one in an ancestor is removed, and `.agents` and `.cursor`, which are no harness's state, are removed from the root too."""
     places: list[Path] = [Path()]
     if cwd is not None:
         for base in (Path.home().resolve(), Path.home()):
@@ -836,7 +841,7 @@ def clear_instruction_files(home: Path, cwd: Path | None) -> None:
                 places += [Path(*parts[:i]) for i in range(1, len(parts))]
                 break
     for place in places:
-        for name in (*INSTRUCTION_NAMES, *(() if place == Path() else (".claude",))):
+        for name in (*INSTRUCTION_NAMES, *(d for d in INSTRUCTION_DIRS if place != Path() or d not in HARNESS_STATE_DIRS)):
             safefs.remove(home, place / name)
 
 
@@ -869,17 +874,15 @@ def require_login(env: dict, real: Path | None = None, *, valid_for: float,
 
 def prepare_session_home(home: Path, env: dict, real: Path | None = None, *,
                          policy: Policy | None = None, cwd: Path | None = None, valid_for: float = 0.0,
-                         now: Callable[[], float] | None = None) -> Path:
+                         now: Callable[[], float] | None = None, require_claude_login: bool = True) -> Path:
     """A fresh per-session config directory the orchestrator owns, next to the private home (`<home.parent>`):
     `.claude/` holding a copy of only the `claudeAiOauth` login (never `mcpOAuth` or anything else) from `real`
-    unless the environment carries a token, and an empty `claude.json`. `wrap` binds them over the home's
-    `.claude` and `.claude.json`; they are removed by their own path afterwards (`clear_session_home`).
-    The private home itself only gets its mount points made real, and with `policy` the parents of its other
-    mount points made real directories again. Returns the config directory. With no token in the environment and a
-    stored login that expires within `valid_for` seconds (or has), `LoginExpiring` is raised before anything is
-    made: such a session would refresh the copy and lose the rotated token. `real` defaults to `REAL_CREDENTIALS`."""
+    unless the environment carries a token or `require_claude_login` is False (non-Claude harness), and an empty
+    `claude.json`. `wrap` binds them over the home's `.claude` and `.claude.json`; they are removed by their own
+    path afterwards (`clear_session_home`)."""
     real = REAL_CREDENTIALS if real is None else real
-    require_login(env, real, valid_for=valid_for, now=now)
+    if require_claude_login:
+        require_login(env, real, valid_for=valid_for, now=now)
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
     for name, _ in safefs.listdir(home.parent):   # a crashed run's leftovers (they hold a login copy)
         if name.startswith(CONFIG_PREFIX):
@@ -888,7 +891,7 @@ def prepare_session_home(home: Path, env: dict, real: Path | None = None, *,
         clear_mount_parents(home, policy, cwd)
     clear_instruction_files(home, cwd)
     _ensure_mount_points(home)
-    if any(k in env for k in SESSION_ENV_KEEP):
+    if not require_claude_login or any(k in env for k in SESSION_ENV_KEEP):
         creds = None
     else:
         creds = (read_login(real) or {}).get("claudeAiOauth")

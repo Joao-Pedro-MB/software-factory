@@ -251,11 +251,10 @@ def _warn_login(ctx, wait_s: float) -> None:
         ctx.log(f"  warning: {problem} (the wait is {round(wait_s / 60)} minutes)")
 
 
-def wait_out(ctx, state: dict, node: str, *, fresh: bool, model: str = "") -> tuple[str, str]:
+def wait_out(ctx, state: dict, node: str, *, fresh: bool, model: str = "", retry_after_s: float | None = None) -> tuple[str, str]:
     """Plan and sit out the wait for a usage limit. `fresh`: a session just ended in the limit; not fresh: the run was resumed with a wait
-    in the state. Returns (what to do, message): "retry" (run the node again, it is the test), "outage" (the probe says the limit is over: the
-    failure is an ordinary outage, to be counted), "stop" (the run stops as the machine's failure, the message says why) or "budget" (no budget
-    for a session after a wait). Raises only KeyboardInterrupt, from a pause, after the state says what is being waited for."""
+    in the state. `retry_after_s`: an explicit Retry-After / reset delay reported by a non-Claude provider (429 header or error payload).
+    Returns (what to do, message): "retry", "outage", "stop", or "budget"."""
     clock = getattr(ctx, "clock", None) or time.time
     bound = ctx.cfg.get("usage_limit_wait_s", DEFAULT_WAIT_S)
     bound = bound if isinstance(bound, (int, float)) and not isinstance(bound, bool) and 0 <= bound <= MAX_WAIT_S else DEFAULT_WAIT_S
@@ -281,11 +280,16 @@ def wait_out(ctx, state: dict, node: str, *, fresh: bool, model: str = "") -> tu
         return "retry", ""
     if bound <= 0:
         return "stop", "the API reports a usage limit, and usage_limit_wait_s is 0 (it is not waited out)"
-    # one probe per failure; after a pause the node itself is the test (a probe that says nothing must not keep the run from trying)
-    answer, _ = _ask(ctx, state, lw)
-    if answer.status == "allowed":
-        return "outage", ""
     now = clock()
+    ra = _number(retry_after_s)
+    if ra is not None and 0 < ra <= MAX_AHEAD_S:
+        answer = Probe("rejected", now + ra, 0.0)
+    else:
+        # one probe per failure; after a pause the node itself is the test (a probe that says nothing must not keep the run from trying)
+        answer, _ = _ask(ctx, state, lw)
+        if answer.status == "allowed":
+            return "outage", ""
+        now = clock()
     reset = sane_reset(answer.resets_at, now) if answer.status == "rejected" else None
     if reset is not None:
         wait, kind = max(reset + RESET_MARGIN_S - now, RESET_MARGIN_S), "reset"

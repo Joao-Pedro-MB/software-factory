@@ -22,10 +22,11 @@ from functools import cached_property
 from pathlib import Path
 from typing import Callable
 
-from . import __version__, arbitration, bench, benchreport, change, egress, experiments, export, gates, gitops, holdout, inhibit, lessons, limits, loginwait, proposals, retro, revision, safefs, sandbox, selfcheck, sessionproof, stackcheck, stacks, stats, timings, toolbox
+from . import __version__, arbitration, bench, benchreport, change, egress, experiments, export, gates, gitops, harnesses, holdout, inhibit, lessons, limits, loginwait, parallel_issues, proposals, retro, revision, safefs, sandbox, selfcheck, sessionproof, stackcheck, stacks, stats, timings, toolbox, watch
 from .graph import END, FAILED, STOPPED, NodeError, RunStopped, reopen
 from . import llm
-from . import models as modelnames, revise, services, tickets
+from . import escalation, revise, services, tickets
+from . import models as modelnames
 from .llm import ISOLATION_FLAGS, claude_runner
 from .nodes import (ESCALATION_NODES, JUDGES, MAX_ESCALATION_STEPS, GateRefused, build_graph, limit_probe, cli_version, cli_version_change, commit_operator_edit, fenced, line,
                     release_age_days, release_env_of, require_unchanged, run_stack, slugify, tools_problem)
@@ -372,12 +373,23 @@ def load_config(profile: str | None = None, path: Path | None = None) -> dict:
     if isinstance(wait, bool) or not isinstance(wait, int) or not 0 <= wait <= limits.MAX_WAIT_S:
         sys.exit(f"usage_limit_wait_s must be a whole number of seconds from 0 (a usage limit stops the run at once) to {limits.MAX_WAIT_S} (got {wait!r})")
     cfg.setdefault("effort", {"default": None})
+    if (sep := cfg.setdefault("judge_separation", "auto")) not in escalation.SEPARATION:
+        sys.exit(f"judge_separation must be one of: {', '.join(escalation.SEPARATION)} (got {sep!r})")
+    if problem := modelnames.check_config(cfg):
+        sys.exit(problem)
+    if problem := harnesses.check_config(cfg):
+        sys.exit(problem)
+    if problem := parallel_issues.check_config(cfg):
+        sys.exit(problem)
+    cfg["judge_separation_rule"] = escalation.separation_rule(cfg)   # from the models the operator named (before the default of `holdout_support` is chosen), once: run-time code reads it
     arbitration.fill_support(cfg)   # the node of the reading of the PRD: its model, effort, budget and timeout, when the file lacks them
     for node, rel in cfg.setdefault("mcp", {}).items():
         if not (ROOT / rel).is_file():
             sys.exit(f"[mcp] {node}: config file {rel} does not exist")
     check_fallbacks(cfg)
     check_escalation(cfg)
+    if problem := escalation.separation_problem(cfg):
+        sys.exit(problem)
     if problem := gates.check_config(cfg.setdefault("gates", {})):
         sys.exit(problem)
     if problem := retro.check_config(cfg.setdefault("retro", {})):
@@ -397,7 +409,7 @@ def load_config(profile: str | None = None, path: Path | None = None) -> dict:
     return cfg
 
 
-UNKNOWN_MODEL = "a family alias (opus, sonnet, haiku) or an id such as claude-sonnet-5-5, with an optional date or [1m]"
+UNKNOWN_MODEL = modelnames.UNKNOWN_HELP   # a Claude alias or id, or `provider/model`
 
 
 def check_fallbacks(cfg: dict) -> None:
@@ -535,8 +547,10 @@ def check_login(ctx: Ctx, state: dict) -> None:
     inhibitor (`run`), with the run's state: a login about to lapse is waited out and renewed (`loginwait.settle`) with the wait timed, the
     renewal charged and the lock held, so a second command for the same run is refused at once and the machine stays awake. Exits with the
     refusal when the login stays short (or `login_wait` is off)."""
-    if ctx.cfg.get("sandbox", {}).get("mode", "off") != "bwrap" or any(k in os.environ for k in sandbox.SESSION_ENV_KEEP):
-        return   # no login copy, or sessions use a token
+    if (ctx.cfg.get("sandbox", {}).get("mode", "off") != "bwrap"
+            or not harnesses.any_uses_claude(ctx.cfg)
+            or any(k in os.environ for k in sandbox.SESSION_ENV_KEEP)):
+        return   # no login copy, no Claude harness, or sessions use a token
     limit = max([*ctx.cfg.get("timeouts_s", {}).values(), 0]) + sandbox.LOGIN_MARGIN_S
     if not (problem := sandbox.login_problem(within=limit)):
         return
@@ -1421,6 +1435,12 @@ def build_parser() -> argparse.ArgumentParser:
     sg.add_argument("--yes", action="store_true", help="with --all: do not ask")
     s = sub.add_parser("status", help="show a run's state")
     s.add_argument("target")
+    w = sub.add_parser("watch", help="supervise a directory of task specs unattended (runs services.gc on startup and failure)")
+    w.add_argument("queue_dir", help="directory containing .md/.txt idea spec files")
+    w.add_argument("--poll", type=float, default=10.0, help="seconds between directory scans (default 10)")
+    w.add_argument("--once", action="store_true", help="process currently pending specs once and exit")
+    w.add_argument("--profile", default=None, help="config profile to load")
+    w.add_argument("--budget", type=float, default=None, help="override total_budget_usd for each queued run")
     return ap
 
 
@@ -1522,6 +1542,23 @@ def _main(argv: list[str] | None = None) -> int:
             print(w, file=sys.stderr)
         print(stats.csv_text(rows) if a.csv else stats.table_text(rows), end="" if a.csv else "\n")
         return 0
+
+    if a.cmd == "watch":
+        cfg = load_config(a.profile)
+        if a.budget:
+            cfg["total_budget_usd"] = a.budget
+
+        def _run_spec(spec_path: Path) -> bool:
+            idea = spec_path.read_text(encoding="utf-8").strip()
+            slug = slugify(spec_path.stem or idea, 30)
+            ws_dir = Path(cfg["builds_dir"]).expanduser() / slug
+            ws_dir.mkdir(parents=True, exist_ok=True)
+            st = {"slug": slug, "idea": idea, "profile": a.profile, "cost_usd": 0.0, "budget_usd": cfg["total_budget_usd"]}
+            return run(ws_dir.resolve(), st, dict(cfg)) == 0
+
+        summary = watch.watch_queue(Path(a.queue_dir), _run_spec, poll_s=a.poll, once=a.once, gc_fn=lambda: start_gc(cfg))
+        print(f"watch: {len(summary.processed)} processed, {len(summary.succeeded)} succeeded, {len(summary.failed)} failed (gc runs: {summary.gc_runs})")
+        return 0 if not summary.failed else 1
 
     if a.cmd == "stacks" and a.stacks_cmd == "prove-session":
         return sessionproof.prove(load_config("cheap"), a.name, a.node, workdir=a.workdir, keep=a.keep, mode=a.mode)

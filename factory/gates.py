@@ -58,8 +58,13 @@ def check_config(table: object) -> str | None:
             if problem := check_notify(mode):
                 return problem
             continue
+        if name == "notify_webhook":
+            from . import webhook
+            if problem := webhook.validate_url(mode):
+                return f"[gates] notify_webhook: {problem}"
+            continue
         if name not in GATES:
-            return f"[gates] {str(name)[:40]!r}: not a gate (have: {', '.join(GATES)}, notify_cmd)"
+            return f"[gates] {str(name)[:40]!r}: not a gate (have: {', '.join(GATES)}, notify_cmd, notify_webhook)"
         if mode not in GATES[name]["modes"]:
             return f"[gates] {name}: must be one of {', '.join(GATES[name]['modes'])}"
     return None
@@ -83,11 +88,19 @@ def notify(ctx, event: str, state: dict) -> None:
     passed. It can fail in every way and the run does not notice: the outcome, the exit code and the state are untouched, and
     all that is left is a warning line in the run log and a `notify` event."""
     table = ctx.cfg.get("gates")
-    argv = table.get("notify_cmd") if isinstance(table, dict) else None
-    if argv is None or check_notify(argv):
-        return
     slug = state.get("slug")
     if event not in NOTIFY_EVENTS or not isinstance(slug, str) or not NOTIFY_SLUG.match(slug):
+        return
+    if isinstance(table, dict) and isinstance(hook_url := table.get("notify_webhook"), str) and hook_url:
+        from . import webhook
+        wh = webhook.send_webhook(hook_url, event, {"slug": slug, "node": state.get("node", ""), "cost_usd": round(float(state.get("cost_usd", 0.0)), 4)})
+        try:
+            if not wh.ok:
+                ctx.log(f"warning: notify_webhook did not complete for {event} ({wh.error}); the run is not affected")
+        except Exception:
+            pass
+    argv = table.get("notify_cmd") if isinstance(table, dict) else None
+    if argv is None or check_notify(argv):
         return
     reason = None
     try:

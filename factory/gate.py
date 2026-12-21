@@ -39,7 +39,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, NamedTuple, Sequence
 
-from . import gitops, mutate, procio, safefs, services, stacks, treecheck
+from . import gitops, kotlin_mutation, mutate, pbt, procio, safefs, services, stacks, treecheck
 from . import sandbox as sb
 from .sandbox import Policy, wrap
 
@@ -944,6 +944,13 @@ def run_mutation(directory: Path, *, stack: stacks.Stack, sources: Mapping[str, 
             if available == 0:
                 return _with_warning(mutation_verdict([], 0, floor, m.paths), tool_failed)
         limit = min(timeout, max(MUTANT_FLOOR_S, int(LIMIT_FACTOR * baseline_s) + 1))
+        kotlin_tests: list[tuple[str, str]] = []
+        if m.language == "kotlin" and "gradle" in m.cmd.lower():
+            for tp in sorted(directory.rglob("*Test*.kt"))[:200]:
+                try:
+                    kotlin_tests.append((str(tp.relative_to(directory)), tp.read_text(encoding="utf-8", errors="replace")))
+                except OSError:
+                    pass
         drawing_from = time.monotonic()   # the budget is for the changed runs: the run on the code as it is is the same for every suite
         for site in ordered:
             if counted >= m.max or runs >= DRAW_FACTOR * m.max:
@@ -956,7 +963,12 @@ def run_mutation(directory: Path, *, stack: stacks.Stack, sources: Mapping[str, 
                 outcomes.append((site, "invalid"))   # nothing is run: the scanner made text that is not Python
                 continue
             runs += 1
-            code, out = _run_mutant(directory, site.path, mutated, sources[site.path], m.cmd, limit, run_sandbox, scratch, path_first, run_env, **_hook(before))
+            run_m_cmd = m.cmd
+            if kotlin_tests:
+                filters = kotlin_mutation.related_test_filters(site.path, sources[site.path], kotlin_tests)
+                if filters:
+                    run_m_cmd = kotlin_mutation.scoped_gradle_cmd(m.cmd, filters)
+            code, out = _run_mutant(directory, site.path, mutated, sources[site.path], run_m_cmd, limit, run_sandbox, scratch, path_first, run_env, **_hook(before))
             if code == 124 and out.rstrip().endswith(f"timed out after {limit}s"):
                 outcome = "noticed" if limit < timeout else "unjudged"
             else:
@@ -971,6 +983,20 @@ def run_mutation(directory: Path, *, stack: stacks.Stack, sources: Mapping[str, 
     draws_out = runs >= DRAW_FACTOR * m.max and not stopped and not budget_hit and MIN_COUNTED <= counted < least   # the draws ended before `least` changes compiled
     return _with_warning(mutation_verdict(outcomes, available, floor, m.paths, time.monotonic() - started, stopped=stopped, budget_hit=budget_hit,
                                           cap=cap, draws_out=draws_out), tool_failed)
+
+
+def check_pbt_gate(directory: Path, language: str) -> pbt.PbtReport:
+    """Opt-in property-based testing gate over test files in `directory`."""
+    globs = {"python": "*test*.py", "go": "*_test.go", "kotlin": "*Test*.kt"}.get((language or "").lower(), "")
+    blobs: dict[str, str] = {}
+    if globs:
+        for tp in sorted(directory.rglob(globs))[:200]:
+            if tp.is_file():
+                try:
+                    blobs[str(tp.relative_to(directory))] = tp.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    pass
+    return pbt.detect_pbt(blobs, language)
 
 
 def _with_warning(result: MutationResult, warnings: list[str]) -> MutationResult:

@@ -331,9 +331,13 @@ SUPPORT_EFFORT = "low"
 def support_settings(cfg: dict) -> dict:
     """What the session of the reading of the PRD (`holdout_support`) runs with: the configuration's own value for the node, else the default for a
     configuration that lacks it (the cheapest model: the one that prunes issues, else the one that ships, else the default; a small budget, a short timeout, low
-    effort). A pure read: `load_config` writes these defaults into the configuration, and a configuration built without it is read through here."""
+    effort). A pure read: `load_config` writes these defaults into the configuration, and a configuration built without it is read through here. When the configuration
+    names a model of another provider than Claude, the default is not that one (which may be a Claude model the operator never chose): it is the cheapest configured model that the rule of
+    `judge_separation` allows against `implement` (`escalation.support_default`), when there is one."""
+    from . import escalation   # escalation imports this module
     models = cfg.get("models") or {}
-    return {"model": models.get("holdout_support", models.get("issue_prune") or models.get("ship") or models.get("default", "")),
+    default = escalation.support_default(cfg) if "holdout_support" not in models else None
+    return {"model": models.get("holdout_support", default or models.get("issue_prune") or models.get("ship") or models.get("default", "")),
             "budget": (cfg.get("node_budget_usd") or {}).get("holdout_support", SUPPORT_BUDGET_USD),
             "timeout": (cfg.get("timeouts_s") or {}).get("holdout_support", SUPPORT_TIMEOUT_S),
             "effort": (cfg.get("effort") or {}).get("holdout_support", SUPPORT_EFFORT)}

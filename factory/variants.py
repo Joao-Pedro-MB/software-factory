@@ -42,18 +42,19 @@ import re
 import tomllib
 from pathlib import Path
 
-from . import experiments, safefs, sandbox, stacks
+from . import escalation, experiments, harnesses, safefs, sandbox, stacks
 from .sandbox import ROOT
 
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,29}")   # no dot: a slug is `bench.<sweep>.<idea>.<variant>.t<k>`
 BASE = "base"
 MAX_FILE = 64 * 1024
 MAX_FILES, MAX_BYTES = 2000, 16 << 20
-TABLES = {"models": str, "effort": str, "fallback_models": list, "node_budget_usd": float, "timeouts_s": int}
+TABLES = {"models": str, "effort": str, "fallback_models": list, "node_budget_usd": float, "timeouts_s": int,
+          "harnesses": str, "max_completion_tokens": int, "max_turns": int}
 COUNTS = ("max_node_retries", "max_infra_retries", "infra_backoff_s", "max_plan_revisions", "max_issues",
           "max_attempts_per_issue", "max_implement_runs", "max_review_rounds", "max_prd_amendments", "test_timeout_s")
 DIRS = ("prompts_dir", "plugin_dir")
-KEYS = (*TABLES, *COUNTS, "use_plugin", "budget_stop", "session_isolation", "experiments", *DIRS)
+KEYS = (*TABLES, *COUNTS, "use_plugin", "budget_stop", "harness", "session_isolation", "experiments", *DIRS)
 PROTECTED = {
     "sandbox": "the sandbox is G1, G3 and G5",
     "holdout_dir": "the holdout store is secret from builds (G4)",
@@ -81,6 +82,9 @@ PROTECTED = {
     "prevent_sleep": "whether this machine may sleep under a run is the owner's and the machine's: it is no part of what a variant compares",
     "infra_wait_s": "how long a dead network is waited out is the owner's choice and the machine's, not something a variant compares (a wait is hours)",
     "login_wait": "whether a run waits out the lapse of the stored login is about this machine's login, not about what is built",
+    "judge_separation": "who may judge whom is the owner's rule, not something a variant compares (the rule is worked out again from the variant's own models and held for it)",
+    "model_weights": "the prices the budget guard and the ceilings go by are the owner's: a variant may not change what a model costs",
+    "model_prices": "the prices the budget guard and the ceilings go by are the owner's: a variant may not change what a model costs",
     "usage_limit_wait_s": "how long the owner's account is waited for is the owner's choice and the machine's, not something a variant compares (its numbers go to 10000, a wait is hours)",
 }
 
@@ -205,6 +209,10 @@ def load(cfg: dict, name: str) -> dict:
         if raw["budget_stop"] not in ("first", "whole"):
             raise VariantError(f"variant {name}: budget_stop must be \"first\" or \"whole\"")
         overlay["budget_stop"] = raw["budget_stop"]
+    if "harness" in raw:
+        if not harnesses.known(raw["harness"]):
+            raise VariantError(f"variant {name}: unknown harness {raw['harness']!r} (have: {', '.join(harnesses.HARNESSES)})")
+        overlay["harness"] = raw["harness"]
     if "session_isolation" in raw:
         if raw["session_isolation"] not in ("project", "bare"):
             raise VariantError(f"variant {name}: session_isolation must be \"project\" or \"bare\"")
@@ -218,13 +226,21 @@ def load(cfg: dict, name: str) -> dict:
         if key in raw:
             overlay[key], trees[key] = _resolve_dir(name, key, raw[key], cfg)
     merged = apply(cfg, {"name": name, "overlay": overlay})
-    from .cli import check_fallbacks   # cli imports bench, which imports this module
+    if problem := harnesses.check_config(merged):
+        raise VariantError(f"variant {name}: {problem}")
+    from .cli import check_escalation, check_fallbacks   # cli imports bench, which imports this module
     try:
         check_fallbacks(merged)
+        check_escalation(merged)   # the variant's models against the configuration's own `[escalation]` list (a variant cannot set the list): a judge may not be a step of it
     except SystemExit as e:
         raise VariantError(f"variant {name}: {e.code}") from None
-    return {"name": name, "overlay": overlay,
-            "print": hashlib.sha256(json.dumps([overlay, trees], sort_keys=True).encode()).hexdigest()}
+    rule = escalation.separation_rule(merged)   # the variant's own models may name other lineages than the configuration's: the rule is worked out again, and held for the variant
+    if problem := escalation.separation_problem({**merged, "judge_separation_rule": rule}):
+        raise VariantError(f"variant {name}: {problem}")
+    print_of = hashlib.sha256(json.dumps([overlay, trees], sort_keys=True).encode()).hexdigest()   # of what the variant file says: the rule is worked out from it, so it adds nothing (and a sweep started before it existed still resumes)
+    if rule != cfg.get("judge_separation_rule", "model"):   # only when the variant changes it, so the overlay of a variant that does not is what it always was
+        overlay["judge_separation_rule"] = rule
+    return {"name": name, "overlay": overlay, "print": print_of}
 
 
 def apply(cfg: dict, variant: dict | None) -> dict:

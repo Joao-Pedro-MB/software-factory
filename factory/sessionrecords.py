@@ -11,12 +11,14 @@ class AgentFailed(NodeError):
     """A session ended without a usable result. `ran` is true only when a trustworthy result came back (the session
     really ran and its own output was the problem); false when it never started or ended in a way nobody can trust."""
 
-    def __init__(self, message: str, ran: bool, transient: bool = False, fault: str = "", model: str = ""):
+    def __init__(self, message: str, ran: bool, transient: bool = False, fault: str = "", model: str = "",
+                 retry_after_s: float | None = None):
         super().__init__(message)
         self.ran = ran
         self.transient = transient   # an outage, not a verdict on the work: the graph waits and counts it apart
         self.model = model if isinstance(model, str) else ""   # the model the failed session asked for: a usage limit can be that model's alone
         self.fault = fault if fault in llm_mod.FAULTS else ""   # what the API failure was (`llm.classify_fault`); "limit" is waited out (`limits`)
+        self.retry_after_s = retry_after_s
 
 
 class SessionFault(MachineStopped):

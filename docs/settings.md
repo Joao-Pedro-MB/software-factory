@@ -146,6 +146,27 @@ The settings in `config.toml` and how to tune the prompts.
   named, even when `default` is set, and a judge's list may not contain the model of the work it judges (`plan_review`
   judges `prd`; `amend_judge` judges `amend`; `holdout` and `review` judge `implement`): such a config is refused at load. When a session's result
   shows a model other than the one asked for, the run log says so (`answered by X, asked for Y`).
+- **Model names and who may judge whom.** A model is a Claude name as above, or `provider/model` (`deepseek/deepseek-chat`, `deepseek/deepseek-reasoner`, `moonshot/kimi-k2`, `zhipu/glm-4.7`, `zai/glm-5`,
+  `openrouter/anthropic/claude-sonnet-5.5`; the provider is lower case letters, digits, `.`, `_` and `-`, the rest may hold more `/`, with no space, printable, at most 100 characters in all). The provider is always named: a
+  bare `deepseek-chat` or `gpt-5` is refused at load. Everything after the model's name is part of the spec (`#variant`, `:high`, `:free`), which is compared as written, lower-cased. `anthropic/<a Claude name>` is that Claude model
+  (`sonnet` and `anthropic/claude-sonnet-5-5` are one model); `openrouter/anthropic/claude-...` is another route and is *not* the same model as the native one (it is of the same lineage, below). The factory does nothing with a
+  spec but compare and price it; how a session runs on it is for the harness (`factory/models.py`).
+  - **Lineage.** Each model has a family: who trained it. `claude` for every Claude model on any route; `deepseek`, `kimi` (names starting `kimi` or `moonshot`), `glm`, `gpt` (`gpt`, `o1`, `o3`, `o4`), `gemini`, `qwen`, `grok`, `mistral` (also `codestral`,
+    `devstral`), `llama` and `minimax` by the start of the model's own name (the last path segment), else the vendor segment of the route when it is a known one (`openrouter/z-ai/...`), else the leading letters of that name.
+  - **`judge_separation`** (top level; `auto`, `model` or `family`; a profile may set it; a bench variant may not). `model` is the rule above and nothing more: a judge, its fallbacks and the `[escalation]` list are not the model of the work
+    judged. `family` is stricter: for `plan_review` (judges `prd`), `review`, `holdout`, `holdout_arbiter` and `holdout_support` (judge `implement`) and `amend_judge` (judges `amend`), the judge's model must be of another lineage than the author's model,
+    and so must every fallback the judge can get (`default` included, for nodes with no list of their own), every fallback the author can get and every model of the author's `[escalation]` list; a model the factory cannot place is refused.
+    The refusal names both nodes, both models and the family. `auto` (the default) is `family` when the models named for those roles, with their fallbacks and escalation lists, are of more than one lineage, else `model`: an
+    all-Claude configuration (every shipped profile) behaves exactly as before, and a configuration that begins to judge across lineages is held to it everywhere; its refusal says the configuration mixes families and that `judge_separation = "model"`
+    restores the model-level rule. The rule is worked out once at load (`cfg["judge_separation_rule"]`; a bench variant's models are checked again and its trial runs under the rule of its own models). At run time the arbiter's second ask
+    (`escalation.reask_choice`) skips a step of the lineage of any model `implement` can run on, so under the family rule it stays on the arbiter's own model. When `[models] holdout_support` is not set and some configured model is
+    not Claude's, the node does not default to a Claude model the operator never named: it is the cheapest (by relative price) configured model, of a lineage the roles above already name, that the rule allows against `implement`.
+    The login renewal (`login_wait`) only ever asks a Claude model.
+  - **Prices.** `[model_weights]` maps a model name (any spelling) to its relative price, in the unit of the built-in weights (haiku 1, sonnet 3, opus 5), and `[model_prices]` to `{ input = .., output = .., cache_read = .., cache_write = .. }`
+    in US dollars per million tokens (`input` and `output` required; a missing cache price is the input price). A weight is, in this order: the `[model_weights]` entry; for a Claude model the built-in weight of its tier; for a model with a
+    `[model_prices]` entry `(input / 1 + output / 5) / 2` (weight 1.0 is $1 in and $5 out per million tokens, from which the built-in ratios were taken); else the dearest weight known to the configuration, said once in the log. The budget guard,
+    the escalation estimates and the arbiter's second ask use these weights. Numbers are finite, not booleans, from 0 to 10,000 (a weight) or 100,000 (a price); a key the factory cannot place, two keys that are one model and an unknown price key are refused at load.
+    A bench variant may not set these three keys.
 - **Model escalation.** `[escalation] implement = ["model-a", "model-b"]` is the model of the 1st, 2nd, ... attempt at one issue, the last one
   repeating (at most 8 entries); only `implement` can escalate. Absent or empty, every attempt runs on `[models] implement` and the session call is
   the one it always was. The step is read from the issue's own attempt counter (`state["issue_attempts"]`), so a resumed run, an attempt given
@@ -157,8 +178,8 @@ The settings in `config.toml` and how to tune the prompts.
   The node's own model is allowed even where a judge shares it (the `cheap` profile runs everything on one model today). Names: a model may be written as a family alias (`opus`, `sonnet`, `haiku`), a
   full id, a dated id (`claude-sonnet-5-5-20261001`), a `-latest` id or with `[1m]`; every check below judges the model the name resolves to
   (`factory/models.py`), so `opus` is the model of `review` when `[models] review` is `claude-opus-5-5`, and `sonnet` as the first entry is the
-  node's own model, not an escalation. The families are the ones `factory/models.py` lists (`haiku`, `sonnet`, `opus`, `fable`); a family listed there with no known relative price is priced as the dearest known one (never cheaper), said once in the log, and a newer family is one entry in that table. A name that is neither a Claude id nor a family alias (`gpt-5`, `opusplan`) is refused at
-  load, before any session. Budget: the guard prices the next session of a node from the dearest session of that node in the run so far, times 1.5,
+  node's own model, not an escalation. The families are the ones `factory/models.py` lists (`haiku`, `sonnet`, `opus`, `fable`); a family listed there with no known relative price is priced as the dearest known one (never cheaper), said once in the log, and a newer family is one entry in that table. A name that is neither a Claude name nor a `provider/model` spec (`gpt-5`, `opusplan`, `deepseek-chat`) is refused at
+  load, before any session ("Model names and who may judge whom" below). Budget: the guard prices the next session of a node from the dearest session of that node in the run so far, times 1.5,
   capped at `node_budget_usd`; a recorded session on another model is first scaled by the relative price of the models (haiku 1, sonnet 3,
   opus 5), so an `implement` session is priced at the model it would run on (other nodes as recorded): a new issue's first attempt at the first entry of `[escalation]` (the node's model without
   a table). An escalated attempt (a later entry) is priced the same way, at the model it would run on, before it starts: when what is left of `total_budget_usd` does not cover it but does cover

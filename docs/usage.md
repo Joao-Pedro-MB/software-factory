@@ -94,7 +94,7 @@ The command is refused, before anything is read from the project or spent, when:
 1. **Clone.** The work happens in a clone of the project at one commit, `<builds_dir>/<slug>`, on the branch `work/<slug>`. The clone shares no object with
    the project (`--no-hardlinks`), has no `origin`, runs no hook and reads no configuration of the project or the user's.
 2. **Intake** (no session; commit `chore(factory): change intake`). Files of the project at a path the factory writes are moved to `.factory/base/<path>`
-   (see "Files set aside"). `CLAUDE.md`, `AGENTS.md`, `.claude/`, `.mcp.json`, bytecode and links that leave the tree are removed from the work tree, so
+   (see "Files set aside"). `CLAUDE.md`, `AGENTS.md`, `.claude/`, `.mcp.json` and the files and directories of other coding-agent CLIs (`.opencode/`, `.pi/`, `.hermes/`, `.agents/`, `.cursor/`, `opencode.json`, `opencode.jsonc`, `CONVENTIONS.md`, `GEMINI.md`, `.cursorrules`, `AGENTS.override.md`, `.hermes.md`, `HERMES.md`; they come back on the clean branch), bytecode and links that leave the tree are removed from the work tree, so
    a session never loads a foreign instruction file. The request is written as `docs/IDEA.md`. The factory's run files and build directories (`.venv`,
    `node_modules`, `__pycache__`, ...) are ignored through `.git/info/exclude`, never the project's `.gitignore`. Only when that file hides a path the
    factory writes (a rule for `docs/`) does the intake add exceptions to it, and it stops the run before any session when they do not help.

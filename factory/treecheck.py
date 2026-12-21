@@ -30,9 +30,16 @@ ORCHESTRATOR_DIRS = (b"docs", b"issues", b".factory")
 
 # Agents may not leave instruction/settings sources a later session would load, at any depth. `AGENTS.md` is one:
 # Claude Code (2.1.277 and later) reads it as the project's instructions when it finds no `CLAUDE.md`, and a build never
-# has a `CLAUDE.md`.
-PROTECTED_DIRS = {".claude"}
-PROTECTED_FILES = {"CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".mcp.json"}
+# has a `CLAUDE.md`. The names of the other coding-agent CLIs the factory runs sessions on (OpenCode, Pi, Hermes) or may
+# meet (Aider's `CONVENTIONS.md`, Gemini's `GEMINI.md`, Cursor's `.cursorrules`) are here too, so that an untrusted build
+# cannot plant the configuration of a harness a later session runs on. Read from the installed CLIs: Pi and Hermes load
+# `AGENTS.override.md` before `AGENTS.md` and skills from `.agents/skills`, Hermes loads `.hermes.md`, `HERMES.md` and `.cursor/rules`. `sandbox.INSTRUCTION_NAMES` and `INSTRUCTION_DIRS`
+# are these same tuples: one definition.
+PROTECTED_DIR_NAMES = (".claude", ".opencode", ".pi", ".hermes", ".agents", ".cursor")
+PROTECTED_FILE_NAMES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".mcp.json", "opencode.json", "opencode.jsonc",
+                        "CONVENTIONS.md", "GEMINI.md", ".cursorrules", "AGENTS.override.md", ".hermes.md", "HERMES.md")
+PROTECTED_DIRS = set(PROTECTED_DIR_NAMES)
+PROTECTED_FILES = set(PROTECTED_FILE_NAMES)
 
 
 @dataclass(frozen=True)
@@ -103,7 +110,7 @@ def _leaves(link: Entry, by_path: dict[bytes, Entry]) -> bool:
 
 
 # The reasons `offending` gives, one text each: `problems` prints them as they are, and `change.set_aside_plan` sorts the offenders by them.
-R_PROTECTED = "protected path (.claude/, CLAUDE.md, CLAUDE.local.md, AGENTS.md and .mcp.json are off limits)"
+R_PROTECTED = "protected path (instruction and settings files and directories of coding agents, such as .claude/, CLAUDE.md and AGENTS.md, are off limits)"
 R_BYTECODE = "bytecode (__pycache__, .pyc, .pyo)"
 R_ORCHESTRATOR_DIR = "a path the orchestrator writes into must be a directory (not a file, link or submodule)"
 R_GITLINK = "a submodule or nested repository (gitlink)"

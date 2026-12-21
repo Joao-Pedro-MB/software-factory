@@ -129,7 +129,8 @@ After a code-producing node (scaffold, implement, ship) the orchestrator does th
    after its red gate.
 2. It checks that tree as data (`treecheck.problems`: no file system, no subprocess; names, modes, sizes and link
    texts only). A tree is refused for: a protected name at any depth (`.claude/`, `CLAUDE.md`, `CLAUDE.local.md`,
-   `AGENTS.md`, `.mcp.json`; names are compared case-insensitively, NFKC-normalised, with format characters such as a zero-width
+   `AGENTS.md`, `.mcp.json`, and the names of other coding-agent CLIs: `.opencode/`, `.pi/`, `.hermes/`, `opencode.json`,
+   `opencode.jsonc`, `CONVENTIONS.md`, `GEMINI.md`, `.cursorrules`, `AGENTS.override.md`, `.hermes.md`, `HERMES.md`, and the directories `.agents/` and `.cursor/`; names are compared case-insensitively, NFKC-normalised, with format characters such as a zero-width
    space ignored: `claude.md` and `.Claude/` count); a `__pycache__` directory or a name ending `.pyc` or `.pyo`; a
    gitlink (a submodule or nested repository); a file over 100 MB; a path over 1,024 bytes or 64 levels;
    `.factory/contract.json` that is not a regular, non-executable file; a top-level `docs`, `issues` or `.factory` that is

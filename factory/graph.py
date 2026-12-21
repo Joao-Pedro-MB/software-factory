@@ -134,7 +134,8 @@ class Graph:
                 if transient and getattr(e, "fault", "") == "limit":   # a usage limit is waited out, on no counter and no step; the probe may say it was an outage
                     limits.refund_step(state)   # before the probe and the first pause: an interrupt there neither counts the step nor loses the session's cost
                     ctx.checkpoint(state)
-                    outcome = self._limit_wait(ctx, state, node, fresh=True, model=getattr(e, "model", ""))
+                    outcome = self._limit_wait(ctx, state, node, fresh=True, model=getattr(e, "model", ""),
+                                               retry_after_s=getattr(e, "retry_after_s", None))
                     if outcome == "fail":
                         break
                     if outcome == "retry":
@@ -222,12 +223,12 @@ class Graph:
             else:
                 state.pop(key, None)
 
-    def _limit_wait(self, ctx, state: dict, node: str, *, fresh: bool, model: str = "") -> str:
+    def _limit_wait(self, ctx, state: dict, node: str, *, fresh: bool, model: str = "", retry_after_s: float | None = None) -> str:
         """Wait out a usage limit (`limits.wait_out`). "retry": the node runs again. "outage": the probe says the limit is over, so for a session
         that just failed it is an ordinary outage, and for a run that was resumed the node simply runs. "fail": the run ended here, as the
         machine's failure or for budget. An interrupt in a pause is checkpointed (the deadline is in the state) and propagates."""
         try:
-            outcome, why = limits.wait_out(ctx, state, node, fresh=fresh, model=model)
+            outcome, why = limits.wait_out(ctx, state, node, fresh=fresh, model=model, retry_after_s=retry_after_s)
         except KeyboardInterrupt:
             ctx.checkpoint(state)
             raise

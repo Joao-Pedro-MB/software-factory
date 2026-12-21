@@ -28,7 +28,7 @@ from typing import Iterable
 
 from . import evidence, experiments, export, fidelity, inflight, leftovers, limits, timings
 from . import gate as gate_mod
-from . import gitops, mutate as mutate_mod, safefs, services, stacks, toolbox, treecheck
+from . import gitops, harnesses as harnesses_mod, mutate as mutate_mod, parallel_issues, safefs, services, stacks, toolbox, treecheck
 from . import llm as llm_mod
 from . import models as models_mod
 from . import sandbox as sandbox_mod
@@ -320,6 +320,13 @@ def _call(ctx, state: dict, node: str, prompt: str, schema: dict, tools: list[st
         extra["path_first"] = ctx.host_path_first
     if ctx.host_env:   # likewise the stack's `env`
         extra["extra_env"] = ctx.host_env
+    harness_name = harnesses_mod.name_for(cfg, node)
+    if harness_name != harnesses_mod.DEFAULT_HARNESS:
+        extra["harness"] = harness_name
+        extra["cfg"] = cfg
+        extra["node"] = node
+        plugins = None   # non-Claude harnesses do not load Claude plugin directories
+        text = harnesses_mod.skills.inline_skills(text, ctx.plugin, supports_plugins=False)
     started = timings.now(ctx)
     try:
         res = ctx.llm(text, model=model, schema=schema,
@@ -359,7 +366,8 @@ def _call(ctx, state: dict, node: str, prompt: str, schema: dict, tools: list[st
                            f"then `factory resume {line(state.get('slug', ctx.ws.name))} --retry`")
     if not res.ok:
         error, transient, fault = failure_by_probe(ctx, res)
-        raise AgentFailed(f"{node} agent failed: {error}", ran=bool(getattr(res, "ran", False)), transient=transient, fault=fault, model=model)
+        raise AgentFailed(f"{node} agent failed: {error}", ran=bool(getattr(res, "ran", False)), transient=transient,
+                          fault=fault, model=model, retry_after_s=getattr(res, "retry_after_s", None))
     return res.structured
 
 
@@ -385,6 +393,9 @@ def limit_probe(ctx, budget: float, model: str = "") -> "limits.Probe":
     runs in it, so nothing can write its output. A timeout is killed and charged like any session's. Never raises: whatever goes wrong is
     nothing usable. Its cost is the caller's to charge (`Probe.cost_usd`)."""
     policy, scratch, cwd = ctx.session_sandbox, None, None
+    probe_model = ctx.cfg.get("models", {}).get("limit_probe") or model or limits.PROBE_MODEL
+    if harnesses_mod.name_for(ctx.cfg, "") != "claude" or models_mod.provider(probe_model) != "anthropic":
+        return limits.Probe("unknown", None, 0.0)   # Claude stream-json probe only applies to Claude/Anthropic
     try:
         parent = policy.home.parent if policy is not None and policy.home is not None else None
         if parent is not None:
@@ -2934,6 +2945,16 @@ def implement_stopped(ctx, state, note: str, reason: str, bound: str, attempted_
     return "review"
 
 
+def parallel_ready(ctx, ready: list[Path], max_parallel: int | None = None) -> list[Path]:
+    """Select up to `max_parallel` independent ready issues from `ready` using `parallel_issues.ready_batch`."""
+    limit = max_parallel if max_parallel is not None else int(ctx.cfg.get("max_parallel_issues", 1) or 1)
+    if limit <= 1 or len(ready) <= 1:
+        return ready[:1]
+    by_name = {p.name: p for p in ready}
+    names = parallel_issues.ready_batch(list(by_name), {}, set(), max_parallel=limit)
+    return [by_name[n] for n in names if n in by_name]
+
+
 def implement(ctx, state):
     inflight.hand_back(ctx, state, lambda st, name: uncharge_attempt(st, name))   # an attempt a kill from outside cut off is not charged (`inflight`)
     todo, ready, waiting = issue_readiness(ctx)
@@ -3335,7 +3356,7 @@ def reask_model(ctx, state: dict) -> tuple[str, bool]:
         return model, False
     base = ctx.cfg["models"].get("holdout_arbiter", ctx.cfg["models"]["default"])
     plain = session_estimate(ctx, state, "holdout_arbiter", base)
-    dearer = plain * (models_mod.weight(model) or 1.0) / (models_mod.weight(base) or 1.0)
+    dearer = plain * (models_mod.weight(model, ctx.cfg) or 1.0) / (models_mod.weight(base, ctx.cfg) or 1.0)
     if dearer > node_cap(ctx, "holdout_arbiter"):   # the dearer session's own budget is the cap: it would likely be cut at it and the one re-ask burnt
         ctx.log(f"  holdout: the arbiter's second ask on {line(model)} is estimated at ${dearer:.2f}, over the node's cap of ${node_cap(ctx, 'holdout_arbiter'):.2f}; it runs on {line(base)}")
         return base, False
@@ -4044,7 +4065,37 @@ def shown_followups(rows: list[dict]) -> list[dict]:
 def review_call(ctx, state: dict, stack: stacks.Stack | None, exp: Path, prompt: str, schema: dict, **vars) -> dict:
     """The review session, and the only place its tools and policy are given: `exp` is the export it works in (a throwaway view, a home
     of its own that is deleted after), its Bash is `review_bash(stack)` and it may dispatch subagents. `factory stacks prove-session`
-    runs a small prompt through this function, so what it proves is what a review has."""
+    runs a small prompt through this function, so what it proves is what a review has.
+    When `review_panel = true` (or `"auto"` on a non-Claude harness), runs `spec-checker`, `bug-hunter`, and `shortcut-hunter`
+    as orchestrator-level parallel read-only sessions and injects their reports into the review appendix."""
+    panel_mode = ctx.cfg.get("review_panel", False)
+    harness_name = harnesses_mod.name_for(ctx.cfg, "review")
+    want_panel = panel_mode is True or (panel_mode == "auto" and harness_name != harnesses_mod.DEFAULT_HARNESS)
+    if want_panel and prompt == "review":
+        panel_ctx = f"Baseline: {vars.get('baseline', '')}\nGate:\n{str(vars.get('gate', ''))[-2000:]}"
+
+        def _run_panelist(name: str, text: str) -> dict | None:
+            res = ctx.llm(
+                text,
+                model=(ctx.cfg.get("review_panel_models") or {}).get(name) or ctx.cfg["models"].get("review", ctx.cfg["models"]["default"]),
+                schema=harnesses_mod.skills.PANEL_REPORT_SCHEMA,
+                tools=READ + ["Bash"],
+                allowed=review_bash(stack, change_bash(state)),
+                cwd=exp,
+                timeout=min(ctx.cfg["timeouts_s"].get("review", ctx.cfg["timeouts_s"]["default"]), 300),
+                budget=min(0.50, max(ctx.cfg["total_budget_usd"] - state.get("cost_usd", 0.0), 0.10) / 4),
+                log_path=ctx.log_dir / f"{state.get('steps', 0):03d}-panel-{name}.json",
+                isolation=ctx.cfg.get("session_isolation", "project"),
+                plugin_dir=None,
+                sandbox=export.view(ctx.session_sandbox, ctx.ws) if ctx.session_sandbox else None,
+                persist=False,
+                **(dict(harness=harness_name, cfg=ctx.cfg, node="review") if harness_name != harnesses_mod.DEFAULT_HARNESS else {}),
+            )
+            return res.structured if getattr(res, "ok", False) else None
+
+        reports = harnesses_mod.skills.run_review_panel(_run_panelist, ctx.plugin, context_block=panel_ctx)
+        if rendered := harnesses_mod.skills.format_panel_reports(reports):
+            vars["appendix"] = (vars.get("appendix", "") + "\n\n" + rendered).strip()
     return call(ctx, state, "review", prompt, schema, READ + ["Bash", "Agent"], review_bash(stack, change_bash(state)) + ["Agent"],
                 private=True, cwd=exp, throwaway=True, **vars)
 
@@ -4858,7 +4909,7 @@ def session_estimate(ctx, state: dict, node: str, model: str | None = None) -> f
     if model is None and node in ESCALATION_NODES and "default" in ctx.cfg.get("models", {}):
         model = first_model(ctx.cfg, node)   # only the node that escalates has sessions on several models; the others are priced as recorded
     for name in (node, *BUDGET_LIKE.get(node, ())):
-        if (dearest := dearest_session(state, name, model if name == node else None)) is not None:
+        if (dearest := dearest_session(state, name, model if name == node else None, ctx.cfg)) is not None:
             return min(cap, BUDGET_MARGIN * dearest)
     return cap
 
@@ -4873,7 +4924,7 @@ def escalation_estimate(ctx, state: dict, node: str, model: str, issue: str = ""
     good = lambda r: isinstance(r.get("cost_usd"), (int, float)) and not isinstance(r.get("cost_usd"), bool) and 0 < r["cost_usd"] < float("inf")
     mine = [r for r in records if isinstance(r, dict) and r.get("node") == node and r.get("issue", "x") and good(r)] if isinstance(records, list) else []
     own = [r["cost_usd"] for r in mine if models_mod.same(r.get("model"), model)]
-    floor = [min(node_cap(ctx, node), BUDGET_MARGIN * priced_at(r.get("model"), r["cost_usd"], model)) for r in mine if issue and r.get("issue") == line(issue)]
+    floor = [min(node_cap(ctx, node), BUDGET_MARGIN * priced_at(r.get("model"), r["cost_usd"], model, ctx.cfg)) for r in mine if issue and r.get("issue") == line(issue)]
     if not own:   # no session on that model yet: this issue's own dearest session at that model's price, not the run's dearest (one dear first issue would bar every retry)
         return min(est, max(floor)) if floor else est
     return max(min(est, BUDGET_MARGIN * max(own)), max(floor, default=0.0))
@@ -4884,7 +4935,7 @@ def fix_estimate(ctx, state: dict) -> float:
     the run so far times `BUDGET_MARGIN`, never above the cap. The first planned issues are the dearest sessions of a run and a fix costs cents, so the
     dearest would reserve many times what such an issue takes; with no record of the run it is `session_estimate`."""
     model = first_model(ctx.cfg, "implement") if "default" in ctx.cfg.get("models", {}) else None   # a fix is a new issue: its first attempt
-    median = median_session(state, "implement", model)
+    median = median_session(state, "implement", model, ctx.cfg)
     return session_estimate(ctx, state, "implement") if median is None else min(node_cap(ctx, "implement"), BUDGET_MARGIN * median)
 
 
@@ -4894,7 +4945,7 @@ def issue_estimate(ctx, state: dict) -> float:
     as one more cheap attempt), never above the cap."""
     est = session_estimate(ctx, state, "implement")
     if any(not models_mod.same(m, first_model(ctx.cfg, "implement")) for m in (ctx.cfg.get("escalation") or {}).get("implement") or []):
-        if (dearest := dearest_session(state, "implement")) is not None:
+        if (dearest := dearest_session(state, "implement", None, ctx.cfg)) is not None:
             est = max(est, min(node_cap(ctx, "implement"), BUDGET_MARGIN * dearest))
     return est
 
@@ -4940,7 +4991,7 @@ def budget_guards_implement(ctx, state: dict) -> bool:
     round and an implement session have been paid for. Before them the estimate rests on no session of this run (a node never run is priced at its cap, which is $4 for
     the review and for the implement session): a $4 build would stop before its first attempt, and a build that has not yet been reviewed has no work to send
     back that the budget could cover in part. The hard stop of `call` is all such a run has, as before."""
-    return budget_first(ctx) and dearest_session(state, "review") is not None and dearest_session(state, "implement") is not None
+    return budget_first(ctx) and dearest_session(state, "review", None, ctx.cfg) is not None and dearest_session(state, "implement", None, ctx.cfg) is not None
 
 
 def attempt_estimate(ctx, state: dict, name: str) -> float:

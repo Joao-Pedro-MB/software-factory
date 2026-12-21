@@ -39,7 +39,7 @@ the variants named, so give `base` to keep it beside the others. Every idea is b
 spend ceiling is ideas x trials x variants x `total_budget_usd`. The variant file is in `bench_dir`, hidden from every build.
 
 A variant may set only: the tables `models`, `effort`, `fallback_models`, `node_budget_usd` and `timeouts_s` (merged key by
-key; a node the configuration does not name is refused, and a judge's fallback is held to the same rule as the config's own);
+key; a node the configuration does not name is refused, and a judge's fallback is held to the same rule as the config's own; the variant's models are also checked under `judge_separation`, worked out again from the variant's own models, so a variant cannot put a judge in its author's family when the configuration holds that rule; `judge_separation`, `model_weights` and `model_prices` may not be set by a variant);
 the whole numbers `max_node_retries`, `max_infra_retries`, `infra_backoff_s`, `max_plan_revisions`, `max_issues`,
 `max_attempts_per_issue`, `max_implement_runs`, `max_review_rounds`, `max_prd_amendments`, `test_timeout_s`; `use_plugin`; `budget_stop` (`first` or `whole`, as in `config.toml`: what a budget that cannot pay all the work after a review does); `session_isolation`
 (`project` or `bare`, never `inherit`); the `experiments` table ([Experiment flags](settings.md#settings); a flag that does not exist or is not true or false is refused); and two keys that exist only for variants, `prompts_dir` and `plugin_dir`, which make
