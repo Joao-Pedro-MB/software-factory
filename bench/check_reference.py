@@ -6,7 +6,7 @@ For each idea this runs every scenario of `scenarios.json` against the reference
 reference's command, each scenario gets a new empty working directory and its own `$HOLDOUT_TMP`, and the expectations are the
 holdout runner's own (`holdout.run_scenarios` is called, not copied; the factory is not changed).
 
-    python3 bench/check_reference.py                      # the four SQLite-free ideas: ledger sessions inventory ingest-retry
+    python3 bench/check_reference.py                      # the ideas that need no server: ledger sessions inventory ingest-retry tracker
     python3 bench/check_reference.py --ideas ledger -v    # one idea, with the reason of every failure
     python3 bench/check_reference.py --breaks             # also each seeded break of each reference: some scenario must fail
     python3 bench/check_reference.py --ideas orders-pg --pg-image IMAGE   # needs Docker and a local Postgres image (see below)
@@ -35,7 +35,7 @@ sys.path.insert(0, str(ROOT))
 
 from factory import holdout, services  # noqa: E402  (the factory's own scenario runner and validator, and its Postgres service)
 
-IDEAS = ("ledger", "sessions", "inventory", "ingest-retry")
+IDEAS = ("ledger", "sessions", "inventory", "ingest-retry", "tracker")
 TIMEOUT = 30   # config.toml: holdout_scenario_timeout_s
 
 # REF_BREAK names understood by each reference: what is wrong with the program, in a word.
@@ -48,6 +48,9 @@ BREAKS = {
                   "export_unsorted", "text_time", "exit0"],
     "ingest-retry": ["no_retry", "retry_permanent", "extra_attempt", "partial_page", "no_resume", "dup_stored", "no_backoff_growth",
                      "retries_reset", "retries_lost_on_error", "malformed_commits", "end_counted", "keep_cr"],
+    "tracker": ["cycle_direct", "done_open_dep", "touch_overlap", "iso_week", "no_midnight_split", "flat_precedence", "partial_import",
+                "crlf_csv", "byte_id_order", "undo_counter", "undo_reads", "undo_unbounded", "overdue_inclusive", "blocked_any", "missing_first",
+                "notfound_exit4", "title_case", "percent_round"],
     "orders-pg": ["lost_update", "lower_wins", "equal_replaces", "local_day", "no_backfill", "not_idempotent", "partial_import",
                   "report_desc", "no_schema_check", "wrong_counts", "unsorted_txn"],
 }
@@ -117,7 +120,7 @@ def run_idea(idea: str, brk: str, pg: Pg | None, only: set[str]) -> list[dict]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--ideas", default=",".join(IDEAS), help="comma-separated ideas (default: the four that need no server)")
+    ap.add_argument("--ideas", default=",".join(IDEAS), help="comma-separated ideas (default: the ones that need no server)")
     ap.add_argument("--breaks", action="store_true", help="also run each seeded break; each must make some scenario fail")
     ap.add_argument("--break", dest="one", default="", help="run only this break (REF_BREAK) and print what fails")
     ap.add_argument("--only", default="", help="comma-separated scenario ids")

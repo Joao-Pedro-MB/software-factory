@@ -20,14 +20,13 @@ from __future__ import annotations
 import errno
 import os
 import shutil
-import signal
 import stat
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Callable
 
-from . import export, gate, safefs, stacks
+from . import export, gate, procio, safefs, stacks
 from . import sandbox as sb
 
 DEFAULT_DIR = "~/.local/state/software-factory/toolbox"
@@ -80,16 +79,21 @@ def private_problem(path: Path) -> str | None:
 
 def _host(cmd: str, timeout: int, cwd: Path | None = None) -> tuple[int, str]:
     """Run `cmd` through `sh -c` on the host with the network on (the environment is the operator's, secrets scrubbed as for a
-    build); (exit code, output). A timeout is 124."""
-    proc = subprocess.Popen(["sh", "-c", cmd], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                            errors="backslashreplace", start_new_session=True, env=sb.scrub_env(dict(os.environ)))
+    build); (exit code, output). A timeout is 124. What the command left running does not outlive it, and what it writes later than
+    `procio.EXIT_GRACE` after the command exited is not read."""
+    proc = subprocess.Popen(["sh", "-c", cmd], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
+                            env=sb.scrub_env(dict(os.environ)))
+    sink = gate.Output()   # capped, head and tail (an install can print without end)
     try:
-        out, _ = proc.communicate(timeout=timeout)
+        procio.pump(proc, [proc.stdout], [sink], None, timeout)
     except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
-        out, _ = proc.communicate()
-        return 124, (out or "") + f"\n[factory] timed out after {timeout}s"
-    return proc.returncode, out or ""
+        gate.kill_and_drain(proc, sink)
+        return 124, sink.text() + f"\n[factory] timed out after {timeout}s"
+    except BaseException:   # Ctrl-C and the like: the command (an install, a check) must not outlive the orchestrator
+        procio.kill_group(proc)
+        raise
+    procio.kill_group(proc)   # what the command left running ends with it (its exit status is already read); closes the pipe
+    return proc.returncode, sink.text()
 
 
 def _usable(stack: stacks.Stack, directory: Path) -> tuple[bool, str]:

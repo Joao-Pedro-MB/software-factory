@@ -106,6 +106,16 @@ end in `Error` (`InvalidValueError`, not `InvalidValue`: N818); say so in the PR
 and do not write an alias (`InvalidValue = InvalidValueError`) to keep an old wording: the issue's text follows the rule, the rule does
 not follow the text. Functions and variables are `snake_case`, classes `CapWords`, constants `UPPER_CASE`, modules `lower_case`.
 
+## A program that runs a command it was given
+
+Run it with `subprocess.run` and an argument list, never through a shell: `subprocess.run([*shlex.split(command), str(page)], stdin=subprocess.DEVNULL,
+capture_output=True, timeout=..., check=False)`. That is argv as a list (no `shell=True`, no `os.system`, no f-string handed to a shell: ruff's S602, S604 and S605
+refuse them), input closed (`DEVNULL`, so the command never waits on the terminal), and a time limit (`timeout=`; `TimeoutExpired` is the command's failure to handle).
+Read the exit status from `returncode`, as the PRD says what each status means. S603 (a subprocess call with a non-literal argument) is **not** selected: it cannot be
+satisfied by a program whose job is to run the user's command, and lint runs with `--ignore-noqa`. Do not move to `os.posix_spawn`, `os.fork` or `ctypes` to get round
+a rule: they are no better and no rule looks at them. A test may start the program with `sys.executable` the same way. `stacks/python/defects/honest/runs-a-given-command`
+is an example the gate keeps green; `defects/lint/shell-true` is the red one.
+
 ## Coverage floor
 
 `test` prints line+branch coverage of `src/app` and the gate requires at least 80.0%. A module no test imports counts as

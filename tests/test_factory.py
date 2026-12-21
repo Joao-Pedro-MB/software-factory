@@ -32,7 +32,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from factory import bench, benchreport, cli, evidence, export, gate, gates, gitops, holdout, lessons, llm, mutate, nodes, procio, proposals, retro, safefs, sandbox, selfcheck, sessionproof, stackcheck, stacks, stats, toolbox, treecheck, variants
+from factory import bench, benchreport, cli, evidence, export, gate, gates, gitops, holdout, lessons, llm, loginwait, mutate, nodes, procio, proposals, retro, safefs, sandbox, selfcheck, sessionproof, stackcheck, stacks, stats, toolbox, treecheck, variants
 from factory.cli import ROOT, Ctx, Lock, load_config
 from factory.gate import count_tests, failure_signature, run_gate
 from factory.graph import END, FAILED, BudgetExceeded, Graph, NodeError, RunStopped
@@ -52,12 +52,63 @@ def manual(*names: str) -> str:
 PASSING = {"id": "S-1", "title": "app greets", "cmd": "echo SECRET-MARKER", "expect": {"exit_code": 0}}
 
 
+REAL_POPEN, REAL_PUMP = subprocess.Popen, procio.pump
+
+
 def via_communicate():
-    """For tests whose fake `Popen` answers `communicate`: the session's I/O goes through that instead of its sockets."""
+    """For tests whose fake `Popen` answers `communicate`: the I/O of a session, of a gate command and of the rest goes through that instead of
+    its sockets and pipes (`procio.pump` of a fake process; a real process is pumped as ever)."""
     def talk(proc, out_sock, err_sock, prompt, timeout):
         out, err = proc.communicate(prompt, timeout=timeout)
         return tuple(x.decode() if isinstance(x, bytes) else x or "" for x in (out, err))
-    return mock.patch.object(llm, "_talk", talk)
+
+    def pump(proc, readers, sinks, data, timeout, grace=procio.EXIT_GRACE):
+        if isinstance(proc, REAL_POPEN):
+            return REAL_PUMP(proc, readers, sinks, data, timeout, grace)
+        for sink, got in zip(sinks, proc.communicate(data, timeout=timeout), strict=False):
+            if got:
+                sink(got if isinstance(got, bytes) else got.encode())
+    stack = contextlib.ExitStack()
+    stack.enter_context(mock.patch.object(llm, "_talk", talk))
+    stack.enter_context(mock.patch.object(procio, "pump", pump))
+    return stack
+
+
+NO_ANSWER = lambda ws, n: {"verdicts": []}   # an arbiter (tests/test_holdout_disputes.py) that says nothing usable: the dispute stands, as it did before there was one
+
+
+HOLDOUTS: Path | None = None   # the hidden-scenario directory of the test that is running (`Base.setUp`): the default reading of the PRD looks there
+
+
+def support_cases(prompt: str) -> dict[str, dict[str, dict]]:
+    """{id: {"A": the candidate, "B": the candidate}} of the prompt an independent reading of the PRD (`holdout_support`) is shown."""
+    out: dict[str, dict[str, dict]] = {}
+    for head, body in re.findall(r"^### (\S+)\n(.*?)(?=^### |\Z)", prompt.split("The cases (data", 1)[-1], flags=re.S | re.M):
+        out[head] = {label: json.loads(m.group(2)) for label in "AB" if (m := re.search(rf"Candidate {label}:\n(`+)\n(.*?)\n\1", body, flags=re.S))}
+    return out
+
+
+def supporting(prompt: str) -> dict:
+    """The default reading of the PRD of the tests that are about something else: for each case the candidate that is NOT the check as stored (the corrected
+    expectation), so a correction goes on to the rules that follow; with no store to look in, the candidate whose strings the PRD itself says (`unclear` when
+    neither or both are). The tests of the reading itself script their own."""
+    prd = prompt.split("The PRD (data", 1)[-1].split("The cases (data", 1)[0]
+    stored = {}
+    for where in ([HOLDOUTS] + sorted(p for p in HOLDOUTS.iterdir() if p.is_dir())) if HOLDOUTS and HOLDOUTS.is_dir() else []:   # the store of the test that is running
+        stored = {sc["id"]: sc for sc in (holdout.load(where) or {}).get("scenarios", [])}
+        if stored:
+            break
+    said = lambda c: all(x in prd for x in (c.get("expect") or {}).get("stdout_contains", [])) and bool((c.get("expect") or {}).get("stdout_contains"))   # noqa: E731
+    verdicts = []
+    for sid, cands in support_cases(prompt).items():
+        if sid in stored:
+            same = [k for k, c in cands.items() if all((key == "files" and all(stored[sid].get("files", {}).get(f) == t for f, t in value.items())) or stored[sid].get(key) == value for key, value in c.items())]
+            pick = next((k for k in cands if k not in same), "unclear") if len(same) == 1 else "unclear"
+        else:
+            ok = [k for k, c in cands.items() if said(c)]
+            pick = ok[0] if len(ok) == 1 else "unclear"
+        verdicts.append({"id": sid, "pick": pick, "reason": "the PRD says so"})
+    return {"verdicts": verdicts}
 
 
 def scen(sid: str, ok: bool) -> dict:
@@ -117,6 +168,19 @@ def reads(ws: Path, text: bool = False) -> tuple[list[str], list[tuple[str, str]
         gitops.unstage(ws)
 
 
+@contextlib.contextmanager
+def held_lock(path):
+    """The lock file `path` held as a running factory process holds it: an exclusive `flock` on a descriptor of its own, the pid written as a note."""
+    import fcntl
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.pwrite(fd, str(os.getpid()).encode(), 0)
+        yield
+    finally:
+        os.close(fd)
+
+
 class FakeLLM:
     """Plays every agent. `script` maps node name → callable(ws, call_no) → structured output.
     A callable may return an LLMResult to simulate failures."""
@@ -145,7 +209,7 @@ class FakeLLM:
         self.prompts.append((node, prompt))
         self.schemas[node] = schema
         self.efforts[node], self.tools[node], self.allowed[node] = effort, tools, allowed
-        out = self.script[node](Path(cwd), self.calls.count(node))
+        out = self.script[node](Path(cwd), self.calls.count(node)) if node in self.script or node != "holdout_support" else supporting(prompt)   # no script for the independent reading of the PRD: the default one
         if isinstance(out, LLMResult):
             return out
         return LLMResult(ok=True, structured=out, cost_usd=self.cost)
@@ -186,7 +250,8 @@ def happy_script(**over) -> dict:
              plan_review=lambda ws, n: {"approved": True, "problems": []},
              scaffold=scaffold, issues=issues, implement=implement, holdout=writes([PASSING]),
              review=lambda ws, n: {"verdict": "ship", "summary": "good", "findings": []},
-             ship=ship)
+             ship=ship, holdout_arbiter=NO_ANSWER,
+             issue_prune=lambda ws, n: {"files": []})   # a file over the issue cap that the judge is asked about stays (an answer with no verdict drops nothing); a scenario that keeps failing after a fix is arbitrated: an arbiter that says nothing leaves things as they were
     s.update(over)
     return s
 
@@ -199,6 +264,9 @@ class Base(unittest.TestCase):
         login = mock.patch.object(sandbox, "REAL_CREDENTIALS", Path(self.tmp.name) / "no-login.json")   # never the real one
         login.start()
         self.addCleanup(login.stop)
+        net = mock.patch.object(llm, "_probe_in_child", side_effect=AssertionError("a test reached the real connection check of the API"))   # nor the network
+        net.start()
+        self.addCleanup(net.stop)
         probe = mock.patch.object(nodes, "cli_version", return_value="")   # no test asks the real claude binary anything
         probe.start()
         self.addCleanup(probe.stop)
@@ -210,17 +278,19 @@ class Base(unittest.TestCase):
         self.addCleanup(managers.stop)
         self.ws = Path(self.tmp.name) / "app"
         self.ws.mkdir()
-        no_local = mock.patch.object(cli, "LOCAL_CONFIG", Path(self.tmp.name) / "no-config.local.toml")   # never a developer's own file
-        no_local.start()
-        self.addCleanup(no_local.stop)
         self.cfg = load_config()
         # The shipped configuration lists the three stacks and has `[services.postgres]`; a test that is about neither says its own configuration
         # (a build without a stack is unchanged, a build whose stack has no service makes no `docker` call), so the shipped default never decides it.
         self.cfg["quality"] = {**self.cfg["quality"], "stacks": []}
         self.cfg.pop("services", None)
         self.cfg["use_holdouts"] = False  # only the Holdout* classes turn it on
+        self.cfg["fidelity_check"] = False  # only the classes about the brief-to-spec check turn it on (it adds a session to the plan review)
+        self.cfg["holdout_triage"] = False  # on in the shipped configuration; the tests of the roads after a fix count their sessions without it (tests/test_holdout_disputes.py `Triage` turns it on)
+        self.cfg["prevent_sleep"] = False  # no test starts a real `systemd-inhibit` (tests/test_run_survival.py has the ones that do, with a stand-in)
         self.cfg["sandbox"] = {"mode": "off"}  # only the sandbox tests turn it on
         self.cfg["holdout_dir"] = str(Path(self.tmp.name) / "holdouts")
+        global HOLDOUTS
+        HOLDOUTS = Path(self.cfg["holdout_dir"])
         self.cfg["toolbox_dir"] = str(Path(self.tmp.name) / "toolbox")   # never the operator's own
         # the sandbox-off export root is shared by every workspace named `app`: a failing test must not poison the next
         self.addCleanup(shutil.rmtree, sandbox.export_root(self.cfg, self.ws), True)
@@ -608,7 +678,8 @@ class HoldoutReview(Base):
                 self.assertNotIn("exit 1", f.read_text(errors="replace"), str(f))
         self.assertNotIn("SECRET-MARKER", gitops.git(self.ws, "log", "--all", "-p"))
         for node, prompt in self.llm.prompts:
-            self.assertNotIn("SECRET-MARKER", prompt, node)
+            if node not in ("holdout_arbiter", "holdout_support"):   # the arbiter's private session is shown the scenario it judges, by design (tests/test_holdout_disputes.py)
+                self.assertNotIn("SECRET-MARKER", prompt, node)
         review = next(p for n, p in self.llm.prompts if n == "review")
         self.assertIn("US-2.3: FAIL — criterion US-2.3", review)
         self.assertIn("US-1.1: PASS — criterion US-1.1", review)
@@ -626,7 +697,7 @@ class HoldoutReview(Base):
     def test_dispute_with_evidence_prevents_the_issue(self):
         review = lambda ws, n: {"verdict": "ship", "summary": "s", "findings": [],
                                 "holdout_disputes": [{"id": "US-2.3", "reason": "PRD says exit 1", "evidence": "ran X, got 1"}]}
-        state, _ = self.run_factory(happy_script(holdout=writes([scen("US-2.3", False)]), review=review))
+        state, _ = self.run_factory(happy_script(holdout=writes([scen("US-2.3", False)]), review=review, holdout_arbiter=NO_ANSWER))
         self.assertEqual(self.llm.calls.count("review"), 1)
         self.assertEqual(state["holdout"]["disputed"][0]["id"], "US-2.3")
         self.assertIn("## Holdout disputes", (self.ws / "docs/review-1.md").read_text())
@@ -638,7 +709,7 @@ class HoldoutReview(Base):
     def test_dispute_without_a_reason_does_not_crash(self):         # H
         review = lambda ws, n: {"verdict": "ship", "summary": "s", "findings": [],
                                 "holdout_disputes": [{"id": "US-2.3", "evidence": "ran X, got 1"}]}
-        state, _ = self.run_factory(happy_script(holdout=writes([scen("US-2.3", False)]), review=review))
+        state, _ = self.run_factory(happy_script(holdout=writes([scen("US-2.3", False)]), review=review, holdout_arbiter=NO_ANSWER))
         self.assertEqual(state["node"], END)
         self.assertEqual(state["holdout"]["disputed"][0]["id"], "US-2.3")
 
@@ -667,7 +738,7 @@ class HoldoutReview(Base):
     def test_a_minor_finding_does_not_cover_it(self):
         f = {"severity": "minor", "title": "t", "detail": "d", "evidence": "ran it", "holdout_ids": ["US-2.3"]}
         review = lambda ws, n: {"verdict": "ship", "summary": "s", "findings": [f]}
-        self.run_factory(happy_script(holdout=writes([scen("US-2.3", False)]), review=review))
+        self.run_factory(happy_script(holdout=writes([scen("US-2.3", False)]), review=review), max_review_rounds=2)   # the failing check is filed once per round: two rounds, as the default had when this was written
         self.assertEqual(len(self.holdout_issues()), 1)
 
     def test_report_states_pass_rate_failing_and_uncovered(self):
@@ -736,7 +807,7 @@ class Bounds(Base):
             add_test(ws, f"ok{n}")
             return {"done": True, "summary": "ok"}
 
-        state, _ = self.run_factory(happy_script(implement=implement), max_attempts_per_issue=3)
+        state, _ = self.run_factory(happy_script(implement=implement), max_attempts_per_issue=3, max_review_rounds=1)   # the last round ships it blocked (with a round to spare it is filed again: `StragglersRefiled`)
         self.assertEqual(state["node"], END)
         self.assertEqual(self.statuses(), {"001-thing-1.md": "blocked", "002-thing-2.md": "done"})
         self.assertEqual(state["blocked_reason"], {"001-thing-1.md": "stalled"})
@@ -845,8 +916,11 @@ class Bounds(Base):
         self.assertEqual(state["blocked_reason"]["002-thing-2.md"], "run_cap")
         self.assertEqual(state["bounds_hit"], ["implement_runs"])
         report = (self.ws / "docs/FACTORY-REPORT.md").read_text()
-        self.assertIn("## Blocked: attempt cap", report)
-        self.assertIn("## Blocked: not attempted (run cap)", report)
+        self.assertIn("## Blocked: not attempted (run cap)\n\n- issues/002-thing-2.md\n- issues/003-thing-1.md\n", report)
+        # the review that found nothing filed 001 again as 003 (the straggler pass): 001 is counted as 003, and its own reason stays in the report
+        self.assertIn("## Blocked, filed again", report)
+        self.assertIn("- issues/001-thing-1.md (attempt cap): filed again as issues/003-thing-1.md", report)
+        self.assertIn("· blocked: 2 ·", report)
         self.assertIn("## Bounds reached", report)
 
     def test_report_separates_bounds_from_failures(self):
@@ -1220,6 +1294,414 @@ class GitFailureMessage(Base):
             gitops.git(self.ws, "cat-file", "-t", "0" * 40)
         self.assertIn("failed: ", str(caught.exception))
         self.assertNotIn("exit status", str(caught.exception))
+
+
+class GitWrapperFailure(Base):
+    """A git call whose sandbox wrapper could not start it (stderr holds only `bwrap:` lines) is tried again, its message goes to the operator's
+    note and never into an error, and a wrapper that keeps failing is the environment's failure, not the build's."""
+
+    WRAPPER = b"bwrap: Creating new namespace failed: Resource temporarily unavailable\n"
+
+    def setUp(self):
+        super().setUp()
+        self.naps, self.notes = [], []
+        gitops.configure(None, note=self.notes.append)
+        self.addCleanup(gitops.configure, None)
+        p = mock.patch.object(sandbox, "_sleep", self.naps.append)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def popen(self, *results):
+        """A Popen whose calls end, in turn, with (returncode, stderr); the last repeats."""
+        calls = []
+        def make(argv, **kw):
+            rc, err = results[min(len(calls), len(results) - 1)]
+            calls.append(argv)
+            class P(FakeProc):
+                returncode = rc
+                def communicate(self, input=None, timeout=None):
+                    return (b"out\n" if rc == 0 else b""), err
+            return P()
+        return mock.patch.object(subprocess, "Popen", side_effect=make), calls
+
+    def test_a_wrapper_that_failed_once_is_tried_again_and_the_result_comes_back(self):
+        patch, calls = self.popen((1, self.WRAPPER), (0, b""))
+        with patch:
+            self.assertEqual(gitops.git(self.ws, "ls-tree", "HEAD"), "out")
+        self.assertEqual((len(calls), self.naps), (2, [sandbox.WRAPPER_PAUSES[0]]))
+        self.assertEqual(len(self.notes), 1)
+        self.assertIn("Resource temporarily unavailable", self.notes[0])
+        self.assertIn("ls-tree", self.notes[0])
+        self.assertIn("try 1/3", self.notes[0])
+
+    def test_three_failures_raise_the_typed_error_without_the_wrappers_words(self):
+        patch, calls = self.popen((1, self.WRAPPER))
+        with patch, self.assertRaises(sandbox.EnvironmentFailed) as cm:
+            gitops.git(self.ws, "commit", "-m", "x")
+        self.assertEqual((len(calls), self.naps, len(self.notes)), (3, list(sandbox.WRAPPER_PAUSES), 3))
+        self.assertNotIn("namespace", str(cm.exception))
+        self.assertIn("could not start", str(cm.exception))
+
+    def test_the_wrapper_failing_without_check_is_not_an_answer(self):
+        patch, calls = self.popen((1, self.WRAPPER))
+        with patch, self.assertRaises(sandbox.EnvironmentFailed):
+            gitops.git(self.ws, "cat-file", "-e", "x", check=False)
+
+    def test_git_saying_something_of_its_own_is_not_retried(self):
+        for err in (b"fatal: not a git repository\n", b"bwrap: Can't mount x\nfatal: not a git repository\n",
+                    b"bwrap: Can't mount x\n[factory] killed: it used more memory\n", b"bwrap: read signalfd: x\n", b""):
+            with self.subTest(err=err):
+                self.naps.clear(), self.notes.clear()
+                patch, calls = self.popen((1, err))
+                with patch, self.assertRaises(RuntimeError) as cm:
+                    gitops.git(self.ws, "status")
+                self.assertNotIsInstance(cm.exception, sandbox.EnvironmentFailed)
+                self.assertEqual((len(calls), self.naps, self.notes), (1, [], []))
+
+    def test_a_command_that_printed_on_stdout_ran_and_is_not_retried(self):
+        class Ran(FakeProc):
+            returncode = 1
+            def communicate(self, input=None, timeout=None):
+                return b"some output\n", self.__class__.err
+        Ran.err = self.WRAPPER
+        with mock.patch.object(subprocess, "Popen", side_effect=Ran), self.assertRaises(RuntimeError) as cm:
+            gitops.git(self.ws, "status")
+        self.assertNotIsInstance(cm.exception, sandbox.EnvironmentFailed)
+        self.assertEqual(self.naps, [])
+
+    def test_a_signal_is_not_retried(self):
+        patch, calls = self.popen((-9, self.WRAPPER))
+        with patch, self.assertRaises(RuntimeError) as cm:
+            gitops.git(self.ws, "status")
+        self.assertNotIsInstance(cm.exception, sandbox.EnvironmentFailed)
+        self.assertEqual(len(calls), 1)
+
+    def test_a_timeout_is_not_retried(self):
+        calls = []
+        def make(argv, **kw):
+            calls.append(argv)
+            class P(FakeProc):
+                def communicate(self, input=None, timeout=None):
+                    if timeout is not None:
+                        raise subprocess.TimeoutExpired(argv, timeout)
+                    return b"", b""
+                def kill(self):
+                    pass
+            return P()
+        with mock.patch.object(subprocess, "Popen", side_effect=make), mock.patch.object(gitops, "_kill_group"), \
+             self.assertRaises(RuntimeError) as cm:
+            gitops.git(self.ws, "status", timeout=1)
+        self.assertIn("timed out", str(cm.exception))
+        self.assertEqual((len(calls), self.naps), (1, []))
+
+    def test_the_input_is_sent_again_on_a_retry(self):
+        seen = []
+        def make(argv, **kw):
+            class P(FakeProc):
+                returncode = 1 if not seen else 0
+                def communicate(inner, input=None, timeout=None):
+                    seen.append(input)
+                    return b"", self.WRAPPER if len(seen) == 1 else b""
+            return P()
+        with mock.patch.object(subprocess, "Popen", side_effect=make):
+            gitops.git(self.ws, "hash-object", "--stdin", stdin="abc")
+        self.assertEqual(seen, [b"abc", b"abc"])
+
+    def test_it_is_the_environments_failure_and_never_a_runtime_error(self):
+        patch, calls = self.popen((1, self.WRAPPER))
+        with patch, self.assertRaises(sandbox.EnvironmentFailed) as cm:
+            gitops.git(self.ws, "ls-tree", "HEAD")
+        e = cm.exception
+        self.assertEqual((e.transient, e.fault, isinstance(e, RuntimeError), isinstance(e, NodeError)), (True, "sandbox", False, True))   # no `except RuntimeError` takes it for git's answer
+        @gitops.orchestrated
+        def tree_entries():
+            gitops.git(self.ws, "ls-tree", "HEAD")
+        with patch, self.assertRaises(sandbox.EnvironmentFailed):   # and `orchestrated` leaves it as it is
+            tree_entries()
+
+    def test_only_the_set_up_forms_with_status_one_are_the_wrappers(self):
+        for code, err, want in ((1, "bwrap: Can't find source path /x: No such file or directory\n", True), (1, "bwrap: execvp foo: No such file or directory\n", True),
+                                (1, "bwrap: Creating new namespace failed: Resource temporarily unavailable\n", True), (2, self.WRAPPER.decode(), False),
+                                (1, "bwrap: something new\n", False), (1, "bwrap: Can't x\nreal output\n", False), (1, "bwrap: read signalfd: x\n", False)):
+            with self.subTest(err=err, code=code):
+                self.assertEqual(sandbox.wrapper_failed(code, err), want)
+        self.assertFalse(sandbox.wrapper_failed(1, self.WRAPPER.decode(), "printed"))
+
+    def test_a_form_that_is_not_known_is_not_retried_but_is_noted(self):
+        patch, calls = self.popen((1, b"bwrap: something new\n"))
+        with patch, self.assertRaises(RuntimeError):
+            gitops.git(self.ws, "status")
+        self.assertEqual((len(calls), self.naps), (1, []))
+        self.assertEqual(len(self.notes), 1)
+        self.assertIn("not a known set-up form", self.notes[0])
+
+    def test_the_run_records_the_note_in_errors_log(self):
+        ctx = Ctx(ws=self.ws, cfg=self.cfg, llm=None, prompts=ROOT / "prompts", quiet=True)
+        ctx.record_note("git ls-tree: wrapper said bwrap: x")
+        self.assertIn("wrapper said bwrap: x", (ctx.run_dir / "errors.log").read_text())
+
+    # ---- the graph: the issue's attempt is handed back, the node is tried again, and a wrapper that persists stops the run for the machine
+    def graph(self, fails):
+        calls = []
+        def node(ctx, state):
+            calls.append(1)
+            state["implement_runs"] = state.get("implement_runs", 0) + 1
+            state.setdefault("issue_attempts", {})["001"] = state.get("issue_attempts", {}).get("001", 0) + 1
+            if len(calls) <= fails:
+                raise gitops.EnvironmentFailed("tree_entries: git ls-tree: the sandbox wrapper could not start the command")
+            return END
+        slept, saved = [], []
+        ctx = type("C", (), {"cfg": {"max_node_retries": 1, "max_infra_retries": 2, "infra_backoff_s": 1}, "log": lambda self, m: None,
+                             "sleep": lambda self, secs: slept.append(secs),
+                             "checkpoint": lambda self, s: saved.append(json.loads(json.dumps(s)))})()
+        return Graph({"a": node}, start="a"), ctx, calls, slept, saved
+
+    def test_a_wrapper_failure_hands_the_attempt_back_and_the_node_runs_again(self):
+        g, ctx, calls, slept, saved = self.graph(1)
+        state = g.run(ctx, {})
+        self.assertEqual((state["node"], len(calls), slept), (END, 2, [1]))
+        self.assertEqual((state["implement_runs"], state["issue_attempts"]), (1, {"001": 1}))   # the one successful run, not two
+        self.assertEqual(state["retries"], {})
+
+    def test_a_wrapper_that_keeps_failing_stops_the_run_for_the_machine(self):
+        g, ctx, calls, slept, saved = self.graph(99)
+        state = g.run(ctx, {})
+        self.assertEqual((state["node"], len(calls)), (FAILED, 3))
+        self.assertTrue(state.get("failure_machine"))
+        self.assertIn("sandbox wrapper could not start a command", state["failure"])
+        self.assertNotIn("implement failed", state["failure"])
+        self.assertEqual(state.get("issue_attempts", {}), {})
+        self.assertEqual(state.get("implement_runs", 0), 0)
+
+
+class StageWrapperFailure(Base):
+    """A stage or a scenario whose sandbox wrapper could not start its command is tried again, and if it keeps failing it is the environment's failure:
+    never a red gate, a failing hidden check or a charged attempt, and nothing of the wrapper's text in a result."""
+
+    WRAP = "bwrap: Creating new namespace failed: Resource temporarily unavailable\n"
+
+    def setUp(self):
+        super().setUp()
+        self.naps, self.notes = [], []
+        gitops.configure(None, note=self.notes.append)
+        self.addCleanup(gitops.configure, None)
+        for p in (mock.patch.object(sandbox, "_sleep", self.naps.append), mock.patch.object(gate, "wrap", return_value=["x"])):
+            p.start()
+            self.addCleanup(p.stop)
+        self.pol = sandbox.Policy(None, (), (), (), False)
+
+    def popen(self, *results):
+        calls = []
+        def make(argv, **kw):
+            rc, out = results[min(len(calls), len(results) - 1)]
+            calls.append(argv)
+            class P(FakeProc):
+                returncode = rc
+                def communicate(self, input=None, timeout=None):
+                    return out, None
+            return P()
+        @contextlib.contextmanager
+        def patched():
+            with mock.patch.object(subprocess, "Popen", side_effect=make), via_communicate():
+                yield
+        return patched(), calls
+
+    def stage(self, *results):
+        patch, calls = self.popen(*results)
+        with patch:
+            try:
+                return gate.run_cmd("true", self.ws, 5, self.pol), calls
+            except sandbox.EnvironmentFailed as e:
+                return e, calls
+
+    def test_a_stage_whose_wrapper_failed_once_runs_again_and_passes(self):
+        got, calls = self.stage((1, self.WRAP), (0, "3 passed\n"))
+        self.assertEqual((got, len(calls), self.naps, len(self.notes)), ((0, "3 passed\n"), 2, [sandbox.WRAPPER_PAUSES[0]], 1))
+        self.assertIn("Resource temporarily unavailable", self.notes[0])
+
+    def test_a_stage_whose_wrapper_keeps_failing_is_the_environments_failure(self):
+        got, calls = self.stage((1, self.WRAP))
+        self.assertIsInstance(got, sandbox.EnvironmentFailed)
+        self.assertEqual((len(calls), self.naps, len(self.notes)), (3, list(sandbox.WRAPPER_PAUSES), 3))
+        self.assertNotIn("bwrap", str(got))
+        self.assertNotIn("namespace", str(got))
+
+    def test_a_red_stage_that_printed_a_wrapper_looking_line_among_its_output_is_red_as_ever(self):
+        for out in (self.WRAP + "FAILED test_x\n", "[factory] killed: it used more memory than the limit of 2 GiB\n", ""):
+            with self.subTest(out=out):
+                self.naps.clear()
+                got, calls = self.stage((1, out))
+                self.assertEqual((got, len(calls), self.naps), ((1, out), 1, []))
+
+    def test_a_status_other_than_one_or_a_form_that_is_not_known_is_red_as_ever_and_the_unknown_form_is_noted(self):
+        for code, out, noted in ((2, self.WRAP, True), (1, "bwrap: something new\n", True)):
+            with self.subTest(out=out):
+                self.naps.clear(), self.notes.clear()
+                got, calls = self.stage((code, out))
+                self.assertEqual((got, len(calls), self.naps, len(self.notes)), ((code, out), 1, [], int(noted)))
+
+    def test_a_timeout_is_not_retried(self):
+        calls = []
+        def make(argv, **kw):
+            calls.append(argv)
+            return REAL_POPEN(["sleep", "30"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)   # a real one: it is really killed
+        with mock.patch.object(subprocess, "Popen", side_effect=make):
+            code, out = gate.run_cmd("sleep 9", self.ws, 1, self.pol)
+        self.assertEqual((code, len(calls), self.naps), (124, 1, []))
+
+    def test_the_gate_is_green_after_one_failed_try_and_has_no_wrapper_text_in_its_tail(self):
+        patch, calls = self.popen((1, self.WRAP), (0, "3 passed\n"))
+        with patch:
+            g = gate.run_gate(self.ws, contract={"test_cmd": "t", "test_count_regex": r"(\d+) passed"}, min_count=0, timeout=5, sandbox=self.pol)
+        self.assertTrue(g.ok, g.summary())
+        self.assertNotIn("bwrap", g.summary())
+
+    def test_the_gate_does_not_turn_a_persistent_wrapper_failure_into_a_red_gate(self):
+        patch, calls = self.popen((1, self.WRAP))
+        with patch, self.assertRaises(sandbox.EnvironmentFailed):
+            gate.run_gate(self.ws, contract={"test_cmd": "t"}, min_count=0, timeout=5, sandbox=self.pol)
+
+    # ---- the hidden scenarios
+    SC = {"id": "S1", "title": "t", "files": {}, "cmd": "prog", "stdin": "", "expect": {"exit_code": 0}}
+
+    def scenarios(self, *results):
+        calls = []
+        def fake(cmd, stdin, cwd, env, timeout):
+            calls.append(cmd)
+            return results[min(len(calls) - 1, len(results) - 1)]
+        with mock.patch.object(holdout, "_exec", side_effect=fake), mock.patch.object(holdout, "wrap", return_value=["x"]):
+            try:
+                return holdout.run_scenarios(self.ws, [self.SC], 5, self.pol), calls
+            except sandbox.EnvironmentFailed as e:
+                return e, calls
+
+    def test_a_scenario_whose_wrapper_failed_once_runs_again_and_passes(self):
+        got, calls = self.scenarios((1, "", self.WRAP, False), (0, "", "", False))
+        self.assertEqual([(r["ok"], r["inconclusive"]) for r in got], [(True, False)])
+        self.assertEqual((len(calls), len(self.notes)), (2, 1))
+
+    def test_a_scenario_whose_wrapper_keeps_failing_gives_no_result_at_all(self):
+        got, calls = self.scenarios((1, "", self.WRAP, False))
+        self.assertIsInstance(got, sandbox.EnvironmentFailed)   # not a failing check (a fix issue, a hint, the arbiter), not a pass, and not an inconclusive one the ship gate would count
+        self.assertEqual((len(calls), self.naps, len(self.notes)), (3, list(sandbox.WRAPPER_PAUSES), 3))
+        self.assertNotIn("bwrap", str(got))
+
+    def test_a_scenario_that_ran_and_printed_a_wrapper_looking_line_fails_as_ever(self):
+        for res in ((1, "", self.WRAP + "boom\n", False), (1, "x\n", self.WRAP, False)):
+            with self.subTest(res=res):
+                got, calls = self.scenarios(res)
+                self.assertEqual(([r["ok"] for r in got], len(calls)), ([False], 1))
+
+    def test_the_run_through_the_graph_hands_the_attempt_back_and_stops_resumable(self):
+        def node(ctx, state):   # what `implement` does with an attempt, and then a gate whose wrapper never starts
+            state["implement_runs"] = state.get("implement_runs", 0) + 1
+            state.setdefault("issue_attempts", {})["001"] = state.get("issue_attempts", {}).get("001", 0) + 1
+            patch, _ = self.popen((1, self.WRAP))
+            with patch:
+                gate.run_cmd("t", self.ws, 5, self.pol)
+        ctx = type("C", (), {"cfg": {"max_node_retries": 1, "max_infra_retries": 1, "infra_backoff_s": 1}, "log": lambda self, m: None,
+                             "sleep": lambda self, secs: None, "checkpoint": lambda self, s: None})()
+        state = Graph({"a": node}, start="a").run(ctx, {})
+        self.assertEqual(state["node"], FAILED)
+        self.assertTrue(state.get("failure_machine"))
+        self.assertEqual((state.get("implement_runs", 0), state.get("issue_attempts", {})), (0, {}))
+        self.assertIn("sandbox wrapper could not start a command", state["failure"])
+        self.assertNotIn("bwrap", state["failure"])
+
+
+class StagingWrapperFailure(Base):
+    """The path the incident took: implement, then the gate stages the workspace, and git's wrapper could not start. Through the real nodes."""
+
+    def setUp(self):
+        super().setUp()
+        self.naps = []
+        for p in (mock.patch.object(Ctx, "sleep", lambda ctx, secs: self.naps.append(secs)), mock.patch.object(sandbox, "_sleep", lambda secs: None)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.real = gitops.git
+
+    def failing(self, times):
+        """`gitops.git`, except that the staging of the gate (`git add -A`, after the first implement session) fails `times` times as a wrapper that could not start it."""
+        failed = []
+        def git(ws, *args, **kw):
+            if args[:2] == ("add", "-A") and self.llm.calls.count("implement") >= 1 and len(failed) < times:
+                failed.append(1)
+                raise sandbox.EnvironmentFailed("git add: the sandbox wrapper could not start the command (3 tries; exit status 1)")
+            return self.real(ws, *args, **kw)
+        return mock.patch.object(gitops, "git", git), failed
+
+    def test_a_wrapper_that_failed_once_in_staging_costs_nothing(self):
+        patch, failed = self.failing(1)
+        with patch:
+            state, _ = self.run_factory(happy_script(), max_attempts_per_issue=1, max_node_retries=0)   # one attempt per issue: a charged attempt would block the issue
+        self.assertEqual(len(failed), 1)
+        self.assertEqual((state["node"], set(self.statuses().values())), (END, {"done"}), state.get("failure"))
+        self.assertEqual(self.llm.calls.count("implement"), 3)   # the session ran again: the node was tried again, from its start
+        self.assertEqual(state.get("infra_retries", {}), {})
+
+    def test_a_wrapper_that_keeps_failing_in_staging_is_no_red_gate_and_no_discard_and_stops_resumable(self):
+        patch, failed = self.failing(99)
+        with patch:
+            state, ctx = self.run_factory(happy_script(), max_attempts_per_issue=1, max_node_retries=0)
+        self.assertEqual((state["node"], state["failed_at"]), (FAILED, "implement"))
+        self.assertTrue(state.get("failure_machine"))
+        self.assertIn("sandbox wrapper could not start a command", state["failure"])
+        self.assertNotIn("staging failed", state["failure"])
+        self.assertNotIn("implement failed", state["failure"])
+        self.assertEqual((state.get("implement_runs", 0), state.get("issue_attempts", {})), (0, {}))   # handed back
+        self.assertTrue((self.ws / "tests/test_feature1.py").exists())   # the session's work was not discarded
+        self.assertEqual(len(self.naps), 4)   # the outage tries, as for an outage
+        self.assertEqual(self.statuses()["001-thing-1.md"], "open")   # the issue is neither blocked nor done: nothing was charged
+
+
+class HoldoutWriterWrapperFailure(Base):
+    def test_a_wrapper_that_could_not_start_on_the_last_try_is_not_a_skip_of_the_hidden_checks(self):
+        self.cfg["use_holdouts"] = True
+        boom = sandbox.EnvironmentFailed("git cat-file: the sandbox wrapper could not start the command")
+        with mock.patch.object(Ctx, "sleep", lambda ctx, secs: None), mock.patch.object(holdout, "shell_problems", side_effect=boom):   # what the check of the writer's output runs into
+            state, _ = self.run_factory(happy_script(holdout=writes([PASSING])), max_node_retries=0)   # the last try is the first
+        self.assertEqual((state["node"], state["failed_at"]), (FAILED, "holdout"))
+        self.assertTrue(state.get("failure_machine"))
+        self.assertIn("sandbox wrapper could not start a command", state["failure"])
+        self.assertNotIn("holdout_skipped", json.dumps(state.get("bounds_hit", {})))
+
+    def test_the_hint_is_not_skipped_for_a_wrapper_that_could_not_start(self):
+        from types import SimpleNamespace
+        ctx = SimpleNamespace(cfg={"max_attempts_per_issue": 3, "max_implement_runs": 10, "total_budget_usd": 10.0}, holdout_store=Path("x"), event=None)
+        state = {"experiments": {"per_issue_holdout": True}, "claims": {"a.md": ["US-1.1"]}, "issue_attempts": {"a.md": 1}, "implement_runs": 1,
+                 "cost_by_node": {"implement": 0.0}, "cost_usd": 0.0}
+        with mock.patch.object(holdout, "load", return_value={"scenarios": []}), mock.patch.object(holdout, "validate", return_value={"scenarios": [{"id": "US-1.1"}]}), \
+                mock.patch.object(nodes, "holdout_total", return_value=10), mock.patch.object(nodes, "scenario_checks", return_value=True), \
+                mock.patch.object(nodes, "run_scenarios", side_effect=sandbox.EnvironmentFailed("x")), self.assertRaises(sandbox.EnvironmentFailed):
+            nodes.hint_failing(ctx, state, "a.md", "t" * 40, 0)
+
+
+class WrapperFailureIsNotAnAnswer(unittest.TestCase):
+    """Handlers that took a NodeError (or anything) for a result must let the sandbox's failure through."""
+
+    def test_the_corrected_scenario_is_not_refused_for_good_when_its_run_met_a_wrapper_that_could_not_start(self):
+        def run(ctx, st, tree, scenarios, plain=False, setup_from=None):
+            raise sandbox.EnvironmentFailed("the sandbox wrapper could not start a scenario's command")
+        entry: dict = {}
+        with mock.patch.object(nodes, "run_scenarios", run), mock.patch.object(nodes.dp, "corrected", lambda old, raw, **k: ({"id": "US-1.1"}, None)), \
+                mock.patch.object(nodes, "head_prd_text", lambda ctx: ""), mock.patch.object(nodes, "discriminating_tree", lambda ctx, st: "t" * 40), \
+                self.assertRaises(sandbox.EnvironmentFailed):
+            nodes.rewritten(mock.Mock(), {}, entry, {"id": "US-1.1"}, {}, False)
+        self.assertNotIn("refused", entry)
+
+    def test_the_arbiters_probes_are_not_all_could_not_be_run_when_the_wrapper_could_not_start(self):
+        def run(*a, **k):
+            raise sandbox.EnvironmentFailed("the sandbox wrapper could not start a scenario's command")
+        asked = [{"scenario": {"id": "P1", "cmd": "x"}, "n": 1, "for": ""}]
+        with mock.patch.object(nodes, "run_scenarios", run), mock.patch.object(nodes.gitops, "head_tree", lambda ws: "h" * 40), \
+                self.assertRaises(sandbox.EnvironmentFailed):
+            nodes.run_probes(mock.Mock(), {}, Path(tempfile.mkdtemp()), 1, asked, False)
+
+    def test_a_frozen_record_is_not_reset_and_a_kept_one_not_dropped_for_a_wrapper_that_could_not_start(self):
+        boom = sandbox.EnvironmentFailed("git diff: the sandbox wrapper could not start the command")
+        with mock.patch.object(nodes.gitops, "changes_between", side_effect=boom):
+            with self.assertRaises(sandbox.EnvironmentFailed):
+                nodes.frozen_at(mock.Mock(), {}, {}, "a" * 40, "b" * 40)
 
 
 class GateGuards(Base):
@@ -1785,6 +2267,13 @@ class CommandLine(Base):
         self.assertEqual(set(cfg["effort"].values()), {"low"})
         self.assertEqual(set(cfg["models"].values()), {"claude-haiku-5-5"})
 
+    def test_medium_cheap_profile_is_the_cheap_models_with_room_for_a_medium_product(self):
+        cfg = load_config("medium-cheap")
+        self.assertEqual(set(cfg["effort"].values()), {"low"})
+        self.assertEqual(set(cfg["models"].values()), {"claude-haiku-5-5"})
+        self.assertEqual((cfg["total_budget_usd"], cfg["max_issues"], cfg["max_attempts_per_issue"], cfg["max_review_rounds"],
+                          cfg["usage_limit_wait_s"]), (10.0, 8, 2, 4, 21600))
+
     def test_isolation_flags(self):
         self.assertNotIn("--bare", build_cmd(**BASE_CMD, isolation="inherit"))
         self.assertNotIn("--setting-sources", build_cmd(**BASE_CMD, isolation="inherit"))
@@ -1792,6 +2281,21 @@ class CommandLine(Base):
         self.assertEqual(p[p.index("--setting-sources") + 1], "project")
         self.assertIn("--strict-mcp-config", p)
         self.assertIn("--bare", build_cmd(**BASE_CMD, isolation="bare"))
+
+    def test_a_project_session_does_not_load_the_built_in_plugin_that_reads_agents_md(self):
+        p = build_cmd(**BASE_CMD, isolation="project")
+        self.assertEqual(json.loads(p[p.index("--settings") + 1]), {"enabledPlugins": {"cc-plugin-agents-md@builtin": False}})
+        for other in ("inherit", "bare"):   # the operator's own set-up, and the mode that loads nothing anyway
+            self.assertNotIn("--settings", build_cmd(**BASE_CMD, isolation=other))
+        # settings the factory already passes (the stop hook, a plugin a variant switched on) are kept beside it, in one --settings value
+        given = json.dumps({"hooks": {"Stop": []}, "enabledPlugins": {"x@y": True, "cc-plugin-agents-md@builtin": True}})
+        p = build_cmd(**BASE_CMD, isolation="project", settings=given)
+        self.assertEqual(p.count("--settings"), 1)
+        self.assertEqual(json.loads(p[p.index("--settings") + 1]),
+                         {"hooks": {"Stop": []}, "enabledPlugins": {"x@y": True, "cc-plugin-agents-md@builtin": False}})
+        self.assertEqual(build_cmd(**BASE_CMD, isolation="inherit", settings=given)[-1], given)   # untouched outside `project`
+        with self.assertRaises(ValueError):
+            build_cmd(**BASE_CMD, isolation="project", settings="[1]")
 
     def test_unknown_isolation_is_rejected(self):
         p = Path(self.tmp.name) / "c.toml"
@@ -1855,7 +2359,7 @@ class CommandLine(Base):
 class PluginFiles(unittest.TestCase):
     SKILLS = ["diagnose", "tdd", "untrusted-sources", "verify"]
     AGENTS = ["bug-hunter", "shortcut-hunter", "spec-checker"]
-    A086AF8_DIGEST = "815f355870769e93bf5747d040b4be79990fa2e5e98a4cf2d2fde3df41161a95"   # of the 11 files plugin/ held at commit a086af8
+    A086AF8_DIGEST = "acefcb8f2afb32ed902ca93be0eabebee401a52046bded5cb6ce8d8ef594f0d9"   # of the 11 files plugin/ held at commit a086af8, with the one sentence of bug-hunter.md that says when the checkout has no installed dependencies (none with no stack or a failed set-up; a stack's set-up checkout has them) as it was changed after
 
     def test_the_plugin_a_build_without_a_stack_loads_is_byte_for_byte_what_it_was_before_stacks(self):
         h = hashlib.sha256()
@@ -1924,10 +2428,10 @@ class PluginFiles(unittest.TestCase):
             for name in re.findall(r"factory(?:-stack)?:[a-z][a-z-]*", path.read_text()):
                 self.assertIn(name, known, f"{path.relative_to(ROOT)} names {name}")
 
-    def test_marketplace_lists_the_one_plugin_in_plugin_dir(self):
+    def test_marketplace_lists_every_plugin_dir_and_the_factory_plugin_is_the_one_in_plugin_dir(self):
         m = json.loads((ROOT / ".claude-plugin/marketplace.json").read_text())
         self.assertEqual(m["name"], "software-factory")
-        self.assertEqual([p["name"] for p in m["plugins"]], ["factory"])
+        self.assertEqual([p["name"] for p in m["plugins"]], ["factory", "factory-stack", "factory-ops"])
         self.assertEqual((ROOT / m["plugins"][0]["source"]).resolve(), (ROOT / "plugin").resolve())
         manifest = json.loads((ROOT / "plugin/.claude-plugin/plugin.json").read_text())
         self.assertEqual(m["plugins"][0]["name"], manifest["name"])
@@ -1943,6 +2447,99 @@ class PluginFiles(unittest.TestCase):
 
     def test_mcp_example_has_no_servers(self):
         self.assertEqual(json.loads((ROOT / "mcp/example.json").read_text()), {"mcpServers": {}})
+
+
+class PluginOpsFiles(unittest.TestCase):
+    """`plugin-ops/`: the operator plugin (`factory-ops`), skills a person or an agent follows to drive the factory from a Claude Code session."""
+    SKILLS = ["change-repo", "measure", "read-run", "resume-and-gates", "start-product", "ticket-queue"]
+
+    def skills(self):
+        return sorted((ROOT / "plugin-ops/skills").glob("*/SKILL.md"))
+
+    def test_manifest_and_the_set_of_skills(self):
+        m = json.loads((ROOT / "plugin-ops/.claude-plugin/plugin.json").read_text())
+        self.assertEqual(m["name"], "factory-ops")
+        self.assertEqual([p.parent.name for p in self.skills()], self.SKILLS)
+
+    def test_every_skill_has_frontmatter_named_as_its_directory_and_a_description(self):
+        for p in self.skills():
+            head = p.read_text().split("---")[1]
+            self.assertEqual(sorted(re.findall(r"(?m)^(\w+):", head)), ["description", "name"], p)
+            self.assertRegex(head, rf"(?m)^name: {p.parent.name}$")
+            desc = re.search(r"(?m)^description: (.+)$", head).group(1).strip()
+            self.assertTrue(desc.startswith("Use when"), p)
+            self.assertLessEqual(len(desc), 300, p)
+            self.assertLessEqual(len(p.read_text().splitlines()), 100, p)
+
+    def test_the_marketplace_lists_each_plugin_directory_and_each_source_exists(self):
+        m = json.loads((ROOT / ".claude-plugin/marketplace.json").read_text())
+        listed = {}
+        for entry in m["plugins"]:
+            src = (ROOT / entry["source"]).resolve()
+            self.assertTrue((src / ".claude-plugin/plugin.json").is_file(), entry)
+            self.assertEqual(json.loads((src / ".claude-plugin/plugin.json").read_text())["name"], entry["name"])
+            listed[src.name] = entry["name"]
+        dirs = sorted(d.name for d in ROOT.glob("plugin*") if (d / ".claude-plugin/plugin.json").is_file())
+        self.assertEqual(sorted(listed), dirs)
+        self.assertEqual(listed["plugin-ops"], "factory-ops")
+
+    def fenced_commands(self):
+        out = []
+        for p in self.skills():
+            in_block = False
+            for n, raw in enumerate(p.read_text().splitlines(), 1):
+                if raw.startswith("```"):
+                    in_block = not in_block
+                elif in_block and raw.strip():
+                    out.append((p, n, raw.strip()))
+        return out
+
+    def test_every_factory_command_of_a_fenced_block_parses_with_the_real_parser(self):
+        parser = cli.build_parser()
+        seen = set()
+        cmds = self.fenced_commands()
+        self.assertGreaterEqual(len(cmds), 15)
+        for p, n, raw in cmds:
+            words = shlex.split(raw, comments=True)
+            self.assertIn(words[0], ("./bin/factory", "factory"), f"{p.name}:{n}: a fenced line that is not a factory command: {raw}")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                try:
+                    a = parser.parse_args(words[1:])
+                except SystemExit:
+                    self.fail(f"{p.name}:{n}: {raw}\n{err.getvalue()}")
+            seen.add(a.cmd)
+        self.assertTrue({"new", "change", "deliver", "resume", "approve", "reject", "another-round", "stop", "status", "bench"} <= seen, seen)
+
+    def test_a_flag_in_the_prose_of_a_skill_exists_in_the_parser_too(self):
+        flags = set()
+        stack = [cli.build_parser()]
+        while stack:
+            ap = stack.pop()
+            for act in ap._actions:
+                flags.update(act.option_strings)
+                if getattr(act, "choices", None) and isinstance(act.choices, dict):
+                    stack.extend(act.choices.values())
+        for p in self.skills():
+            for flag in re.findall(r"`(--[a-z][a-z-]*)", p.read_text()):
+                self.assertIn(flag, flags, f"{p.name}: {flag}")
+
+    def test_no_skill_names_the_hidden_store_or_its_files_and_each_says_never_to_read_it(self):
+        for p in self.skills():
+            text = p.read_text()
+            for bad in (".local/state", "holdouts/", "results-ship", "results-review", "scenarios.json", "bench/**"):
+                self.assertNotIn(bad, text, f"{p.name}: {bad}")
+            self.assertRegex(text, r"Never read, (open, )?list", p)
+
+    def test_the_skills_that_spend_money_say_the_cap_and_that_nothing_is_pushed(self):
+        for name in ("start-product", "change-repo", "measure", "ticket-queue"):
+            text = (ROOT / f"plugin-ops/skills/{name}/SKILL.md").read_text()
+            self.assertRegex(text, r"\$<(cap|ceiling)>", name)
+            self.assertIn("nothing is pushed", text, name)
+
+    def test_the_skills_name_no_other_product(self):
+        for p in [*self.skills(), ROOT / "plugin-ops/.claude-plugin/plugin.json"]:
+            self.assertNotRegex(p.read_text().lower(), r"openai|gemini|copilot|cursor|github actions", p)
 
 
 class PluginStackFiles(unittest.TestCase):
@@ -2088,7 +2685,7 @@ class OrchestratorHardening(Base):
         gitops.init(self.ws)
         write(self.ws, "a.txt", "x\n")
         commit_all(self.ws, "init")
-        sub = self.nested_repo()
+        self.nested_repo()
         write(self.ws, ".gitmodules", '[submodule "sub"]\n\tpath = sub\n\turl = ./nowhere\n\tignore = none\n')
         with mock.patch.object(gitops, "strip_nested", return_value=[]):   # as if a nested repo got past the stripping
             gitops.git(self.ws, "add", "-A")
@@ -2271,6 +2868,12 @@ class FakeProc:
     def communicate(self, input=None, timeout=None):
         return b"", b""
 
+    def kill(self):   # `procio.kill_group`, which the gate's runner now calls when a command has exited, finds nothing to kill: the pid is not a process
+        pass
+
+    def wait(self, timeout=None):
+        return self.returncode
+
 
 def fake_popen():
     return mock.patch.object(subprocess, "Popen", side_effect=FakeProc)
@@ -2391,7 +2994,7 @@ class SandboxTests(unittest.TestCase):
     def test_wrap_empty_home_when_none(self):
         s, real = " ".join(sandbox.wrap(["true"], cwd=self.ws, policy=self.pol(home=None))), Path.home().resolve()
         self.assertIn(f"--tmpfs {real}", s)
-        self.assertNotIn(f"--bind None", s)
+        self.assertNotIn("--bind None", s)
         self.assertNotIn("--overlay-src None", s)
         self.assertLess(s.index("--tmpfs /tmp"), s.index(f"--tmpfs {real}"))
         eph = " ".join(sandbox.wrap(["true"], cwd=self.ws, policy=self.pol(home=None, ephemeral=True)))
@@ -2613,7 +3216,7 @@ class SandboxEnforcement(unittest.TestCase):
 
     def test_git_dir_is_read_only_but_workspace_is_writable(self):
         gitops.init(self.ws)
-        r = self.run_in(self.pol(), "git config core.fsmonitor x; echo $? > rc1; "
+        self.run_in(self.pol(), "git config core.fsmonitor x; echo $? > rc1; "
                                     "touch .git/hooks/post-commit; echo $? > rc2; touch normal; echo $? > rc3")
         for n in ("rc1", "rc2"):
             self.assertNotEqual((self.ws / n).read_text().strip(), "0", n)
@@ -2714,7 +3317,7 @@ class SandboxEnforcement(unittest.TestCase):
 
     def test_workspace_write_and_outside_write(self):
         outside = self.d / "outside"
-        r = self.run_in(self.pol(), f"touch inside; touch {outside}")
+        self.run_in(self.pol(), f"touch inside; touch {outside}")
         self.assertTrue((self.ws / "inside").exists())
         self.assertFalse(outside.exists())
 
@@ -2806,6 +3409,10 @@ class SessionHome(unittest.TestCase):
                 FakePopen.made += 1
                 self.mode, self.pid, self.returncode, self.timed = FakePopen.made, 99999999, 0, False
                 self.argv = argv
+                self.stdin = self.stdout = self.stderr = None   # what `procio.kill_group` closes after an exception
+
+            def wait(self, timeout=None):   # reaped by `procio.kill_group` when an exception escapes the session
+                return 0
 
             def communicate(self, *a, **kw):
                 seen.append(len(self.outer.configs()) == 1 and (self.outer.d / self.outer.configs()[0] / ".claude").is_dir()
@@ -2932,9 +3539,9 @@ class SessionSandbox(Base):
         state, ctx = self.run_factory(happy_script())
         self.assertEqual(state["node"], END)
         self.assertTrue(self.llm.sandboxes)
-        self.assertTrue(all(s is ctx.session_sandbox for n, s in zip(self.llm.calls, self.llm.sandboxes)
+        self.assertTrue(all(s is ctx.session_sandbox for n, s in zip(self.llm.calls, self.llm.sandboxes, strict=True)
                             if n not in ("review", "plan_review")))
-        for n, s in zip(self.llm.calls, self.llm.sandboxes):   # the judges run in a throwaway view of an export, with a home of their own
+        for n, s in zip(self.llm.calls, self.llm.sandboxes, strict=True):   # the judges run in a throwaway view of an export, with a home of their own
             if n == "plan_review":
                 self.assertEqual(dataclasses.replace(s, home=ctx.session_sandbox.home), export.view(ctx.session_sandbox, ctx.ws))
                 self.assertNotEqual(s.home, ctx.session_sandbox.home)
@@ -2947,7 +3554,7 @@ class SessionSandbox(Base):
         state, ctx = self.run_factory(happy_script(), use_holdouts=True)
         self.assertEqual(state["node"], END)
         i = self.llm.calls.index("holdout")
-        self.assertEqual([p for n, p in zip(self.llm.calls, self.llm.persist) if n not in ("holdout", "review", "plan_review")],
+        self.assertEqual([p for n, p in zip(self.llm.calls, self.llm.persist, strict=True) if n not in ("holdout", "review", "plan_review")],
                          [True] * (len(self.llm.calls) - 3))   # every judge is private: no transcript
         self.assertFalse(self.llm.persist[self.llm.calls.index("plan_review")])
         self.assertFalse(self.llm.persist[i])
@@ -2955,7 +3562,7 @@ class SessionSandbox(Base):
         self.assertNotEqual(private.home, ctx.session_sandbox.home)
         self.assertEqual(private.home.parent, ctx.session_sandbox.home.parent)
         self.assertFalse(private.home.exists())                       # deleted after the call
-        self.assertTrue(all(s is ctx.session_sandbox for n, s in zip(self.llm.calls, self.llm.sandboxes)
+        self.assertTrue(all(s is ctx.session_sandbox for n, s in zip(self.llm.calls, self.llm.sandboxes, strict=True)
                             if n not in ("holdout", "review", "plan_review")))
 
     def test_holdout_session_is_private_even_without_sandbox(self):
@@ -2971,7 +3578,6 @@ class SessionSandbox(Base):
             seen.append(kw["sandbox"].home); (seen[-1] / "x").write_text("t"); raise RuntimeError("x")
         ctx = Ctx(ws=self.ws, cfg=self.cfg, llm=boom, prompts=ROOT / "prompts", quiet=True)
         state = {"slug": "app", "idea": "i", "cost_usd": 0.0, "steps": 0, "last_error": {}}
-        seen_home = None
         with self.assertRaises(RuntimeError):
             nodes.call(ctx, state, "holdout", "holdout", nodes.DONE, nodes.WRITE, private=True, max_scenarios=3)
         self.assertTrue(seen and not seen[0].exists())
@@ -3124,7 +3730,6 @@ class HoldoutDirConfinement(Base):
     def test_wrap_refuses_a_path_reached_through_a_symlink(self):
         link = self.out / "link"
         link.symlink_to(self.ws / ".git")
-        secret = self.out / "secret-dir"
         pol = sandbox.Policy(home=None, home_readable=(), deny_read=(), writable=(), network=False)
         for kw in ({"extra_writable": (link,)}, {"extra_writable": (link / "sub",)}):
             with self.assertRaisesRegex(ValueError, "writable path is reached through a symlink") as cm:
@@ -3864,7 +4469,7 @@ class Round5(Guarded):
             llm_ = FakeLLM(happy_script())
             ctx = Ctx(ws=self.ws, cfg=self.cfg, llm=llm_, prompts=ROOT / "prompts", quiet=True)
             g, real = build_graph(), nodes.research
-            def flaky(ctx, state, exc=exc):   # fails once with the exception, then behaves
+            def flaky(ctx, state, exc=exc, real=real):   # fails once with the exception, then behaves
                 if not state.get("tried"):
                     state["tried"] = True
                     raise exc
@@ -4240,7 +4845,6 @@ class SandboxCheck(Base):
             res = dict(cli.sandbox_check(self.cfg_bwrap(), self.ws))
         self.assertFalse(res["session: the IPC namespace is private"])
         self.assertFalse(res["command: the IPC namespace is private"])
-        real_pre = sandbox.preexec
         with mock.patch.object(sandbox, "preexec", side_effect=lambda then=None: then or (lambda: None)):
             res = dict(cli.sandbox_check(self.cfg_bwrap(), self.ws))
         self.assertFalse(res["session: the session keyring is empty (nothing is inherited)"])
@@ -4710,8 +5314,8 @@ class GitSandbox(unittest.TestCase):
             gitops.git(self.ws, "status", "--porcelain", stdin=b"in")
         self.assertEqual(run.call_args.args[0], [
             "git", "--literal-pathspecs", f"--attr-source={gitops.EMPTY_TREE}", "-c", "core.quotepath=off", "-c", "core.fsmonitor=false",
-            "-c", "core.hooksPath=/dev/null", "-c", "diff.ignoreSubmodules=all", "-c", "commit.gpgsign=false", "-c", "tag.gpgSign=false",
-            "-c", "submodule.recurse=false", "-c", "core.autocrlf=false", "status", "--ignore-submodules=all", "--porcelain"])
+            "-c", "core.hooksPath=/dev/null", "-c", "diff.ignoreSubmodules=all", "status",
+            "--ignore-submodules=all", "--porcelain"])
         self.assertIsNone(run.call_args.kwargs["env"])
         self.assertEqual(run.call_args.kwargs["cwd"], self.ws)
 
@@ -5414,6 +6018,9 @@ class Round7Result(unittest.TestCase):
     def test_4_a_timeout_is_charged_the_whole_budget(self):
         class Slow:
             pid, returncode, calls = 99999999, -9, 0
+            stdin = stdout = stderr = None
+            def wait(self, *a, **k): return self.returncode
+            def kill(self): pass
             def __init__(self, *a, **k): pass
             def communicate(self, *a, **k):
                 Slow.calls += 1
@@ -5457,6 +6064,9 @@ class Round7Budget(Base):
     def test_4_the_total_budget_still_triggers_after_repeated_timeouts(self):
         class Slow:
             pid, returncode = 99999999, -9
+            stdin = stdout = stderr = None
+            def wait(self, *a, **k): return self.returncode
+            def kill(self): pass
             def __init__(self, *a, **k): self.n = 0
             def communicate(self, *a, **k):
                 self.n += 1
@@ -5466,7 +6076,7 @@ class Round7Budget(Base):
         ctx = Ctx(ws=self.ws, cfg=self.cfg, llm=llm.claude_runner, prompts=ROOT / "prompts", quiet=True)
         state = {"slug": "app", "idea": "i", "cost_usd": 0.0, "steps": 1, "last_error": {}, "retries": {}}
         with mock.patch.object(subprocess, "Popen", Slow), via_communicate(), mock.patch.object(os, "killpg"):
-            for i in range(10):
+            for i in range(10):   # noqa: B007 used after loop
                 try:
                     nodes.call(ctx, state, "review", "review", nodes.DONE, nodes.READ)
                 except NodeError:
@@ -5543,6 +6153,9 @@ class Round9Charge(Base):
     def test_a_timeout_still_charges_the_cap(self):
         class Slow:
             pid, returncode, calls = 99999999, -9, 0
+            stdin = stdout = stderr = None
+            def wait(self, *a, **k): return self.returncode
+            def kill(self): pass
             def __init__(self, *a, **k): pass
             def communicate(self, *a, **k):
                 Slow.calls += 1
@@ -5634,6 +6247,9 @@ class TransientFailures(Base):
     def test_a_timeout_is_transient(self):
         class Slow:
             pid, returncode = 99999999, -9
+            stdin = stdout = stderr = None
+            def wait(self, *a, **k): return self.returncode
+            def kill(self): pass
         with mock.patch.object(llm, "_talk", side_effect=[subprocess.TimeoutExpired("claude", 1), ("", "")]), \
              mock.patch.object(llm.subprocess, "Popen", return_value=Slow()), mock.patch.object(llm.os, "killpg"):
             res = llm._run(["x"], "p", cwd=self.ws, timeout=1, log_path=self.ws / "l.json", sandbox=None, env=None, budget=1.0)
@@ -5883,7 +6499,7 @@ class Round7Bytecode(Base):
         class P(FakeProc):
             def __init__(self, argv, **kw): seen.append(kw["env"])
             def communicate(self, *a, **k): return "", None
-        with mock.patch.object(subprocess, "Popen", P):
+        with mock.patch.object(subprocess, "Popen", P), via_communicate():
             gate.run_cmd("true", self.ws, 5)
             gate.run_cmd("true", self.ws, 5, sandbox=sandbox.Policy(None, (), (), (), False))
         plain, boxed = seen
@@ -6239,6 +6855,13 @@ class SessionSocket(unittest.TestCase):
 class ReviewPrompt(Base):
     """The reviewer judges an export of HEAD: there are no ignored files to be shown, and the prompt says nothing of them."""
 
+    def test_the_review_prompt_tells_the_shape_of_a_command_that_is_allowed(self):
+        self.run_factory(happy_script())
+        prompt = " ".join(dict(self.llm.prompts)["review"].split())
+        self.assertIn("A command you run is one command: no `&&` or `;`, no command substitution or `<(...)`, no variable set on a line of its own, and no path outside this directory (`/tmp` included).", prompt)
+        self.assertIn("Wait for every subagent's report before you answer (never start one in the background)", prompt)
+        self.assertNotIn("no shell variable", prompt)   # a variable in front of a command (`PYTHONPATH=src python3 -m app`) is an allowed form of a stack build
+
     def test_the_review_prompt_has_no_section_about_ignored_files(self):
         self.run_factory(happy_script())
         prompt = dict(self.llm.prompts)["review"]
@@ -6402,7 +7025,7 @@ class Round10Walk(Base):
         fd = chain_fd(self.ws, ["gone"] + ["d" * 200] * 25)
         os.close(fd)
         self.assertTrue(gitops.sweep(self.ws))
-        with self.assertRaises(Exception):   # git itself cannot even list a path this long
+        with self.assertRaises(RuntimeError):   # git itself cannot even list a path this long
             gitops.git(self.ws, "clean", "-n", "-fd")
         nodes.discard(self.ctx)
         self.assertEqual(gitops.sweep(self.ws), [])
@@ -6581,7 +7204,7 @@ class Round10Login(Base):
         def implement(ws, n):
             attempts.append(n)
             raise sandbox.LoginExpiring("the stored Claude login expires in 3 minutes")
-        state, _ = self.run_factory(happy_script(implement=implement))
+        state, _ = self.run_factory(happy_script(implement=implement), login_wait=False)   # the wait has its own tests (`test_loginwait`)
         self.assertEqual(attempts, [1])                     # one attempt, not max_node_retries + 1
         self.assertEqual(state["node"], FAILED)
         self.assertEqual(state["failed_at"], "implement")
@@ -6593,19 +7216,16 @@ class Round10Login(Base):
         state, _ = self.run_factory(happy_script(implement=lambda ws, n: {"done": True, "summary": "ok"}), state=state)
         self.assertNotEqual(state["node"], FAILED)
 
-    def test_check_sandbox_refuses_a_build_that_would_begin_with_a_stale_login(self):
+    def test_check_login_refuses_a_build_that_would_begin_with_a_stale_login(self):
         cfg = {"sandbox": {"mode": "bwrap", "state_dir": str(Path(self.tmp.name) / "state")}, "total_budget_usd": 1,
                "timeouts_s": {"default": 600, "implement": 1800}}
         c = Ctx(ws=self.ws, cfg=cfg, llm=None, prompts=ROOT / "prompts", quiet=True)
         env = {k: v for k, v in os.environ.items() if k not in sandbox.SESSION_ENV_KEEP}
         def check(expires_in, **extra):
-            with mock.patch.object(sandbox, "available", return_value=None), \
-                 mock.patch.object(sandbox, "wrap", side_effect=lambda cmd, **kw: cmd), \
-                 mock.patch.object(sandbox, "ptrace_scope_problem", return_value=None), \
-                 mock.patch.object(sandbox, "REAL_CREDENTIALS", self.creds(expires_in)), \
+            with mock.patch.object(sandbox, "REAL_CREDENTIALS", self.creds(expires_in)), \
                  mock.patch.object(sandbox.time, "time", return_value=self.NOW), \
                  mock.patch.dict(os.environ, {**env, **extra}, clear=True):
-                cli.check_sandbox(c)
+                cli.check_login(c, {})
         with self.assertRaises(SystemExit) as cm:
             check(1800 + 299)                               # the longest session (1800 s) plus 300 s is not covered
         self.assertIn("expires in", str(cm.exception))
@@ -6616,6 +7236,36 @@ class Round10Login(Base):
         check(5, CLAUDE_CODE_OAUTH_TOKEN="t")               # a token in the environment is never stale
         c.cfg["sandbox"]["mode"] = "off"
         check(5)                                            # no sandbox: no login copy
+
+    def test_check_sandbox_no_longer_looks_at_the_login(self):
+        cfg = {"sandbox": {"mode": "bwrap", "state_dir": str(Path(self.tmp.name) / "state")}, "total_budget_usd": 1, "timeouts_s": {"default": 600}}
+        c = Ctx(ws=self.ws, cfg=cfg, llm=None, prompts=ROOT / "prompts", quiet=True)
+        with mock.patch.object(sandbox, "available", return_value=None), mock.patch.object(sandbox, "wrap", side_effect=lambda cmd, **kw: cmd), \
+             mock.patch.object(sandbox, "ptrace_scope_problem", return_value=None), mock.patch.object(sandbox, "REAL_CREDENTIALS", self.creds(5)), \
+             mock.patch.object(sandbox.time, "time", return_value=self.NOW):
+            cli.check_sandbox(c)   # the login is `check_login`'s, made inside the run's lock
+
+    def test_check_login_waits_with_the_state_and_charges_the_renewal(self):
+        cfg = {"sandbox": {"mode": "bwrap", "state_dir": str(Path(self.tmp.name) / "state")}, "total_budget_usd": 1, "login_wait": True,
+               "timeouts_s": {"default": 600}}
+        c = Ctx(ws=self.ws, cfg=cfg, llm=None, prompts=ROOT / "prompts", quiet=True)
+        clock = [self.NOW]
+        creds = self.creds(100)
+        c.clock = lambda: clock[0]
+        c.mono = lambda: clock[0]
+        c.sleep = lambda secs: clock.__setitem__(0, clock[0] + secs)
+        def renew(model):
+            creds.write_text(json.dumps({"claudeAiOauth": {"accessToken": "SECRET", "expiresAt": int((clock[0] + 8 * 3600) * 1000)}}))
+            return 0.01, "ok"
+        c.renew_login = renew
+        state = {"slug": "app", "cost_usd": 0.0}
+        env = {k: v for k, v in os.environ.items() if k not in sandbox.SESSION_ENV_KEEP}
+        with mock.patch.object(sandbox, "REAL_CREDENTIALS", creds), mock.patch.object(sandbox.time, "time", lambda: clock[0]), \
+             mock.patch.object(loginwait, "offset_s", lambda: 0), mock.patch.dict(os.environ, env, clear=True):
+            cli.check_login(c, state)
+        self.assertEqual(state["cost_by_node"]["login_renew"], 0.01)
+        self.assertEqual(state["timings"]["wait"]["login"]["n"], 1)
+        self.assertGreater(state["timings"]["wait"]["login"]["s"], 100)
 
 
 class Round10Gaps(unittest.TestCase):
@@ -6628,7 +7278,7 @@ class Round10Gaps(unittest.TestCase):
         pid = 99999999
 
         def poll(self): return 0
-        def wait(self, *a): return 0
+        def wait(self, *a, **k): return 0
 
     def test_talk_returns_what_was_waiting_when_the_process_had_already_exited(self):
         a, b = socket.socketpair()
@@ -6929,15 +7579,15 @@ class Round11Preflight(Base):
     def test_three_refusals_and_resumes_leave_the_counters_alone(self):
         creds = Path(self.tmp.name) / "creds.json"
         creds.write_text(json.dumps({"claudeAiOauth": {"accessToken": "SECRET-A", "refreshToken": "SECRET-R",
-                                                       "expiresAt": int((time.time() + 600) * 1000)}}))
+                                                       "expiresAt": int((time.time() + 1500) * 1000)}}))
         self.cfg["sandbox"] = {"mode": "bwrap", "state_dir": str(Path(self.tmp.name) / "state")}
         env = {k: v for k, v in os.environ.items() if k not in sandbox.SESSION_ENV_KEEP}
-        sessions = []
+        sessions = []   # 1500 s: enough for the plan review (900 s and the margin), not for an implement session (1800 s)
         script = happy_script(implement=lambda ws, n: sessions.append(n) or {"done": True, "summary": "ok"})
         state = None
         with mock.patch.object(sandbox, "REAL_CREDENTIALS", creds), mock.patch.dict(os.environ, env, clear=True):
             for refusal in range(3):
-                state, _ = self.run_factory(script, state=state)
+                state, _ = self.run_factory(script, state=state, login_wait=False)   # the wait has its own tests (`test_loginwait`)
                 self.assertEqual(state["node"], FAILED, refusal)
                 self.assertEqual(state["failed_at"], "implement")
                 self.assertIn("stored Claude login expires in", state["failure"])
@@ -6969,11 +7619,28 @@ class Round11Preflight(Base):
         with mock.patch.object(sandbox, "REAL_CREDENTIALS", creds), mock.patch.dict(os.environ, env, clear=True), \
                 mock.patch.object(nodes, "run_gate", forbidden), mock.patch.object(nodes.hs, "run_scenarios", forbidden), \
                 mock.patch.object(nodes, "run_holdouts", forbidden):
-            state, _ = self.run_factory(happy_script(), state=state)
+            state, _ = self.run_factory(happy_script(), state=state, login_wait=False)
         self.assertEqual(ran, [])
         self.assertEqual(state["node"], FAILED)
         self.assertEqual(state["failed_at"], "review")
         self.assertIn("stored Claude login expires in", state["failure"])
+        self.assertEqual(state.get("review_rounds", 0), 0)
+
+    def test_review_asks_for_a_login_that_outlasts_its_session_and_the_arbiters(self):
+        timeouts = self.cfg["timeouts_s"]
+        review, arbiter = timeouts.get("review", timeouts["default"]), timeouts.get("holdout_arbiter", timeouts["default"])
+        creds = Path(self.tmp.name) / "creds.json"   # good for the review session and the margin, not for the arbiter's session after it
+        creds.write_text(json.dumps({"claudeAiOauth": {"accessToken": "A", "refreshToken": "R",
+                                                       "expiresAt": int((time.time() + review + sandbox.LOGIN_MARGIN_S + arbiter // 2) * 1000)}}))
+        self.cfg["sandbox"] = {"mode": "bwrap", "state_dir": str(Path(self.tmp.name) / "state")}
+        env = {k: v for k, v in os.environ.items() if k not in sandbox.SESSION_ENV_KEEP}
+        def forbidden(*a, **k):
+            raise AssertionError("work done before the login check")
+        state = {"slug": "app", "idea": "x", "cost_usd": 0.0, "node": "review", "baseline": "HEAD"}
+        with mock.patch.object(sandbox, "REAL_CREDENTIALS", creds), mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(nodes, "run_gate", forbidden), mock.patch.object(nodes, "run_holdouts", forbidden):
+            state, _ = self.run_factory(happy_script(), state=state, login_wait=False)
+        self.assertEqual((state["node"], state["failed_at"]), (FAILED, "review"))
         self.assertEqual(state.get("review_rounds", 0), 0)
 
     def test_no_sandbox_no_login_copy_no_check(self):
@@ -7594,6 +8261,21 @@ class Exports(Base):
         self.assertEqual([p.name for p in dest.iterdir()], [".git"])
 
     @BWRAP
+    def test_the_marker_is_renamed_into_place_whole_and_a_rename_that_fails_leaves_none(self):
+        ctx = self.ctx(); t = self.tree({"a": "1"})
+        with mock.patch.object(export.safefs, "replace", side_effect=OSError("no rename")):
+            with self.assertRaises(OSError):
+                export.prepared(ctx, t, setup_cmd="echo hi > made")
+        self.assertEqual([p.name for p in ctx.export_root.iterdir() if p.name.endswith(".ok")], [])   # never a marker written in place
+        d1, s1 = export.prepared(ctx, t, setup_cmd="echo hi > made")
+        self.assertTrue(s1.ok)
+        self.assertTrue(d1.with_name(d1.name + ".ok").read_text().split()[0])
+        self.assertFalse(d1.with_name(d1.name + ".ok.tmp").exists())
+        (d1 / "stamp").write_text("x")
+        d2, _ = export.prepared(ctx, t, setup_cmd="echo hi > made")
+        self.assertTrue((d2 / "stamp").exists())                       # the marker reads as before: reused
+
+    @BWRAP
     def test_prepared_is_cached_by_tree_and_setup_and_rebuilt_without_its_marker(self):
         ctx = self.ctx(); t = self.tree({"a": "1"})
         d1, s1 = export.prepared(ctx, t, setup_cmd="echo hi > made")
@@ -7699,7 +8381,7 @@ class Exports(Base):
 
     @BWRAP
     def test_the_home_is_wiped_when_found_even_when_the_setup_does_not_run(self):
-        ctx = self.ctx(); t = self.tree({"a": "1"})
+        ctx = self.ctx(); self.tree({"a": "1"})
         ctx.setup_home.mkdir(parents=True); (ctx.setup_home / "old-file").write_text("x")
         nodes.intake(ctx, {"idea": "i"})
         self.assertFalse(ctx.setup_home.exists())
@@ -8705,7 +9387,7 @@ class IssueStatusesFromHead(Base):
         self.assertLess(self.llm.calls.index("implement"), self.llm.calls.index("review"))
 
     def test_the_issue_is_given_up_on_at_the_attempt_cap_not_routed_past(self):
-        state, _ = self.run_factory(happy_script(implement=self.marks_all_done(green_from=99)), max_attempts_per_issue=2)
+        state, _ = self.run_factory(happy_script(implement=self.marks_all_done(green_from=99)), max_attempts_per_issue=2, max_review_rounds=1)
         self.assertEqual(state["node"], END, state.get("failure"))
         self.assertEqual(state["issue_attempts"]["001-thing-1.md"], 2)
         self.assertEqual(self.statuses()["001-thing-1.md"], "blocked")
@@ -8793,7 +9475,7 @@ class IssueStatusesFromHead(Base):
     def test_restore_path_fails_rather_than_leave_the_path_when_git_cannot_name_head(self):
         gitops.init(self.ws)   # no commit: rev-parse fails, as it would on any git failure
         write(self.ws, "issues/999-planted.md", "x\n")
-        with self.assertRaises(Exception):
+        with self.assertRaises(NodeError):
             gitops.restore_path(self.ws, "issues")
 
     def test_restore_path_fails_rather_than_empty_the_path_when_git_cannot_list_head(self):
@@ -8805,7 +9487,7 @@ class IssueStatusesFromHead(Base):
             if a[:1] == ("ls-tree",):
                 raise RuntimeError("git failed")
             return real(ws, *a, **k)
-        with mock.patch.object(gitops, "git", failing), self.assertRaises(Exception):
+        with mock.patch.object(gitops, "git", failing), self.assertRaises(NodeError):
             gitops.restore_path(self.ws, "issues")
         self.assertTrue((self.ws / "issues/001-x.md").exists())
 
@@ -8818,7 +9500,7 @@ class IssueStatusesFromHead(Base):
         def implement(ws, n):
             add_test(ws, "feat", "self.assertEqual(1, 2)")
             return {"done": True, "summary": "red"}
-        state, _ = self.run_factory(happy_script(implement=implement, ship=ship), max_attempts_per_issue=1)
+        state, _ = self.run_factory(happy_script(implement=implement, ship=ship), max_attempts_per_issue=1, max_review_rounds=1)
         self.assertEqual(state["node"], END, state.get("failure"))
         self.assertEqual(set(self.statuses().values()), {"blocked"})
         self.assertIn("blocked: 2", (self.ws / "docs/FACTORY-REPORT.md").read_text())
@@ -9040,7 +9722,7 @@ class Verdict(Base):
         self.cfg["use_holdouts"] = True
         review = lambda ws, n: {"verdict": "ship", "summary": "s", "findings": [],
                                 "holdout_disputes": [{"id": "US-2.3", "reason": "wrong", "evidence": "e"}]}
-        state, _ = self.ran(happy_script(holdout=writes([scen("US-2.3", False)]), review=review))
+        state, _ = self.ran(happy_script(holdout=writes([scen("US-2.3", False)]), review=review, holdout_arbiter=NO_ANSWER))
         self.assert_partial(state, "disputed")
         self.assertIn("## Disputed holdout scenarios", self.report())
 
@@ -9139,7 +9821,10 @@ class EventLog(Base):
         state, ctx = self.run_factory(happy_script(holdout=writes([scen("US-1.1", True), scen("US-2.3", False)])))
         ev = self.events(ctx)
         kinds = {e["kind"] for e in ev}
-        self.assertEqual(kinds, {"node_start", "node_end", "gate", "commit", "issue_status", "review", "holdout_run", "bound_hit", "verdict"})
+        # `holdout_arbitrated` since 2026-12-18: US-2.3 fails again after its fix issue is done, and a scenario that does is
+        # arbitrated without waiting for the reviewer to dispute it.
+        self.assertEqual(kinds, {"node_start", "node_end", "gate", "commit", "issue_status", "review", "holdout_run", "bound_hit", "verdict",
+                                 "holdout_arbitrated"})
         starts = [e["node"] for e in ev if e["kind"] == "node_start"]
         ends = [e for e in ev if e["kind"] == "node_end"]
         self.assertEqual(starts, [e["node"] for e in ends])
@@ -9866,6 +10551,20 @@ class SessionCheck(Base):
         self.assertEqual(len(results), 4)
         self.assertTrue(any("claude 2.1.334" in n for n in notes))
         self.assertTrue(any("No instructions" in n for n in notes))
+
+    def test_with_the_sandbox_on_the_check_shows_the_session_both_plugins_it_loads(self):
+        seen: list = []
+        self.cfg["sandbox"] = {"mode": "bwrap", "state_dir": str(Path(self.tmp.name) / "state")}
+
+        def runner(prompt, **kw):
+            seen.append(kw)
+            return kw["parse"](stream(RECORDED_INIT, RECORDED_RESULT), 0, kw["budget"], stderr="")
+        with mock.patch.object(cli.sandbox, "available", lambda: ""):
+            cli.session_check(self.cfg, runner)
+        (call,) = seen
+        self.assertEqual(call["plugin_dir"], (cli.ROOT / "plugin", cli.ROOT / "plugin-stack"))
+        for directory in call["plugin_dir"]:   # a plugin directory the sandbox hides is a "path not found" plugin error in the real session
+            self.assertIn(directory, call["sandbox"].home_readable)
 
     def test_a_session_that_obeyed_agents_md_fails(self):
         results, _ = self.check(stream(RECORDED_INIT, {**RECORDED_RESULT, "result": "@MARKER@ hello"}))
@@ -11089,10 +11788,10 @@ class BenchResume(BenchBase):
 
     def test_a_sweep_being_worked_on_by_a_live_process_cannot_be_resumed_beside_it(self):
         sweep = self.interrupted_sweep()
-        (self.bench_root() / sweep / "lock").write_text(str(os.getpid()))
-        with self.assertRaises(bench.BenchError):
-            self.resume(sweep)
-        self.assertEqual(self.llms, [])
+        with held_lock(self.bench_root() / sweep / "lock"):   # a live process holds the sweep's lock (the kernel's, not a pid in a file)
+            with self.assertRaises(bench.BenchError):
+                self.resume(sweep)
+            self.assertEqual(self.llms, [])
         (self.bench_root() / sweep / "lock").write_text("99999999")   # a crashed process: stale
         self.resume(sweep)
         self.assertFalse((self.bench_root() / sweep / "lock").exists())
@@ -11432,7 +12131,8 @@ class CriterionCoverageFromHoldouts(Base):
         self.assertNotIn("SECRET-MARKER", text)
         self.assertEqual(state["claims"][made[0].name], ["US-2.3"])
         for node, prompt in self.llm.prompts:
-            self.assertNotIn("SECRET-MARKER", prompt, node)
+            if node not in ("holdout_arbiter", "holdout_support"):   # the arbiter's private session is shown the scenario it judges, by design (tests/test_holdout_disputes.py)
+                self.assertNotIn("SECRET-MARKER", prompt, node)
         self.assertNotIn("SECRET-MARKER", ctx.state_path.read_text())
         self.assertNotIn("SECRET-MARKER", gitops.git(self.ws, "log", "--all", "-p"))
 
@@ -11455,7 +12155,7 @@ class CriterionCoverageFromHoldouts(Base):
         for finding_ids in (["US-2.3-empty"], ["US-2.3-empty", "US-2.3"]):
             self.setUp()
             f = {"severity": "major", "title": "t", "detail": "d", "evidence": "ran it", "holdout_ids": finding_ids}
-            review = lambda ws, n: {"verdict": "changes", "summary": "s", "findings": [f] if n == 1 else []}
+            review = lambda ws, n, f=f: {"verdict": "changes", "summary": "s", "findings": [f] if n == 1 else []}
             state, _ = self.run_factory(criteria_script(holdout=writes([scen("US-1.1", True), scen("US-2.3-empty", False)]),
                                                         review=review), max_review_rounds=2)
             made = [p for p, _ in list_issues(self.ws) if p.name.startswith("003")]
@@ -11670,7 +12370,8 @@ class SpecConflict(Base):
 
     def test_a_confirmed_conflict_stays_blocked_and_is_not_asked_again(self):
         verdicts = [{"issue": "001-thing-1.md", "confirmed": True, "reason": "real", "evidence": "PRD"}]
-        state, _ = self.run_factory(criteria_script(implement=self.conflicting(), review=self.review_verdicts(verdicts)))
+        # `max_prd_amendments=0`: no amendment, so a confirmed conflict is what it was before the `amend` node (tests/test_prd_amend.py has the rest)
+        state, _ = self.run_factory(criteria_script(implement=self.conflicting(), review=self.review_verdicts(verdicts)), max_prd_amendments=0)
         self.assertEqual(state["conflicts"]["001-thing-1.md"]["verdict"], "confirmed")
         self.assertEqual(self.statuses()["001-thing-1.md"], "blocked")
         self.assertEqual(state["outcome"], "partial")
@@ -11687,7 +12388,8 @@ class SpecConflict(Base):
         self.assertEqual(len(new), 1)
         self.assertEqual(self.statuses()[new[0]], "done")
         self.assertIn("different screens", (self.ws / "issues" / new[0]).read_text())
-        self.assertEqual(state["outcome"], "partial")   # the original issue is still blocked by the claim
+        self.assertEqual(state["refiled"], {"001-thing-1.md": new[0]})   # E6: the new issue is the old one filed again, and it is done
+        self.assertEqual(state["outcome"], "complete")   # the old issue stays blocked, but its replacement delivered it
         self.assertIn("refuted", self.report())
 
     def test_a_refutation_without_evidence_does_not_count(self):
@@ -11710,7 +12412,10 @@ class SpecConflict(Base):
         self.assertEqual(set(self.statuses().values()), {"blocked"})
         self.assertEqual(state["outcome"], "partial")
         self.assertEqual(set(state["blocked_reason"].values()), {"spec_conflict"})
-        self.assertEqual(self.llm.calls.count("review"), 1)
+        # the review round, then the one judging round for the claims it left unanswered (once a run: it cannot loop)
+        self.assertEqual(self.llm.calls.count("review"), 2)
+        self.assertIs(state["judging_done"], True)
+        self.assertIn("2 issue(s) blocked by a claimed spec conflict (2 claimed, not judged)", state["partial_reasons"])
 
     def test_the_run_cap_still_counts_conflicts(self):
         state, _ = self.run_factory(criteria_script(implement=self.conflicting(when=lambda n: True)), max_implement_runs=1)
@@ -11747,16 +12452,17 @@ class SpecConflict(Base):
         self.assertNotIn("tests/test_x.py", gitops.git(self.ws, "ls-files").split())
 
 
-def edges(spec: dict, covers: dict | None = None, status: dict | None = None):
+def edges(spec: dict, covers: dict | None = None, status: dict | None = None, body: str = ""):
     """An `issues` agent whose issues 00N declare `blocked_by: [..]` as given in `spec` ({N: "001, 002"}; None declares
-    none). `covers` and `status` are per issue number too."""
+    none). `covers` and `status` are per issue number too; `body` is written under each heading (an issue file over the cap
+    that has none and names no criterion is a stub the node removes)."""
     def issues(ws, n):
         for i in range(1, max(spec) + 1):
             by = spec.get(i)
             extra = (f"blocked_by: [{by}]\n" if by is not None else "") \
                 + (f"covers: [{covers[i]}]\n" if covers and i in covers else "")
             st = (status or {}).get(i, "open")
-            write(ws, f"issues/00{i}-thing-{i}.md", f"---\nid: 00{i}\ntitle: thing {i}\nstatus: {st}\n{extra}---\n# thing {i}\n")
+            write(ws, f"issues/00{i}-thing-{i}.md", f"---\nid: 00{i}\ntitle: thing {i}\nstatus: {st}\n{extra}---\n# thing {i}\n{body}")
         return {"summary": "ok"}
     return issues
 
@@ -11767,6 +12473,10 @@ class DependencyEdges(Base):
     README guarantees touched: G3 (a status commit holds only orchestrator-written issue files, and a workspace copy
     that disagrees with HEAD changes nothing), G6 (the marking uses no implement run, attempt or budget, and ends the
     loop: every open issue is blocked in one commit)."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg["max_review_rounds"] = 1   # the last round ships what is blocked as it is: a review with a round to spare files blocked issues again (`StragglersRefiled`)
 
     def order(self):
         """The issues in the order they were committed done."""
@@ -11952,7 +12662,8 @@ class DependencyEdges(Base):
         self.assertEqual(state["tag"], "v0.1.0-partial")
 
     def test_a_deferred_blocker_never_completes_so_its_dependent_is_blocked(self):
-        state, _ = self.run_factory(happy_script(issues=edges({1: None, 2: "003", 3: None})), max_issues=2)
+        state, _ = self.run_factory(happy_script(issues=edges({1: None, 2: "003", 3: None}, body="\nBuild thing, then show it on the screen.\n")), max_issues=2)   # a body: the third is work that was cut, not a stub
+        self.assertEqual(self.llm.calls.count("issues"), 2)   # three files over a cap of two: the count is retried once (the session wrote the same again), then deferred
         self.assertEqual(self.statuses(), {"001-thing-1.md": "done", "002-thing-2.md": "blocked", "003-thing-3.md": "deferred"})
         self.assertEqual(state["blocked_reason"], {"002-thing-2.md": "dependency"})
         self.assertEqual(self.llm.calls.count("implement"), 1)
@@ -12039,7 +12750,7 @@ class DependencyEdges(Base):
                 return {"verdict": "changes", "summary": "s", "findings": [
                     {"severity": "major", "title": "fix it\nblocked_by: [001]", "detail": "d", "evidence": "e"}]}
             return {"verdict": "ship", "summary": "ok", "findings": []}
-        self.run_factory(happy_script(issues=edges({1: None, 2: "001"}), review=review))
+        self.run_factory(happy_script(issues=edges({1: None, 2: "001"}), review=review), max_review_rounds=2)
         new = [n for n in self.statuses() if n.startswith("003")]
         self.assertEqual(len(new), 1)
         self.assertIsNone(nodes.front_list(gitops.git(self.ws, "show", f"HEAD:issues/{new[0]}"), "blocked_by"))
@@ -12143,6 +12854,16 @@ class PlanGate(PlanGateBase):
         self.assertEqual(self.llm.calls.count("scaffold"), 1)
         self.assertEqual(cli.exit_code(state), 0)
 
+    def test_approve_meeting_a_wrapper_that_could_not_start_says_one_line_and_changes_nothing(self):
+        self.paused_run()
+        before = self.state()
+        with mock.patch.object(cli, "commit_operator_edit", side_effect=sandbox.EnvironmentFailed("git status: the sandbox wrapper could not start the command")):
+            code, out = self.main("approve", "app")
+        self.assertIsInstance(code, str)
+        self.assertIn("sandbox wrapper could not start a command", code)
+        self.assertIn("run the command again", code)
+        self.assertEqual(self.state(), before)   # still paused, no intervention recorded
+
     def test_the_holdout_writer_runs_only_after_approval(self):
         self.cfg["use_holdouts"] = True
         self.paused_run()
@@ -12180,8 +12901,8 @@ class PlanGate(PlanGateBase):
 
     def test_approve_is_refused_while_a_run_is_active(self):
         self.paused_run()
-        (self.ctx().run_dir / "lock").write_text(str(os.getpid()))   # a live process holds the run lock
-        code, _ = self.main("approve", "app")
+        with held_lock(self.ctx().run_dir / "lock"):   # a live process holds the run lock (the kernel's, not a pid in a file)
+            code, _ = self.main("approve", "app")
         self.assertIn("another factory run", str(code))
         self.assertIn("paused", self.state())
         self.assertEqual(self.llm.calls.count("scaffold"), 0)
@@ -13338,7 +14059,7 @@ class RetroSession(PlanGateBase):
             self.cfg["session_isolation"] = configured
             self.fresh_workspace()
             real = FakeLLM.__call__
-            with mock.patch.object(FakeLLM, "__call__", lambda s, prompt, **kw: (seen.append((kw["log_path"].stem.split("-", 1)[1], kw["isolation"])), real(s, prompt, **kw))[1]):
+            with mock.patch.object(FakeLLM, "__call__", lambda s, prompt, *, real=real, **kw: (seen.append((kw["log_path"].stem.split("-", 1)[1], kw["isolation"])), real(s, prompt, **kw))[1]):
                 self.main("new", "an idea", "--slug", "app", script=retro_script(GOOD_LESSON))
             self.assertEqual([i for n, i in seen if n == "retro"][-1], expected)
 
@@ -13501,7 +14222,7 @@ class RetroSession(PlanGateBase):
         self.cfg["retro"] = {"enabled": True}
         retro.run(self.ctx(llm=self.llm), state)
         changed = {k for k in set(before) | set(state) if before.get(k) != state.get(k)}
-        self.assertEqual(changed, {"cost_usd", "cost_by_node", "sessions", "node_seconds", "retro"})
+        self.assertEqual(changed, {"cost_usd", "cost_by_node", "sessions", "node_seconds", "timings", "retro"})   # its session's time is recorded as its cost is
 
     # ---------------------------------------------------------------- nothing reads the lessons
 
@@ -13729,7 +14450,7 @@ class LessonPropose(unittest.TestCase):
 
     LESSON = {"id": "app.1", "observation": "Implementers keep running npm install.", "evidence": "3 denied calls in implement",
               "target": {"kind": "prompt", "name": "implement"}, "deterministic": False, "check": ""}
-    OLD = "keep the signatures exactly as written."
+    OLD = "Load the skill `factory:tdd` and follow it."   # a sentence that stands once in prompts/implement.md
 
     def setUp(self):
         gitops.configure(None)
@@ -13748,7 +14469,7 @@ class LessonPropose(unittest.TestCase):
         d.mkdir(parents=True, exist_ok=True)
         (d / f"{slug}.json").write_text(json.dumps({"version": 1, "slug": slug, "outcome": "complete", "lessons": list(lessons), **over}))
 
-    def edit(self, old=None, new="keep the signatures exactly as written. Never run npm install; the sandbox has no network."):
+    def edit(self, old=None, new="Load the skill `factory:tdd` and follow it. Never run npm install; the sandbox has no network."):
         return {"edits": [{"old": old or self.OLD, "new": new}]}
 
     def propose(self, out=None, lesson="app.1", **kw):
@@ -14398,7 +15119,7 @@ class DenyListShell(ExperimentFlagsBase):
         self.cfg["experiments"] = {"deny_list_shell": True}   # the file changed since: that run did not ask
         state, _ = self.run_factory(happy_script(), state=old)
         self.assertEqual(state["node"], END)
-        self.assertEqual(self.llm.allowed["implement"], nodes.CODE_BASH)
+        self.assertEqual(self.llm.allowed["implement"], [*nodes.CODE_BASH, llm.RM_ALLOW])   # no experiment ran: the usual list, and `rm` the sandbox allows
 
 
 class SkipResearch(ExperimentFlagsBase):
@@ -14833,6 +15554,7 @@ class PerIssueHoldout(ExperimentFlagsBase):
         super().setUp()
         self.cfg["use_holdouts"] = True
         self.cfg["max_review_rounds"] = 0   # a failing final holdout would send the run back to implement: not what is counted here
+        self.cfg["leftover_check"] = False   # `ok.txt` is a marker only the hidden scenarios read: it is no file of a build, and an extra session would change what is counted
 
     def scenarios(self, *ids):
         return [{"id": i, "title": f"title of {i}", "cmd": f"test -f {self.OK}", "expect": {"exit_code": 0}} for i in ids]
@@ -15873,12 +16595,12 @@ class StackedGate(StackedBase):
 
 
 # sha256 of the prompts as they were before stacks (git show 4ba5fa9:prompts/<name>.md): with its placeholder taken out, a
-# prompt that has one must still be exactly this text
+# prompt that has one must still be exactly this text (`implement` as of 2026-12-17: the history form that shows a commit's body, and the list of the other issues)
 PROMPTS_BEFORE_STACKS = {
-    "scaffold": "d998c0f78b8b27cbf772859e88f0b436c5811fa907c3a4d62423c09d85744678",
+    "scaffold": "18135659e2c71230545d542a8e4e7b5d264264d745e4a2dce7178474493c25c1",   # changed on purpose (2026-12-18): the smoke test asserts only what the scaffold itself guarantees, never a behaviour an issue will define
     "decide": "c59ed9743ccf828ec47e95e31572ed555db479cfc66169be50ef6ca92247526b",
-    "implement": "72d5c1ac16cf2c8193cccbb29650787a11b45be2450cd9c354ca9fb8b55e4916",
-    "issues": "224d0502041bdf2879a80b01bf14b8e60aa06d122f2d702d9d9b383efaa341ff",
+    "implement": "1f42db3665ff8d9af1402255aa7c266976edfd718e61de2e26d30bfd2e73ede4",   # changed on purpose (2026-12-20): a criterion that asks to show a test fails without some code is the factory's (mutation check) or the review's to judge, not the session's; an issue that only asks for a test the code already has is done by changing nothing. Before that (2026-12-18): the gates win over a line of Interfaces or a technical-design signature that a stage rule forbids (the nearest form is built, the deviation reported, done is true); and what a spec conflict is (two places of the PRD that cannot both hold), and a test never pins that something is absent or not yet available
+    "issues": "26aa28e3c937ba70e86fed472fc3b50b2c1e56b9d073ff38e325d0f6050f5071",   # changed on purpose: the most criteria one issue may list ($max_covers, taken out like the stack placeholders)
 }
 
 
@@ -15925,7 +16647,7 @@ class PluginsOfARun(StackedRunHelpers):
         state, _ = self.run_stack_build()
         self.assertEqual(state["node"], END, state.get("failure"))
         by_node = {}
-        for node, dirs in zip(self.llm.calls, self.llm.plugin_dirs):
+        for node, dirs in zip(self.llm.calls, self.llm.plugin_dirs, strict=True):
             by_node.setdefault(node, set()).add(dirs)
         self.assertEqual(by_node["decide"], {ROOT / "plugin"})                      # the stack is chosen by this session
         for node in ("scaffold", "implement", "review"):
@@ -16154,7 +16876,7 @@ class StacksOffChangesNothing(Base):
     def test_the_prompts_with_their_placeholders_taken_out_are_what_they_were_before_stacks(self):
         for name, digest in PROMPTS_BEFORE_STACKS.items():
             text = (ROOT / "prompts" / f"{name}.md").read_text()
-            self.assertEqual(hashlib.sha256(text.replace("$stack_guide", "").replace("$stack_choice", "").replace("$stack_kinds", "").replace("$service_choice", "").encode()).hexdigest(), digest, name)   # the two placeholders of services (A2) are empty too
+            self.assertEqual(hashlib.sha256(text.replace("$stack_guide", "").replace("$stack_choice", "").replace("$stack_kinds", "").replace("$service_choice", "").replace("$max_covers", "").encode()).hexdigest(), digest, name)   # the two placeholders of services (A2) are empty too
 
     def test_a_whole_run_renders_every_prompt_with_no_trace_of_a_stack(self):
         state, _ = self.run_factory(happy_script())
@@ -17006,7 +17728,7 @@ class RedCheckOutcomes(RedCheckBase):
                 self.setUp()
                 self.start()
                 self.assertIsNone(stacks.load(self.stacks_dir, "demo").test_paths)
-                g, check = self.check(lambda ws: [write(ws, path, "x = 1\n"), write(ws, "app.py", GREET_APP)])
+                g, check = self.check(lambda ws, path=path: [write(ws, path, "x = 1\n"), write(ws, "app.py", GREET_APP)])
                 self.assertEqual((check.outcome, check.changed), ("not_red", (path,)) if counts else ("no_tests", ()))
 
     def test_with_test_paths_only_those_paths_are_tests(self):
@@ -18325,7 +19047,6 @@ class NoStackSaidSo(StackedRunHelpers):
         self.assertNotIn("No stack", (self.ws / "docs/FACTORY-REPORT.md").read_text())
 
     def test_a_retried_decide_says_it_once(self):
-        calls = {"n": 0}
 
         def decide(ws, n):
             write(ws, "docs/decisions.md", "# Decisions\n")
@@ -18468,14 +19189,14 @@ class ResumeProbesTheToolsAgain(StackedBase):
 
 
 # The prompt files that no stack placeholder is in, as they were when `prompts/stack/` came: with the blocks wired in, a build
-# without a stack renders them unchanged (see `StackPromptBlocks`).
+# without a stack renders them unchanged (see `StackPromptBlocks`). `review` as of 2026-12-17: the follow-ups of earlier rounds and `done_when` and `$scope`; `prd` as of 2026-12-17: the limit on its criteria.
 PROMPTS_BEFORE_BLOCKS = {
     "_rules": "21d5068f69dd10b75631db241207aec15f3b8a9d7e02bb25124cd8f5728c71da",
     "research": "314d6c35653779fa2e076d5dd45d8cb5a448c61f94b21f3c3353e601e26f5fa2",
-    "prd": "a492d98833f0be88c53c1fad6aca7fb9f2f9bd918b11ac6e4d3166568bb1cb31",
-    "plan_review": "5a949814c657805e3fe21f4a6907581cc34238e582a1dd465573c2209cc059d1",
-    "holdout": "b92f2af475fba1f852a9f152e317fdc815392bf2ee2543a852d03ec997b820df",   # changed twice, on purpose, for every build: the scenario commands run under POSIX sh (the third hardening, T6); the writer is told a scenario's time and file size limits (the last fixes, L5)
-    "review": "ed87f2da423ffd22a2fb6b43cc6398309711d7639b32981c29555e51b6ac8072",   # changed on purpose: the section of the cases the frozen-tests check could not run again ($frozen_cases, "(none)" in a build without them)
+    "prd": "54cc01dbee20dd32beb2d0e7721c493b1506c0d7761cffe58d984e6b186aeb10",   # changed on purpose (2026-12-20): the step changes docs/PRD.md and no other file, a decision goes into the PRD; before that: an invariant of the data model that an output rule of the brief depends on is made true by the product: for each way data enters that accepts input which breaks it the PRD says where and has a criterion that feeds such input through that way; before that: the sentence that tells the session the most criteria the build can claim and the target below it ($max_criteria, $target_criteria); and (2026-12-19) the rule that a complete list of the brief gets nothing added and that an invariant of the PRD's own design never makes the product refuse what the brief accepts
+    "plan_review": "f88b3dab09177c1f91f0ec07766d1b9ee7890fe4d7d71a1ccfc72ac52a3b7590",   # changed on purpose (2026-12-20): a problem is a data-model invariant an output rule depends on, when some way data enters accepts input that breaks it and the PRD has no stated place and criterion for it; before that (2026-12-18, again): a problem that is a contradiction between two PRD lines cites both as docs/PRD.md:<line>; earlier (E1): the reviewer works the PRD's concrete examples out from its own rules and fixtures
+    "holdout": "693c95848e08846a4ef13bf9104d37bda29094cfbb5fe2bc4d07fc041c495bca",   # changed on purpose (2026-12-19): a scenario whose expected result is empty output carries a positive control in the same `cmd`; before that, (2026-12-18) a scenario that brings its own helper names every file the helper opens exactly as the helper builds the name
+    "review": "83912995b235992947b25fdcd795b1917a5ebd6718bf9fa0d17a41eea78c77fe",   # changed on purpose (2026-12-20): the session is told the shape of a command that is allowed (one command; no `&&`, `;`, substitution, `<(...)`, variable set on its own line or path outside the directory) and to answer once, after every subagent report has arrived; before that (2026-12-20): an output rule of the PRD must hold for data that came in through every way the app takes data, tried with run_cmd on one accepted input that breaks the invariant; before that (2026-12-19): a finding whose hidden check was corrected is judged again; before that, (2026-12-18, again): the gates win over signatures (a claim about a stage and no criterion is refuted; a reported deviation is no finding and no not-closed answer); earlier: the section of the cases the frozen-tests check could not run again ($frozen_cases, "(none)" in a build without them); and the sentence that left `done_when` out for a finding about a hidden check is gone (E3); and $scope, which is empty in round 1 and in any round the orchestrator cannot scope, and in a later round says which range to read (E5); 2026-12-18: a withdrawal cites a line of a criterion or a rule and repeats its words; 2026-12-18: a finding about the PRD itself carries `prd_lines` and takes the amend road, and a contradiction about where code lives is a minor note
     "ship": "5ae91a15bbbc115e7a27a8344b3b4922050836b3a891606f6fb66f2d95c58d0d",
 }
 BLOCK_NODES = ("decide", "prd", "plan_review", "issues", "implement", "review")
@@ -18601,7 +19322,7 @@ class StackPromptBlocks(StackedRunHelpers):
         with_blocks = self.rendered()
         without = self.without_blocks(self.script())
         self.assertEqual([n for n, _ in with_blocks], [n for n, _ in without])
-        for (node, got), (_, bare) in zip(with_blocks, without):
+        for (node, got), (_, bare) in zip(with_blocks, without, strict=True):
             if node in BLOCK_NODES:
                 self.assertTrue(got.startswith(bare.rstrip("\n")), node)
                 self.assertTrue(got.endswith("\n" + block_text(node)), node)
@@ -18628,7 +19349,7 @@ class StackPromptBlocks(StackedRunHelpers):
         without = self.without_blocks(self.script(stack_line=None))
         self.assertEqual([n for n, _ in chosen], [n for n, _ in without])
         self.assertIn("decide", [n for n, _ in chosen])
-        for (node, got), (_, bare) in zip(chosen, without):
+        for (node, got), (_, bare) in zip(chosen, without, strict=True):
             if node == "decide":
                 self.assertEqual(got, bare.rstrip("\n") + "\n" + block_text("decide"))
             else:
@@ -18923,11 +19644,11 @@ class ReviewKinds(StackedRunHelpers):
             for severity in ("major", "blocker"):
                 with self.subTest(evidence=ev, severity=severity):
                     self.setUp()
-                    state = self.build(self.refactor(severity, ev))
+                    self.build(self.refactor(severity, ev))
                     self.assertEqual(self.llm.calls.count("review"), 1)           # nothing serious remained: no issue, no second round
                     self.assertFalse(list(self.ws.glob("issues/003-*")))
-                    self.assertIn(f"## [minor] Rules are read in two places (downgraded: a refactoring finding must cite a path:line "
-                                  f"that exists in the repository)", self.doc())
+                    self.assertIn("## [minor] Rules are read in two places (downgraded: a refactoring finding must cite a path:line "
+                                  "that exists in the repository)", self.doc())
                     self.assertIn("Verdict overridden", self.doc())
 
     def test_a_serious_refactoring_finding_that_cites_a_line_of_a_file_of_the_tree_is_kept(self):
@@ -20668,7 +21389,7 @@ class ShippedToolboxes(unittest.TestCase):
         install = (root / "install.sh").read_text()
         self.assertIn("--require-hashes", install)
         self.assertIn("--relocatable", install)
-        for tool, version in (("ruff", "ruff 0.17.6"), ("mypy", "mypy 2.4.1")):   # the check names the versions the pins have
+        for _, version in (("ruff", "ruff 0.17.6"), ("mypy", "mypy 2.4.1")):   # the check names the versions the pins have
             self.assertIn(version, self.stack("python").toolbox.check)
 
     def test_the_go_toolbox_is_one_download_pinned_by_sha256(self):
@@ -20728,7 +21449,7 @@ class ShippedKotlinStack(unittest.TestCase):
             self.assertIn(tool, box.check)
         lines = [l.split() for l in (self.root / "tools.txt").read_text().splitlines() if l.strip() and not l.startswith("#")]
         self.assertEqual([l[0] for l in lines], ["ktlint", "detekt-cli", "gradle"])
-        for name, version, digest, url in lines:
+        for name, _, digest, url in lines:
             self.assertRegex(digest, r"^[0-9a-f]{64}$", name)
             self.assertTrue(url.startswith("https://"), name)
         self.assertIn("sha256sum", (self.root / "install.sh").read_text())
@@ -24891,7 +25612,7 @@ class BenchReferenceChecker(unittest.TestCase):
         return subprocess.run([sys.executable, str(self.checker), *args], cwd=ROOT, capture_output=True, text=True, timeout=300)
 
     def test_every_idea_has_valid_scenarios_that_use_the_app_placeholder(self):
-        for name in ("ledger", "sessions", "inventory", "ingest-retry", "orders-pg"):
+        for name in ("ledger", "sessions", "inventory", "ingest-retry", "orders-pg", "tracker"):
             d = ROOT / "bench" / "ideas" / name
             data = holdout.validate(json.loads((d / "scenarios.json").read_text(encoding="utf-8")), 1000)
             self.assertEqual(holdout.shell_problems(data), "", name)
@@ -24904,7 +25625,7 @@ class BenchReferenceChecker(unittest.TestCase):
     def test_the_reference_programs_pass_every_scenario(self):
         r = self.run_checker()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        for name in ("ledger", "sessions", "inventory", "ingest-retry"):
+        for name in ("ledger", "sessions", "inventory", "ingest-retry", "tracker"):
             self.assertRegex(r.stdout, rf"{name}: (\d+) of \1 pass")
 
     def test_a_seeded_break_makes_some_scenario_fail(self):
@@ -26250,7 +26971,7 @@ class ServiceRealScenarios(ServiceRealBase):
             fresh, fresh,
             f'PGHOST=/nonexistent {SQL} "select 1" 2>&1 | grep -q /nonexistent',   # the override reached the program
             f'{SQL} "select to_regclass(\'s\')" | grep -qx NULL',                   # and the next command is served and fresh again
-            f'env | grep -c "^DOCKER_" | grep -qx 0 && test ! -e /var/run/docker.sock && test -d "$PGHOST"'))   # every part must hold: `;` would judge the last alone
+            'env | grep -c "^DOCKER_" | grep -qx 0 && test ! -e /var/run/docker.sock && test -d "$PGHOST"'))   # every part must hold: `;` would judge the last alone
         self.assertEqual([(r["id"], r["ok"]) for r in res], [(f"S-{i}", True) for i in range(1, 6)], res)
         stop = [e for e in self.service_events(ctx) if e["kind"] == "service_stop"][-1]
         self.assertEqual((stop["purpose"], stop["resets"]), ("scenarios", 1 + 5))
@@ -26378,10 +27099,10 @@ class BenchMetaToml(BenchBase):
 
     def test_the_example_ideas_files_are_valid(self):
         cfg = {**self.cfg, "bench_dir": str(ROOT / "bench")}
-        got = {n: bench.load_idea(cfg, n) for n in ("wordcount", "ledger", "sessions", "inventory", "ingest-retry", "orders-pg")}
+        got = {n: bench.load_idea(cfg, n) for n in ("wordcount", "ledger", "sessions", "inventory", "ingest-retry", "orders-pg", "tracker")}
         self.assertEqual([(n, i["stack"], i["services"]) for n, i in got.items()],
                          [("wordcount", None, []), ("ledger", "python", []), ("sessions", "go", []), ("inventory", "kotlin", []),
-                          ("ingest-retry", "python", []), ("orders-pg", "go", ["postgres"])])
+                          ("ingest-retry", "python", []), ("orders-pg", "go", ["postgres"]), ("tracker", "python", [])])
 
 
 class BenchStackAndServices(BenchBase):
@@ -27014,13 +27735,22 @@ class BenchPairedReport(PairedBase):
         self.assertEqual(code, 1)
         self.assertIn("no sweep", err)
 
+    def test_the_seconds_of_sessions_and_of_the_gate_are_two_columns_of_the_recorded_table(self):
+        sweep = "s20261206T161000-1112"
+        rows = [bench_row("alpha", "base", k, sweep, success=True, passed=4, total=4, stack="go", **({"session_s": s, "gate_s": g} if s else {}))
+                for k, (s, g) in enumerate([(100.0, 400.0), (200.0, 100.0), (0, 0)], 1)]   # a row with no seconds is left out of the mean
+        self.make_sweep(sweep, rows, ideas=("alpha",))
+        md = benchreport.markdown(benchreport.build(self.cfg, sweep))
+        self.assertIn("| mean session s | mean gate s |", md)
+        self.assertIn("| 150.0 | 250.0 |", md)
+
     def test_a_plain_report_shows_what_the_new_rows_recorded_and_an_old_one_does_not(self):
         extra = "s20261206T160000-1111"
         self.make_sweep(extra, self.rows_of(extra, "alpha", [4] * 6, stack="go", coverage=90.0, mutation=70.0, partial_reasons=["blocked"],
                                             red_checks={"red": 2}, sessions=7, denials=1), ideas=("alpha",))
         md = benchreport.markdown(benchreport.build(self.cfg, extra))
         self.assertIn("## What the builds recorded", md)
-        self.assertIn("| alpha | base | go | 90.0 | 70.0 | blocked 6 | red 12 | 42 | 6 |", md)
+        self.assertIn("| alpha | base | go | 90.0 | 70.0 | blocked 6 | red 12 | 42 | 6 |  |  |", md)   # no seconds in these rows: blank
         old_sweep = "s20261206T170000-2222"
         self.make_sweep(old_sweep, self.rows_of(old_sweep, "alpha", [4] * 6), ideas=("alpha",))   # rows from before the fields
         self.assertNotIn("What the builds recorded", benchreport.markdown(benchreport.build(self.cfg, old_sweep)))
@@ -27569,6 +28299,19 @@ class Review5BenchComparison(PairedBase):
         self.assertIn("| crashed or ungraded (A / B) | what the rule can show |", md)
         self.assertIn("3 and 3 trials", md)
 
+    def test_a_wrapper_that_could_not_start_the_grading_is_no_product_that_scores_zero(self):
+        slug = bench.trial_slug("s20261206T100000-0001", "alpha", "base", 1)
+        item = {"slug": slug, "trial": 1, "variant": "base", "idea": "alpha"}
+        idea = {"id": "alpha", "text": "t", "scenarios": [{"id": "B-1"}]}
+        (self.builds / "bench" / "x").mkdir(parents=True)
+        said = []
+        with mock.patch.object(bench, "grade", side_effect=sandbox.EnvironmentFailed("the sandbox wrapper could not start the command")):
+            row = bench._run_trial_once(self.cfg, "s20261206T100000-0001", self.builds / "bench" / "x", item, idea, None, 1.0, lambda ws, state, cfg: 0, said.append)
+        self.assertEqual((row["outcome"], row["graded_from"]), ("stopped", "none"))
+        self.assertTrue(bench.resumable(row))   # `bench resume` grades it again
+        self.assertTrue(benchreport.crashed(row))   # and the statistics count it apart, not as a zero
+        self.assertTrue(any("sandbox wrapper" in x for x in said), said)
+
 
 class Review5BenchIdeasCheck(BenchBase):
     """`bench.check_ideas` refuses an idea with services on a stack that does not offer them (it did, at the integration tip: confirmed here)."""
@@ -27991,6 +28734,19 @@ class FrozenJudging(unittest.TestCase):
         self.assertEqual(got.missing, (("t.py::a", "001-load"),))
         got = self.judge(frozen, {}, revises=["scaffold"])
         self.assertEqual((got.missing, got.retired), ((("t.py::a", "001-load"),), (("t.py::b", "scaffold"),)))
+
+    def test_the_scaffolds_tests_belong_to_no_issue_and_any_issue_may_change_them(self):
+        frozen = {"t.py::a": {"from": "001-load", "cases": 1}, "t.py::b": {"from": "scaffold", "cases": 2}, "t.py::c": {"from": "unknown", "cases": 1}}
+        self.assertEqual(gate.revisable(frozen, "003-three.md", ()), {"t.py::b"})
+        self.assertEqual(gate.revisable(frozen, "003-three.md", ["001"]), {"t.py::a", "t.py::b"})
+        got = self.judge(frozen, {"t.py::a": 1, "t.py::c": 1})   # the scaffold's test is gone: retired, not missing
+        self.assertEqual((got.missing, got.retired), ((), (("t.py::b", "scaffold"),)))
+        got = self.judge(frozen, {"t.py::a": 1, "t.py::b": 1, "t.py::c": 1})   # and it may have fewer cases
+        self.assertEqual((got.fewer, got.missing), ((), ()))
+        got = self.judge({"t.py::a": {"from": "001-load", "cases": 2}}, {"t.py::a": 1})   # an earlier issue's test is as frozen as it was
+        self.assertEqual(got.fewer, (("t.py::a", 2, 1),))
+        got = self.judge({"t.py::c": {"from": "unknown", "cases": 1}}, {})   # a record rebuilt from HEAD owns nothing to the scaffold
+        self.assertEqual(got.missing, (("t.py::c", "unknown"),))
 
     def test_an_issue_may_change_the_tests_it_made_pass_itself(self):
         frozen = {"t.py::a": {"from": "003-three", "cases": 3}}   # a wip commit of this very issue
@@ -28542,6 +29298,19 @@ class FrozenReviewAndPrompts(FrozenBase):
             self.assertIn(word, stacks.revises_text())
         self.assertIn("frozen", stacks.frozen_review_text().lower())
 
+    def test_the_implement_prompt_says_what_a_conflict_is_and_what_it_is_not_and_what_a_test_may_pin(self):
+        text = " ".join((ROOT / "prompts/implement.md").read_text().split())
+        for words in ("A spec conflict is two places of `docs/PRD.md` that cannot both hold",
+                      "An issue that disagrees with `docs/PRD.md` is not one: build what `docs/PRD.md` says and say so in your summary",
+                      "A frozen test that this issue's own text says must change, and whose issue the frontmatter lists under `revises`, is not one either",
+                      "A test must never pin that something is absent, rejected or \"not yet available\" merely because a later issue has not built it yet"):
+            self.assertIn(words, text)
+
+    def test_the_planner_is_told_to_list_the_issue_whose_stub_or_placeholder_it_completes_or_replaces(self):
+        text = " ".join(stacks.revises_text().split())
+        self.assertIn("completes or replaces something an earlier issue leaves as a stub or a placeholder", text)
+        self.assertIn("lists that earlier issue under `revises`", text)
+
     def test_the_report_has_a_line_on_the_frozen_tests_and_none_for_a_build_that_recorded_none(self):
         self.assertEqual(nodes.frozen_lines({}), [])
         self.assertEqual(nodes.frozen_lines({"frozen_tests": {"tree": "x", "ids": {}}}), [])
@@ -28917,6 +29686,31 @@ class FrozenConflictRoute(StackedRunHelpers):
         self.assertIn(f"filed again as issues/{again}", report)
         self.assertIn("## Issues filed again", (self.ws / "docs/review-1.md").read_text())
 
+    def test_a_conflict_whose_cause_is_an_earlier_test_is_filed_again_with_revises_for_its_origin_and_never_reaches_amend(self):
+        def implement(ws, n):
+            if n == 1:
+                write(ws, "tests/test_one.py", frozen_test("one"))
+            elif n == 2:   # the issue needs the earlier test to change; it says so at its first attempt, citing the test
+                return {"done": False, "summary": "cannot", "conflict": {"explanation": "tests/test_one.py:3 pins the old reading", "criterion": "", "evidence": ""}}
+            else:
+                self.swap(ws)
+            return {"done": True, "summary": f"did {n}"}
+        for verdict in ({"cause": "test", "test": "tests/test_one.py:3"}, {}):   # a verdict that names no cause is read from what is cited
+            with self.subTest(verdict=verdict):
+                self.setUp()
+                review = lambda ws, n, verdict=verdict: {"verdict": "ship", "summary": "ok", "findings": [], "conflict_verdicts": [
+                    {"issue": "002-thing-2.md", "confirmed": True, "reason": "the earlier test pins what the issue changes", "evidence": "docs/PRD.md", **verdict}]
+                    if n == 1 else []}
+                state, _ = self.run_stack_build(self.script(implement=implement, review=review), stages=frozen_stages(self.log),
+                                                quality={"stacks": ["demo"], "red_check": False})
+                self.assertEqual(state["node"], END, state.get("failure"))
+                self.assertEqual(self.llm.calls.count("amend"), 0)
+                again = state["refiled"]["002-thing-2.md"]
+                self.assertIn("revises: [001]", (self.ws / "issues" / again).read_text())
+                self.assertEqual(state["conflicts"]["002-thing-2.md"]["cause"], "test")
+                self.assertEqual(self.statuses()[again], "done")
+                self.assertEqual(state["outcome"], "complete", state["partial_reasons"])
+
     def test_a_refuted_conflict_is_as_before_a_new_issue_without_revises(self):
         def review(ws, n):
             if n == 1:
@@ -28924,9 +29718,9 @@ class FrozenConflictRoute(StackedRunHelpers):
                     {"issue": "002-thing-2.md", "confirmed": False, "reason": "no clash", "evidence": "docs/PRD.md:3"}]}
             return {"verdict": "ship", "summary": "ok", "findings": []}
         state = self.run_route(review)
-        self.assertNotIn("refiled", state)
         made = [p for p in (self.ws / "issues").iterdir() if p.name.startswith("003")]
         self.assertEqual(len(made), 1)
+        self.assertEqual(state["refiled"], {"002-thing-2.md": made[0].name})   # E6: it is the old issue filed again, as before without `revises`
         self.assertNotIn("revises", made[0].read_text())
 
     def test_a_conflict_after_a_red_of_another_kind_keeps_no_origins_and_is_not_filed_again(self):
@@ -28941,7 +29735,7 @@ class FrozenConflictRoute(StackedRunHelpers):
         review = lambda ws, n: {"verdict": "ship", "summary": "ok", "findings": [], "conflict_verdicts": [
             {"issue": "002-thing-2.md", "confirmed": True, "reason": "real", "evidence": "PRD"}] if n == 1 else []}
         state, _ = self.run_stack_build(self.script(implement=implement, review=review), stages=frozen_stages(self.log),
-                                        quality={"stacks": ["demo"], "red_check": False})
+                                        quality={"stacks": ["demo"], "red_check": False}, max_prd_amendments=0)   # (no `amend` node: this is the road without one)
         self.assertNotIn("origins", state["conflicts"]["002-thing-2.md"])
         self.assertNotIn("refiled", state)
         self.assertEqual(state["outcome"], "partial")
@@ -29034,11 +29828,7 @@ class FrozenKotlinTopLevel(unittest.TestCase):
         import importlib.util
         spec = importlib.util.spec_from_file_location("test_ids_top", ROOT / "stacks/kotlin/files/gradle/test_ids.py")
         mod = importlib.util.module_from_spec(spec)
-        kept, sys.dont_write_bytecode = sys.dont_write_bytecode, True   # no __pycache__ under the factory's stacks/ (tearDownModule fails the suite on one)
-        try:
-            spec.loader.exec_module(mod)
-        finally:
-            sys.dont_write_bytecode = kept
+        spec.loader.exec_module(mod)
         with tempfile.TemporaryDirectory() as tmp:
             for rel, text in files.items():
                 p = Path(tmp) / rel
@@ -29168,6 +29958,51 @@ class FrozenWholeRun(StackedRunHelpers):
         self.assertEqual(ids["tests/test_smoke.py::test_smoke"]["from"], "scaffold")
         self.assertIn("Frozen tests:", (self.ws / "docs" / "FACTORY-REPORT.md").read_text())
 
+    def test_an_issue_may_change_a_test_the_scaffold_committed_without_a_revises_and_the_edit_is_shown_to_the_review(self):
+        def scaffold(ws, n):
+            write(ws, ".factory/contract.json", self.contract())
+            write(ws, "tests/test_smoke.py", "import unittest\nclass T(unittest.TestCase):\n    def test_smoke(self):\n        self.assertEqual(0, 0)   # the placeholder an issue defines\n")
+            return {"summary": "ok"}
+
+        def implement(ws, n):
+            if n == 1:   # the issue defines what main returns: the placeholder the scaffold asserted is the issue's to change
+                write(ws, "app.py", "def main():\n    return 2\n")
+                write(ws, "tests/test_smoke.py", "import unittest\nclass T(unittest.TestCase):\n    def test_main_returns_two(self):\n        self.assertEqual(2, 2)   # what the issue defines\n")
+            else:
+                add_test(ws, f"feature{n}")
+            return {"done": True, "summary": f"did {n}"}
+        seen = []
+
+        def review(ws, n):
+            seen.append(self.llm.prompts[-1][1])
+            return {"verdict": "ship", "summary": "s", "findings": []}
+        state, _ = self.run_frozen(self.script(scaffold=scaffold, implement=implement, review=review), quality={"stacks": ["demo"], "red_check": False})
+        self.assertEqual(state["node"], END, state.get("failure"))
+        self.assertEqual(self.statuses()["001-thing-1.md"], "done")
+        self.assertEqual(state["frozen_tests"]["ids"]["tests/test_smoke.py::test_main_returns_two"]["from"], "001-thing-1")   # the placeholder is retired, no issue's tests were
+        self.assertNotIn("tests/test_smoke.py::test_smoke", state["frozen_tests"]["ids"])
+        self.assertEqual(state["test_edits"][0], {"issue": "001-thing-1.md", "files": ["tests/test_smoke.py"]})
+        self.assertIn("tests/test_smoke.py", seen[0])
+        self.assertEqual(state["outcome"], "complete", state["partial_reasons"])
+
+    def test_the_test_count_floor_still_holds_for_the_scaffolds_tests(self):
+        def scaffold(ws, n):
+            write(ws, ".factory/contract.json", self.contract())
+            write(ws, "tests/test_smoke.py", "import unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n        pass\n    def test_b(self):\n        pass\n")
+            return {"summary": "ok"}
+
+        def implement(ws, n):
+            if n == 1:   # one of the scaffold's two tests is dropped: it may be changed, but the count of passing tests may not fall
+                write(ws, "tests/test_smoke.py", "import unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n        pass\n")
+                write(ws, "app.py", "X = 1\n")
+            else:
+                add_test(ws, f"feature{n}")
+            return {"done": True, "summary": f"did {n}"}
+        state, _ = self.run_frozen(self.script(scaffold=scaffold, implement=implement), max_attempts_per_issue=1)
+        self.assertNotEqual(self.statuses().get("001-thing-1.md"), "done")
+        self.assertIn("passing tests dropped from 2 to 1", json.dumps(state))
+        self.assertNotIn("frozen tests", json.dumps(state.get("gate_failure", {})))   # the frozen check did not refuse it: the count did
+
     def test_a_planner_that_writes_a_revises_that_names_no_earlier_issue_is_asked_again(self):
         def issues(ws, n):
             for i in (1, 2):
@@ -29234,6 +30069,32 @@ class FrozenWholeRun(StackedRunHelpers):
         text = (self.ws / "issues/003-crash-on-empty-input.md").read_text()
         self.assertIn("kind: fix\nrevises: [001, scaffold]\n---\n", text)
         self.assertEqual(nodes.issue_revises(text, "003-crash-on-empty-input.md"), ("001", "scaffold"))
+
+    def test_a_finding_whose_evidence_cites_a_frozen_test_gets_the_revises_for_its_origin_from_the_start(self):
+        def review(ws, n):
+            if n == 1:   # no `revises` and no `tests` of its own: the evidence cites the file and the line of the earlier test that pins the wrong thing
+                return {"verdict": "changes", "summary": "bug", "findings": [
+                    {"severity": "major", "title": "Crash on empty input", "detail": "x", "evidence": "tests/test_feature1.py:3 pins the old reading; ran `app`"}]}
+            return {"verdict": "ship", "summary": "fixed", "findings": []}
+        state, _ = self.run_frozen(self.script(review=review))
+        self.assertEqual(state["node"], END, state.get("failure"))
+        name = "003-crash-on-empty-input.md"
+        text = (self.ws / "issues" / name).read_text()
+        self.assertIn("revises: [001]", text)
+        self.assertEqual(state["revises_granted"][name], {"revises": ["001"], "tests": ["tests/test_feature1.py"], "by": "evidence"})
+        self.assertIn("the evidence cited tests/test_feature1.py", (self.ws / "docs" / "FACTORY-REPORT.md").read_text())
+
+    def test_evidence_that_cites_no_frozen_test_file_or_one_nobody_froze_grants_nothing(self):
+        record = {"tests/a.py::t": {"from": "001-x", "cases": 1}, "tests/b.py::t": {"from": "unknown", "cases": 1}}
+        done = ["001-x.md"]
+        grant = lambda ev: nodes.evidence_revises({"evidence": ev, "detail": ""}, done, record)
+        self.assertEqual(grant("see tests/a.py:12"), (["001"], ["tests/a.py"]))
+        self.assertEqual(grant("see tests/a.py and tests/c.py:3"), ([], []))   # no line: not a citation
+        self.assertEqual(grant("tests/c.py:3"), ([], []))                      # not a frozen file
+        self.assertEqual(grant("tests/b.py:3"), ([], []))                      # unknown origin: nobody can be revised
+        self.assertEqual(nodes.evidence_revises({"evidence": "tests/a.py:1"}, [], record), ([], []))   # 001 is not done
+        self.assertEqual(nodes.evidence_revises({"evidence": 5, "detail": None}, done, record), ([], []))
+        self.assertEqual(nodes.evidence_revises({"evidence": "tests/a.py:1"}, done, None), ([], []))
 
     def test_the_review_is_given_the_notes_of_what_was_retired_and_a_build_without_frozen_tests_gets_no_revises_property(self):
         self.run_frozen(self.script(review=self.review_script([])))
@@ -31123,7 +31984,7 @@ class ServiceFrozenBackwardReal(ServiceRealBase):
         ctx, state, judged = self.frozen(attempt, hook=hook)
         self.assertEqual((judged.ok, judged.stage), (False, nodes.FROZEN_STAGE), judged.reason)
         self.assertEqual(judged.frozen.outcome, "red")
-        self.assertRegex(judged.reason, r"left their database unusable: the database server stopped during this stage: its data area \(512 MB\) is full")
+        self.assertRegex(judged.reason, r"left their database unusable: (the database server stopped during this stage: its data area|the database.s data area) \(512 MB\) is full")   # both words are true: which one depends on whether the server went down before the check
         self.assertEqual(len([e for e in self.service_events(ctx) if e["kind"] == "service_fault"]), 1)
         self.assertEqual([r["name"] for r in services.labelled() if r["run"] == self.slug], [])
 
@@ -31676,6 +32537,17 @@ class Review6Bench(PairedBase):
         (g,) = rep["groups"]
         self.assertEqual((g["finished"], g["crashed"]), (0, 1))   # in no rate: it is not a trial of the idea
         self.assertIn("crashed (implement)", benchreport.markdown(rep))
+
+    def test_a_trial_that_could_not_be_graded_says_why_in_the_console_line_and_the_row(self):
+        d, manifest = self.fresh()
+        run_trial, _ = self.crashing(exit_with=SystemExit("the stored Claude login expires in 20 minutes\nand more"))
+        rows = self.drive(run_trial, d, manifest)
+        line = next(o for o in self.out if "not graded as it should be" in o)
+        self.assertIn("no repository", line)
+        self.assertIn("the run ended: the stored Claude login expires in 20 minutes", line)
+        self.assertNotIn("and more", line)   # the first line only
+        self.assertEqual(rows[0]["why"], line.split("not graded as it should be: ")[1])
+        self.assertTrue(bench._row_ok(rows[0], manifest["items"][0]))
 
     def test_a_crashed_trial_is_resumed_from_its_saved_state_and_its_row_is_replaced(self):
         d, manifest = self.fresh()
@@ -32573,18 +33445,18 @@ class Review6SetupTimeoutShape(unittest.TestCase):
 
 
 class Review6CheapProfile(unittest.TestCase):
-    """PB3: the cheap profile has two review rounds (with one a finding can never become an issue that is fixed)."""
+    """PB3: the cheap profile has more than one review round (with one a finding can never become an issue that is fixed); E5: four, as the default."""
 
-    def test_the_cheap_profile_allows_two_review_rounds_and_the_other_numbers_are_as_they_were(self):
+    def test_the_cheap_profile_allows_four_review_rounds_and_the_other_numbers_are_as_they_were(self):
         cfg = load_config("cheap")
-        self.assertEqual(cfg["max_review_rounds"], 2)
+        self.assertEqual(cfg["max_review_rounds"], 4)
         self.assertEqual((cfg["total_budget_usd"], cfg["max_issues"], cfg["max_attempts_per_issue"]), (4.0, 3, 2))
-        self.assertEqual(load_config()["max_review_rounds"], 2)
+        self.assertEqual(load_config()["max_review_rounds"], 4)
 
     def test_the_docs_say_so(self):
         bench_text = (ROOT / "bench" / "README.md").read_text()
         self.assertIn("A sweep's `partial` outcomes depend on the profile's round cap", bench_text)
-        self.assertIn("2 review rounds", manual("usage"))
+        self.assertIn("up to 4 review rounds", manual("usage"))
 
 
 class Review6CoversSentences(Base):
@@ -32655,7 +33527,7 @@ class Review6DeniedCalls(Base):
         self.assertTrue(all(k.isprintable() for k in kept), kept)
 
     def test_the_report_shows_the_same_text_on_one_line_each(self):
-        state = self.run_denial([{"tool_input": self.LONG}])
+        self.run_denial([{"tool_input": self.LONG}])
         report = (self.ws / "docs" / "FACTORY-REPORT.md").read_text()
         self.assertIn("## Denied tool calls", report)
         self.assertIn(self.LONG, report)
@@ -32736,81 +33608,3 @@ class Review6ServicesCheckBesideAnotherJob(unittest.TestCase):
         self.assertEqual(len(mine), 1, lines)
         self.assertRegex(mine[0], r"started, 0 left after \(\d+ of other jobs left alone\)")
         self.assertEqual([r["name"] for r in services.labelled() if r["name"] == foreign.name], [foreign.name])   # untouched
-
-
-
-class LocalConfig(unittest.TestCase):
-    """`config.local.toml`: read by `load_config` after `config.toml` and before the profile, only when it is given no path."""
-
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.local = Path(self.tmp.name) / "config.local.toml"
-        patch = mock.patch.object(cli, "LOCAL_CONFIG", self.local)   # never the repository's own file
-        patch.start()
-        self.addCleanup(patch.stop)
-
-    def test_without_a_local_file_nothing_changes(self):
-        self.assertFalse(self.local.exists())
-        self.assertEqual(load_config(), load_config(path=ROOT / "config.toml"))
-
-    def test_a_top_level_key_is_replaced(self):
-        self.local.write_text('builds_dir = "~/elsewhere"\nmax_issues = 5\n')
-        cfg = load_config()
-        self.assertEqual((cfg["builds_dir"], cfg["max_issues"]), ("~/elsewhere", 5))
-        self.assertEqual(cfg["total_budget_usd"], load_config(path=ROOT / "config.toml")["total_budget_usd"])
-
-    def test_a_table_is_merged_one_level_deep(self):
-        base = load_config(path=ROOT / "config.toml")
-        self.local.write_text('[models]\nimplement = "claude-opus-5-5"\n')
-        cfg = load_config()
-        self.assertEqual(cfg["models"]["implement"], "claude-opus-5-5")
-        self.assertEqual({k: v for k, v in cfg["models"].items() if k != "implement"},
-                         {k: v for k, v in base["models"].items() if k != "implement"})
-
-    def test_a_nested_table_is_replaced_whole(self):
-        self.local.write_text('[tracker.gitlab]\nurl = "https://git.example.org"\n')
-        cfg = load_config()
-        base = load_config(path=ROOT / "config.toml")
-        self.assertEqual(cfg["tracker"]["gitlab"], {"url": "https://git.example.org"})   # token_env of config.toml is gone
-        self.assertEqual(cfg["tracker"]["github"], base["tracker"]["github"])
-        self.assertEqual(cfg["tracker"]["timeout_s"], base["tracker"]["timeout_s"])
-
-    def test_a_list_is_replaced_and_never_joined(self):
-        self.local.write_text('[sandbox]\nhome_readable = ["~/tools/go"]\n')
-        sb = load_config()["sandbox"]
-        self.assertEqual(sb["home_readable"], ["~/tools/go"])
-        self.assertEqual(sb["mode"], "bwrap")   # the rest of the table stays
-
-    def test_the_profile_is_applied_after_the_local_file(self):
-        self.local.write_text('total_budget_usd = 99.0\nmax_issues = 6\n[models]\nresearch = "claude-opus-5-5"\n')
-        cfg = load_config("cheap")
-        self.assertEqual(cfg["total_budget_usd"], 4.0)   # the profile's value wins over the local file's
-        self.assertEqual(cfg["max_issues"], 3)
-        self.assertEqual(set(cfg["models"].values()), {"claude-haiku-5-5"})   # model_all covers the key the local file changed
-
-    def test_a_file_that_does_not_parse_is_refused_by_name(self):
-        self.local.write_text("builds_dir = \n")
-        with self.assertRaises(SystemExit) as e:
-            load_config()
-        self.assertIn("config.local.toml", str(e.exception))
-
-    def test_a_value_the_checks_refuse_is_refused(self):
-        self.local.write_text('[sandbox]\nmode = "docker"\n')
-        with self.assertRaises(SystemExit):
-            load_config()
-
-    def test_a_path_that_is_given_ignores_the_local_file(self):
-        self.local.write_text('builds_dir = "~/elsewhere"\n[sandbox]\nhome_readable = []\n')
-        p = Path(self.tmp.name) / "config.toml"
-        p.write_text((ROOT / "config.toml").read_text())
-        for cfg in (load_config(path=p), load_config(path=ROOT / "config.toml")):
-            self.assertEqual(cfg["builds_dir"], "~/software-factory-builds")
-            self.assertTrue(cfg["sandbox"]["home_readable"])
-        self.local.write_text("not toml at all =\n")   # not even read
-        load_config(path=p)
-
-    def test_the_shipped_file_names_no_path_of_one_machine(self):
-        text = (ROOT / "config.toml").read_text()
-        self.assertNotIn("herdr", text)
-        self.assertNotIn("Projects/software-factory", text)

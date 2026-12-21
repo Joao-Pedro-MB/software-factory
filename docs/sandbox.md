@@ -38,7 +38,7 @@ reported unavailable and the run fails closed.
 
 The policies:
 
-- **Session**: network on (it must reach the API). Before each session the
+- **Session**: network on (it must reach the API; with `[sandbox] egress` set, only the listed hosts, see "Egress allow-list"). Before each session the
   orchestrator makes a fresh directory of its own next to the private home
   (`<state_dir>/<slug>/claude-cfg-*`), holding a copy of only the
   `claudeAiOauth` login (nothing, if a token is in the environment) and an empty
@@ -85,7 +85,7 @@ minutes left (or since it expired): run `claude` once outside the factory to ref
 `CLAUDE_CODE_OAUTH_TOKEN`, then `factory resume <slug> --retry`. Mid-run it stops the run at once (`FAILED` at that node).
 No node retry is spent, and `implement` makes the same check before it counts an implement run or an issue attempt, so
 any number of refusals and resumes leaves both counters as they were. `review` makes the check first, before the gate and the
-holdout scenarios run, so a refusal there runs nothing. The only thing a refusal uses is one step of the step limit. Content in that file that cannot be read as a login (too large, nested so deeply that the `claudeAiOauth` value cannot be written to a session's copy, an absurd number) is
+holdout scenarios run, so a refusal there runs nothing. The nodes that run more than one session one after the other ask for a login that outlasts all of them (and the margin once) before they pay for anything, so the wait (`login_wait`, see [settings](settings.md)) happens before the gate, the hidden checks or the first session, never after: `review` asks for the review session and, where hidden checks can be arbitrated (a store, and not the round that only judges), the first arbiter session after it (a later session of the node asks for its own), `plan_review` for its session and the first of the brief check, `amend` for the amendment and the judge, `holdout` for the rewrite after an amendment and its second session. A node whose sessions are checkpointed one by one (the batches of the hidden-check writer, the second attempt at the issue plan, the issue judge) asks for the next session only: a rerun goes on from where it stopped. In the rare case that a lapse still falls inside a node (a node that runs more arbiter or fix sessions than the one asked for), the run waits and renews as above and the node runs again from its start. The only thing a refusal uses is one step of the step limit. Content in that file that cannot be read as a login (too large, nested so deeply that the `claudeAiOauth` value cannot be written to a session's copy, an absurd number) is
 treated like an unreadable file. A missing or unreadable credentials file, or one without `expiresAt`, is not checked.
 
 A session's output travels over a socket, not a pipe: a process the session starts cannot reopen it through
@@ -113,7 +113,7 @@ every commit is of a tree that was checked as data.
 | Runs | Where | Trust |
 |---|---|---|
 | Writer sessions: research, decide, prd, scaffold, issues, implement, ship | the workspace `ws` | untrusted; may leave anything in `ws` |
-| Judging sessions: plan_review, holdout writer, review | overlay of the plain export of `HEAD` (no `setup_cmd` run in it); the review of a build with a stack: the export as the setup left it, the one the scenarios run in | must not be influenced by anything untracked (the setup's outputs are what the committed lock makes them) |
+| Judging sessions: plan_review, amend_judge, holdout writer, review | overlay of the plain export of `HEAD` (no `setup_cmd` run in it); the review of a build with a stack: the export as the setup left it, the one the scenarios run in | must not be influenced by anything untracked (the setup's outputs are what the committed lock makes them) |
 | Orchestrator commands: `setup_cmd`, `test_cmd`, scenario commands | the export (setup) / overlays of it (tests, scenarios) | run untrusted code, sandboxed |
 
 After a code-producing node (scaffold, implement, ship) the orchestrator does this:
@@ -168,38 +168,12 @@ enforced: judges still start in an export of `HEAD`, but they can read the works
 `.factory/` of the workspace, and a gate runs in an export used once and deleted, not in an overlay, with the network and
 the environment of whoever started the run.
 
-**In a change run** (`factory change`, a clone of an existing project: see [existing-projects.md](existing-projects.md))
-two of them are stated differently and the sessions are started differently, because the tree is mostly someone
-else's:
-
-- **G2** is about what the run did. The project may already hold a `CLAUDE.md`, a submodule or bytecode, and a
-  whole-tree check would refuse every commit. So the per-entry rules of `treecheck.problems` are applied to the
-  entries that differ from the tree of the project's base commit: a run may not add, change or delete a protected
-  name, and may not add or change a gitlink, bytecode, an oversized file or an over-long path. The link rule is
-  applied to every link, changed or not, because a changed entry can make an unchanged link resolve outside the
-  tree; only a link that already left the tree in the base is exempt. The rules about the orchestrator's own
-  directories and the contract file apply to the whole tree as before.
-- **G3**: the tree that is exported, set up and tested is the *delivery tree*, the run's tree without the factory's
-  own paths (`.factory/`, `issues/` and its files under `docs/`). The contract is still read from the run's tree and
-  compared with the pinned one, and `.factory/project.md` is pinned with it. Hidden scenarios run on the delivery
-  tree too. The commit that is pushed has the tree the last gate judged: `deliver` compares the two and refuses a
-  difference.
-- **Sessions** are started with `--setting-sources user` in place of `project`. In a new build the tree check
-  keeps `.claude/` out of the workspace, so the project source is empty; a cloned project may hold a
-  `.claude/settings.json` with hooks, permissions and environment, and a `CLAUDE.md`, and neither is loaded.
-
-A change run also has host-side steps that no other run has: the clone, the tracker and forge API calls, and the
-push are made by the orchestrator outside the sandbox, with the operator's credentials. The push is made from a
-scratch repository that borrows the workspace's objects, so no configuration a session could have influenced is read
-by a networked git call, and the clone's remote is removed from the workspace before any session starts. Because a
-session inherits the operator's environment with `mode = "off"`, a change run refuses to start without the sandbox.
-
 How G4 is achieved. The directory a judging session runs in is the *plain export*: `HEAD`'s tree written by git, never
 touched by `setup_cmd` or anything else, and not copied from the workspace. Scenarios (and the gate's tests, for the tree it
 judges) run in the export after `setup_cmd` has run in it. Sandboxed, it is a throwaway overlay (whatever is written there is gone with the process),
 the workspace is added to the paths denied to it (an empty directory where the workspace is, unless the private home
 mount already hides it), and the export's empty `.git` has the workspace's own `.git` bound over it read-only, so
-`git log`, `git diff <baseline>..HEAD` and tools such as setuptools-scm work. The holdout writer and `plan_review` run in
+`git log`, `git diff <baseline>..HEAD` and tools such as setuptools-scm work. The holdout writer, `plan_review`, `amend` and `amend_judge` run in
 the plain export, and so does the `review` of a build without a stack; the scenarios, and the `review` of a build with a stack, run in one that had `setup_cmd` run in it (in a plain one when it failed: the gate has said so).
 
 **`setup_cmd`.** The contract may name an optional `setup_cmd` that installs what the tests need (`python3 -m venv .venv
@@ -293,6 +267,35 @@ global `user.name`/`user.email`, read once on the host and passed with `-c`
 workspace git call made without a configured policy raises instead of running
 unsandboxed.
 
+A git call whose wrapper could not start it is not a failed git call. When it ends with a non-zero status and its stderr holds only `bwrap:` lines
+(bubblewrap names why it could not set up the sandbox, say "Resource temporarily unavailable" while a test suite is starting many sandboxed
+processes), git never ran and nothing was changed, so the call is tried again, up to twice more, after 0.5 and 2 seconds. That holds for every git
+command; bwrap prints only before it starts the command (the one exception, `bwrap: read signalfd`, can come while it runs and is never retried), and
+a timeout, a signal, or any line that is git's own (or the memory ceiling's) is not retried. The wrapper's own message names mounts, so it is not in
+the error (which can reach a session's prompt); it is one line per failed try in the run's `errors.log`, with the command and the try number. A wrapper
+that fails all three times is the environment's failure, not the build's: the node is tried again as for an outage (`max_infra_retries`, the issue's
+attempt handed back), and if it persists the run stops resumable (`factory resume <slug> --retry`) with a message that says the sandbox wrapper could
+not start a command. The same rule covers the gate's stages (and the red check, the setup, the run preparation and the tool probes, which use the same runner) and the hidden
+scenarios: a command that ends with a positive status and whose output is only `bwrap:` lines (for a scenario, nothing on stdout and only those lines
+on stderr) never ran, so it is tried again twice, each failed try is a line in `errors.log`, and if all three fail the node stops as the environment's
+failure just described, with the issue's attempt handed back. It is never a red gate, never a failing hidden check (no hint, fix issue or arbiter) and
+never an inconclusive one: a scenario run with no result judges nothing, so the review and the ship gate cannot pass on a check that never ran. A
+command that ran and printed a `bwrap:` line among other output, a timeout, a signal, and the memory ceiling's `[factory] killed` line are as before.
+The rule is one definition (`sandbox.wrapper_failed`): exit status 1 (what bwrap's `die` exits with), only `bwrap:` lines, the first of a known set-up form (`Can't …`, `execvp …`, `Creating new namespace`, `setting up uid map`, `No permissions …`, `Unable …` and the like, taken from the strings of bubblewrap 0.11.1), and nothing on stdout where the runner keeps it apart. A stage's output has the two streams merged, so a stage whose entire output is such a line and that exits 1 is read as a wrapper failure. A `bwrap:` line of another form, or another status, is not retried (it fails as it always did) but is written to `errors.log` as "not a known set-up form", so that the list can grow from evidence.
+
+The failure is raised by `gitops.git` itself (`sandbox.EnvironmentFailed`, a `NodeError` and not a `RuntimeError`, so no `except RuntimeError` can take it for git's own answer), and the handlers that turn a `NodeError` into a result (staging, the arbiter's re-run of a corrected scenario and its probes, the frozen-test provenance, an operator's edit of the PRD, a change run's second scenario writer, the bench's grading) let it through: staging does not become a red gate or a discarded workspace, a corrected scenario is not refused, and a bench trial whose grading could not run is a `stopped` row that `bench resume` grades again, not a product that scores zero.
+The commands run by `docker` for a service are not wrapped by bwrap and are not covered.
+
+`systemd-run` failing to create the memory scope is covered the same way (`sandbox.scope_failed`, part of `wrapper_failed`): status 1, nothing on stdout,
+the argv a memory scope's (`systemd-run --user --scope ...`; under `prlimit`, bwrap alone or no ceiling it never counts), and every line of stderr, whole, one of its own forms
+(`Failed to connect to bus: ...`, `Failed to start transient scope unit: ...`; never a bare strerror text such as `Connection refused`, which a build's own client prints),
+which is what a user manager
+that stopped mid-run (a logout without lingering) prints for every later command. The command never started, so it is tried again with the same pauses.
+Before the last try the mechanism is probed again (`sandbox.scope_lost`): a scope that works again is used; otherwise `prlimit` takes over for the rest
+of the process (one line in `errors.log`, said once), and where `prlimit` is not there either the call raises `EnvironmentFailed` (the attempt is handed
+back and the run stops resumable) and every later wrapped command is refused: a command is never run bare when a ceiling is configured. A session whose
+scope could not be made is the same failure (`LLMResult.env`): nothing was spent and nothing is charged.
+
 The run's own state (`state.json`, the lock, `logs/`) lives in
 `<state_dir>/<slug>/run/`, which no sandboxed process can see, so test code
 cannot forge it. Wherever `state_dir` is (outside `$HOME` too), every policy hides
@@ -301,8 +304,22 @@ home, its own export). A build started with the sandbox off cannot be resumed wi
 on: resume it with `mode = "off"` or start a new build. The private home is wiped when a build
 starts.
 
+A survey-written `run_cmd` becomes `Bash(<prefix>)` and `Bash(<prefix> *)` entries for the sessions that write code and review, after `change.run_cmd_problem` has refused a shell, a launcher, a wrapper that runs another program, the dynamic loader, an interpreter with `-c` and the like (judged for a bare name or an absolute path; a program inside the workspace is the project's own). That check narrows what sessions are permitted; it is not a security boundary: a session can write any file of its workspace, and the sandbox is what holds.
+
+**Memory.** Everything the factory runs in the sandbox (sessions, the gate and stage commands, the red check, hidden scenarios and probes, the
+survey, setup and test commands of a change run, bench grading) runs under one memory ceiling, `[sandbox] memory_max`: a size (`"4g"`), a share of
+the RAM (`"40%"`), `"off"`, or `"auto"` (the default: the smaller of half the RAM and 6 GiB, never under 2 GiB, because a Gradle build with its Kotlin
+daemon needs two to three). The ceiling is a transient systemd user scope with `MemoryMax` and no swap, put in front of the sandbox's argv where it is
+built (`sandbox.wrap`): the kernel ends the biggest process of that scope when it goes over, nothing outside the scope is touched, and the caller
+reads "killed: it used more memory than the limit of N" in the gate's reason, a scenario's reason or a session's error (a killed session is a failed
+attempt, like a timeout; it is not a fault of the machine: it is never an outage waited out and tried again, it counts as the attempt, and the next attempt's prompt says
+the previous one was killed for using more memory than the limit). The mechanism is probed once per run with a small allocator, not assumed. Where there is no
+systemd user manager or the memory controller is not delegated (a container, a bare cron job), the fallback is `prlimit --data`, a limit on each
+process's private writable memory (address space that is only reserved is not counted, so Go and JVM programs run; `RLIMIT_AS` would stop both); with
+neither the run prints a one-line warning and memory is not limited. `factory sandbox-check` reports which of the three is in force and runs the probe.
+
 Keys: `mode` (`bwrap` or `off`), `state_dir`, `home_readable`, `deny_read`,
-`extra_writable`, `command_network`, `command_cache`. `session_writable` and `command_writable`
+`extra_writable`, `command_network`, `command_cache`, `memory_max`, `egress`. `session_writable` and `command_writable`
 no longer exist and are rejected. With no `[sandbox]` table, or `mode = "off"`,
 nothing is wrapped and the environment is inherited as before.
 
@@ -345,11 +362,12 @@ Limits this does not close:
   This was reproduced only with a stand-in for `claude`, never the real one. `main` has the same weakness.
 - Sandboxed Python starts about three times slower, because bytecode is never reused.
 - A session holds the Claude OAuth token and has network, so a session could
-  still exfiltrate it. Only orchestrator-run commands are offline.
+  still exfiltrate it. Only orchestrator-run commands are offline. With `[sandbox] egress` it can send it only to the listed hosts
+  (the model API's own host is on the list, so this narrows where it can go, it does not stop a session that uses that host's API).
 - `/proc/1/cmdline` inside the sandbox shows the mount paths, including the
   holdout directory's path (not its contents).
 - Sessions share the host network namespace, so services listening on
-  127.0.0.1 are reachable from a session.
+  127.0.0.1 are reachable from a session (not with `[sandbox] egress`: then a session has a namespace of its own).
 - Linux only. On another OS, set `mode = "off"`.
 - A toolchain installed elsewhere in `~` is invisible until it is added to
   `home_readable`.
@@ -363,3 +381,59 @@ Limits this does not close:
   `CLAUDE_CODE_OAUTH_TOKEN` for long unattended runs.
 - Orchestrator state now lives under `state_dir`, not in the build repo: back it
   up and move it together with the builds.
+
+## Egress allow-list
+
+Which sandboxed commands have the network, and why: the **sessions** (`claude -p`: the model API), the contract's **`setup_cmd`** (it installs
+dependencies; the `setup` policy) and `factory stacks install` (on the host, outside the sandbox: a toolbox is installed with the network on). Everything else
+runs with `--unshare-net`: the gate's stage and test commands, hidden scenarios, the orchestrator's git, a service's container (`--network none`; its
+only way in is a Unix socket directory), unless `command_network = true`. The allow-list changes only the sessions; the setup, the stacks install and the
+service are as they were.
+
+```toml
+[sandbox]
+mode = "bwrap"
+egress = ["api.anthropic.com"]   # hosts a session may reach; absent or empty: the host's network, as before
+```
+
+An entry is a host name, `host:port` (443 when there is no port), `*.example.com` (the subdomains, not `example.com` itself; at least two labels) or an IP
+literal (`10.0.0.5:8080`, `[::1]:80`). It is refused at load when the sandbox is off (nothing could enforce it) or an entry is not one of these.
+Nothing about the list is put into a prompt.
+
+With a list, a session runs in a network namespace of its own: nothing inside it can open a connection out. The orchestrator starts, for the session only, a
+small HTTP `CONNECT` proxy as a child process (`factory/egress.py`, standard library) that listens on a Unix socket in a directory bound read-only into the
+sandbox. In front of the session's command a launcher (`python3 -I -c <that file>`, so it needs no path inside the sandbox) starts a relay on
+127.0.0.1 in the session's namespace that forwards each connection to the socket, sets `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` (and the lowercase names) and
+`NODE_USE_ENV_PROXY=1` to it, sets `NO_PROXY` to `localhost,127.0.0.1,::1` (replacing the operator's value; this departs from clearing it, because without it a session's own loopback traffic, such as a server it started and a test run against it, would go to the host proxy and be refused; it is sound because the namespace has no route out, so the bypass reaches only the session's own loopback), and becomes the command. The relay has no stdin, stdout or stderr of the session's and ends with the
+sandbox's process namespace; the proxy is ended (and its directory removed) when the session ends, however it ends: success, failure, timeout, a memory kill
+or an error of the orchestrator's (a proxy of an orchestrator that was killed ends within a second).
+
+The proxy carries `CONNECT host:port` only. It compares the NAME asked for and the port with the list (an IP literal is allowed only when the list names that
+literal, so an allowed name's address is not allowed), resolves on the host, and tunnels the bytes; plain `http://` through the proxy, a malformed request and
+every host not on the list is refused (`405`, `400`, `403`) and counted. A name that matches a `*.` entry is connected only to a public address, because
+anyone can register a subdomain and point it at `127.0.0.1` or `169.254.169.254`; a name listed exactly is trusted to resolve where it does (`localhost`
+works for a test).
+
+What was refused is recorded: `egress_refused` in `state.json` (host:port to count, for the whole run), an `egress_refused` event and a line in the run's log
+for each session that was refused something (the line says when the session also failed: a host it needed is missing from the list), the file
+`logs/<step>-<node>-egress.json` next to the session's log, and the report's Run metrics (`Egress allow-list: N connections refused to ...`). A proxy or relay
+that cannot start is the environment's failure (`EnvironmentFailed`: the node is tried again, the attempt handed back), never the build's.
+
+What a session needs: `api.anthropic.com`. The CLI may also contact its telemetry, update and login-refresh hosts; whether it needs any of them was not
+verified here, so start with the one host and add what the refusal record names. A session that installs packages itself needs the package hosts too
+(`pypi.org`, `files.pythonhosted.org`, `registry.npmjs.org`, ...); the `setup_cmd` does not, it has the network. Not covered: DNS and UDP (a tool that does
+not use the proxy variables has no network at all), and the host being allowed is trusted with whatever a session sends it.
+
+## `rm` in a session
+
+With the sandbox on, the sessions that write code in the workspace (scaffold, implement, including the session that tidies leftover files, and ship) may run `rm`,
+plain files and the `-r`/`-f` forms: the entry `Bash(rm *)` is added to their allowlist when `[sandbox] mode = "bwrap"` (`nodes.rm_allowed`, `factory/llm.py` `RM_ALLOW`).
+No other session gets it: not the review, a judge, the arbiter, the survey of a change run or any session with read-only tools, and with the sandbox off nobody does.
+They could delete files already (`find … -delete`, `python3 -c "import os; os.remove(…)"`), so the old refusal added no protection, only refused calls and workarounds.
+
+What bounds it is the sandbox, not the allowlist: a session's writable places are the workspace, its private home, `/tmp` (a tmpfs inside it) and the operator's
+`[sandbox] extra_writable`; the workspace's `.git` is a read-only bind (`rm -rf .git` fails), the real home, the factory's own directories and every other path are
+hidden or read-only. The command line keeps `Bash(rm -rf /*)` denied for every session, and adds `Bash(rm *.git)`, `Bash(rm *.git *)` and `Bash(rm *.git/*)` (`.git` and what is under it; `rm .gitignore` and `rm -r .github` are allowed) for those that may `rm`.
+What the workspace itself holds that must not change is judged by the orchestrator after the session, whichever tool made the change: the gate refuses a removed or
+changed test of an earlier issue, and the tree check refuses files that must not be committed. Under the `deny_list_shell` experiment (bare `Bash`) the deny rules of
+that experiment stay as they were, `rm -r` included. A leftover-files retry says `rm <path>` when the sandbox is on and names the `python3` and `find` forms when it is off.

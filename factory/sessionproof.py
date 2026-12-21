@@ -290,7 +290,7 @@ def prove(cfg: dict, name: str, node: str = "review", out: Callable[[str], None]
                 if mode == "real":   # the review's own prompt and schema, the fixture's own state: a review of the fixture
                     answer = nodes.review_call(
                         ctx, state, stack, exp, "review", nodes.review_schema(state), baseline=checker.head, gate="(the fixture passes its gate)",
-                        issue_report="(no issues)", holdout_report="(no holdout scenarios for this run)", conflict_report="(none)",
+                        issue_report="(no issues)", holdout_report="(no holdout scenarios for this run)", conflict_report="(none)", followups="(none)",
                         test_edits="(none)", frozen_cases="(none)", appendix=nodes.review_appendix(ctx, state, stack))
                 else:
                     answer = nodes.review_call(ctx, state, stack, exp, f"proof-{node}", PROOF_SCHEMA, **args,

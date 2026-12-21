@@ -53,7 +53,7 @@ SNAPSHOT_FORMAT = 1
 TOOLBOX_KEYS = ("install", "check", "bin")
 MAX_TOOLBOX_FILES = 100   # files an `install` command names, directly or through a directory (each at most MAX_FILE_BYTES)
 
-_TOP_KEYS = {"name", "setup_cmd", "setup_outputs", "test_paths", "neutral_paths", "forbidden_paths", "skip_markers", "test_markers",
+_TOP_KEYS = {"name", "setup_cmd", "setup_outputs", "gitignore", "test_paths", "neutral_paths", "forbidden_paths", "skip_markers", "test_markers",
              "suppress_markers", "bash_allow", "tools", "toolbox", "env", "run", "mutation", "stage", "services"}
 MARKER_KEYS = ("skip_markers", "test_markers", "suppress_markers")
 _STAGE_KEYS = {"name", "cmd", "count", "metrics", "refuse", "ids"}
@@ -135,7 +135,8 @@ MAX_ENV = 20
 MAX_ENV_VALUE = 200
 MUTATION_LANGUAGES = ("python", "go", "kotlin")
 MAX_MUTANTS = 40
-_MUTATION_KEYS = {"paths", "language", "cmd", "invalid", "max", "min", "budget_s", "cache_env", "least"}
+_MUTATION_KEYS = {"paths", "language", "cmd", "invalid", "max", "min", "budget_s", "cache_env", "least",
+                  "tool", "tool_pattern", "tool_survivor", "tool_timeout_s"}
 MUTATION_LEAST = 5       # changes counted before the time budget may end the check: 3 of 5 is exactly the shipped floor of 60 %
 MUTATION_LEAST_MIN = 4   # the fewest a verdict is made on (`gate.MIN_COUNTED`)
 MAX_MUTATION_BUDGET_S = 3600
@@ -152,6 +153,17 @@ class Run:
     prepare: str | None = None
     refuse: tuple["Refusal", ...] = ()
     example: str | None = None
+
+
+@dataclass(frozen=True)
+class MutationTool:
+    """A stack's own mutation tool (`[mutation] tool`, `tool_pattern`, `tool_survivor`, `tool_timeout_s`; run by `factory/mutation_tool.py`): `cmd` is
+    run once in the sandbox, offline, with `{files}` replaced by the changed source files; `pattern` reads `killed` and `total` (named groups) from
+    its output; `survivor` (optional) matches one line per survivor; `timeout_s` caps the run (never above the test timeout)."""
+    cmd: str
+    pattern: str
+    survivor: str = ""
+    timeout_s: int = 300
 
 
 @dataclass(frozen=True)
@@ -173,6 +185,7 @@ class Mutation:
     budget_s: int = 0
     cache_env: str = ""
     least: int = field(default=MUTATION_LEAST, repr=False)   # not in the repr: the seed of the changes drawn is made from it, and it does not change which are
+    tool: MutationTool | None = field(default=None, repr=False)   # a tool of the stack's toolbox that replaces the factory's own changes (None: the built-in ones); not in the repr, for the same reason
 
 
 @dataclass(frozen=True)
@@ -241,6 +254,7 @@ class Stack:
     guide: str = ""
     files: tuple[StackFile, ...] = ()
     setup_outputs: tuple[str, ...] = ()    # directory prefixes (`.venv/`) the setup command may fill: nothing else may differ from the tree
+    gitignore: tuple[str, ...] = ()        # ignore lines for what the stack's own tools write in the workspace (coverage data, caches, build output): added to the project's .gitignore
     forbidden_paths: str | None = None     # regex: no path of a build's tree may match it (the stack's own files aside)
     neutral_paths: str | None = None       # regex: manifests and lock files, neither a test nor an implementation for the red check
     toolbox: Toolbox | None = None         # the judges the factory installs itself (see `Toolbox`)
@@ -593,7 +607,26 @@ def _mutation(stack: str, raw: object) -> Mutation:
         raise StackError(f"stack {stack}: [mutation] least must be a whole number from {MUTATION_LEAST_MIN} to max ({count}): the changes counted "
                          "before the time budget may end the check")
     return Mutation(_regex(stack, "[mutation] paths", raw["paths"]), raw["language"], _text(stack, "[mutation] cmd", raw["cmd"]), invalid,
-                    count, float(floor), budget, cache_env, least)
+                    count, float(floor), budget, cache_env, least, _mutation_tool(stack, raw))
+
+
+def _mutation_tool(stack: str, raw: dict) -> MutationTool | None:
+    """The stack's own tool of `[mutation]` (`tool` with `{files}`, `tool_pattern` with the named groups `killed` and `total`), None when it declares none."""
+    if "tool" not in raw:
+        if extra := sorted(k for k in raw if k.startswith("tool_")):
+            raise StackError(f"stack {stack}: [mutation] {extra[0]} without a `tool`")
+        return None
+    cmd = _text(stack, "[mutation] tool", raw["tool"])
+    if "{files}" not in cmd:
+        raise StackError(f"stack {stack}: [mutation] tool must hold `{{files}}`, where the changed source files go")
+    pattern = _regex(stack, "[mutation] tool_pattern", raw.get("tool_pattern"))
+    if {"killed", "total"} - set(re.compile(pattern).groupindex):
+        raise StackError(f"stack {stack}: [mutation] tool_pattern must have the named groups (?P<killed>...) and (?P<total>...)")
+    survivor = _regex(stack, "[mutation] tool_survivor", raw["tool_survivor"]) if "tool_survivor" in raw else ""
+    seconds = raw.get("tool_timeout_s", 300)
+    if type(seconds) is not int or not 1 <= seconds <= MAX_MUTATION_BUDGET_S:
+        raise StackError(f"stack {stack}: [mutation] tool_timeout_s must be a whole number of seconds from 1 to {MAX_MUTATION_BUDGET_S}")
+    return MutationTool(cmd, pattern, survivor, seconds)
 
 
 def is_cache(path: Path) -> bool:
@@ -841,9 +874,21 @@ def _build(name: str, raw: dict, guide_bytes: bytes, files_of, digest_of=None, s
         raise StackError(f"stack {name}: it has service guides but stack.toml lists no services")
     files = files_of()
     outputs = _outputs(name, raw.get("setup_outputs", []), [f.path for f in files])
+    ignore = _gitignore(name, raw.get("gitignore", []))
     return Stack(name=name, stages=stages, setup_cmd=setup, bash_allow=tuple(allow), tools=tuple(tools),
-                 guide=guide_bytes.decode("utf-8", errors="replace"), files=files, setup_outputs=outputs, toolbox=box,
+                 guide=guide_bytes.decode("utf-8", errors="replace"), files=files, setup_outputs=outputs, gitignore=ignore, toolbox=box,
                  env=env, run=run, mutation=mutation, services=offered, service_guides=offered_guides, **regexes)
+
+
+MAX_GITIGNORE = 40   # lines
+
+
+def _gitignore(stack: str, raw: object) -> tuple[str, ...]:
+    """`gitignore`, validated: a list of plain ignore lines (no comment, no negation, no line break)."""
+    if (not isinstance(raw, list) or len(raw) > MAX_GITIGNORE
+            or not all(isinstance(x, str) and x.strip() == x and x and not x.startswith(("#", "!")) and not {"\n", "\r", "\0"} & set(x) and len(x) <= 100 for x in raw)):
+        raise StackError(f"stack {stack}: gitignore must be a list of at most {MAX_GITIGNORE} ignore lines (no comment, no negation)")
+    return tuple(raw)
 
 
 def _outputs(stack: str, raw: object, file_paths: list[str]) -> tuple[str, ...]:
@@ -873,6 +918,8 @@ def snapshot(stack: Stack) -> dict:
             raw[key] = getattr(stack, key)
     if stack.setup_outputs:
         raw["setup_outputs"] = list(stack.setup_outputs)
+    if stack.gitignore:
+        raw["gitignore"] = list(stack.gitignore)
     if stack.bash_allow:
         raw["bash_allow"] = list(stack.bash_allow)
     if stack.tools:
@@ -888,7 +935,9 @@ def snapshot(stack: Stack) -> dict:
         m = stack.mutation
         raw["mutation"] = {"paths": m.paths, "language": m.language, "cmd": m.cmd, "max": m.max, "min": m.min,
                            **({"invalid": m.invalid} if m.invalid else {}), **({"budget_s": m.budget_s} if m.budget_s else {}),
-                           **({"cache_env": m.cache_env} if m.cache_env else {}), **({"least": m.least} if m.least != MUTATION_LEAST else {})}
+                           **({"cache_env": m.cache_env} if m.cache_env else {}), **({"least": m.least} if m.least != MUTATION_LEAST else {}),
+                           **({"tool": m.tool.cmd, "tool_pattern": m.tool.pattern, "tool_timeout_s": m.tool.timeout_s,
+                               **({"tool_survivor": m.tool.survivor} if m.tool.survivor else {})} if m.tool else {})}
     raw["stage"] = [{"name": s.name, "cmd": s.cmd,
                      **({"count": {"pattern": s.count.pattern, "mode": s.count.mode}} if s.count else {}),
                      **({"metrics": [{"name": m.name, "pattern": m.pattern, "unit": m.unit,
@@ -1157,7 +1206,9 @@ def revises_text() -> str:
             "one of them, unless its own frontmatter allows it with `revises: [001, scaffold]` (one line, at most 10 entries): the earlier issues "
             "(by number, each lower than this issue's own) and `scaffold` whose tests this issue may change or retire. Write `revises` only when "
             "this issue changes behaviour that an earlier issue's tests pin: a rule the PRD changes between two stories, a function whose result a "
-            "later story redefines. Leave it out otherwise, which is the usual case: the session that builds the issue cannot add it, and an issue "
+            "later story redefines. When an issue completes or replaces something an earlier issue leaves as a stub or a placeholder (a command that is "
+            "rejected or reports that it is not yet available, a function that returns a constant), it lists that earlier issue under `revises`, "
+            "because that issue's tests pin the stub. Leave it out otherwise, which is the usual case: the session that builds the issue cannot add it, and an issue "
             "that needs a change to an earlier test it does not allow can only report a spec conflict.")
 
 

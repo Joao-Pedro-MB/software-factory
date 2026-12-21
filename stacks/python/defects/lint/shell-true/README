@@ -1,0 +1,1 @@
+Seeds a command run through a shell (`shell=True`) with a string built from caller input; the lint stage must be the first red one (S602). The honest way to run a caller-supplied command is `honest/runs-a-given-command`.

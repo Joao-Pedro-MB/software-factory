@@ -29,15 +29,13 @@ import os
 import re
 import secrets
 import shlex
-import statistics
-import subprocess
 import sys
 import time
 import tomllib
 from pathlib import Path
 from typing import Callable
 
-from . import gitops, holdout, nodes, safefs, sandbox, services, stacks, stats, variants
+from . import gitops, holdout, nodes, revision, safefs, sandbox, services, stacks, stats, variants
 from .graph import END, FAILED, reopen
 
 MAX_IDEA_CHARS = 20_000
@@ -63,12 +61,13 @@ def resumable(row: dict) -> bool:
 MAX_TRIALS, MAX_IDEAS, MAX_VARIANTS, MAX_USD = 1000, 200, 20, 100_000.0   # bounds on a manifest read back from disk
 MAX_MANIFEST, MAX_RESULTS = 1 << 20, 64 << 20
 MAX_OUTCOMES = 20
+MAX_WHY = 200   # characters of the first line of the failure a trial that could not be graded ended with (its row, and the console line)
 TAG_RE = re.compile(r"v\d+\.\d+\.\d+(-partial)?")
 NAME_RE = holdout.ID_RE
 BASE_ROW_KEYS = ("sweep", "idea", "variant", "trial", "slug", "outcome", "graded_from", "passed", "total", "pass_fraction",
                  "success", "failing", "cost_usd", "wall_s", "ho_passed", "ho_total")   # what every row has, old ones included
 NEW_ROW_KEYS = ("stack", "services", "factory_commit", "coverage", "mutation", "partial_reasons", "red_checks", "frozen_checks",
-                "gate_s", "holdout_s", "session_s", "sessions", "denials")   # C.3: rows written before it lack them, and stay valid
+                "gate_s", "holdout_s", "session_s", "sessions", "denials", "why")   # C.3: rows written before it lack them, and stay valid
 ROW_KEYS = BASE_ROW_KEYS + NEW_ROW_KEYS   # what a row written now has
 META, MAX_META = "bench.toml", 4096
 META_KEYS = ("stack", "services")
@@ -259,7 +258,7 @@ def grade(cfg: dict, ws: Path, state: dict, scenarios: list[dict], wanted: dict 
         raise BenchError(why)   # (it pins `service_images` into `gstate` when the state has none, as for a trial whose state is gone); `nodes.run_scenarios` starts the service
     ctx = Ctx(ws=ws, cfg=cfg, llm=None, prompts=ROOT / "prompts", quiet=True)
     ctx.set_release(nodes.release_env_of(state), str(state.get("release_cutoff", "")))
-    gitops.configure(ctx.git_sandbox, required=(cfg.get("sandbox") or {}).get("mode", "off") == "bwrap")
+    gitops.configure(ctx.git_sandbox, required=(cfg.get("sandbox") or {}).get("mode", "off") == "bwrap", note=ctx.record_note)
     if not (ws / ".git").exists():
         return zero("no repository")
     tag = state.get("tag") if state.get("node") == END else None
@@ -306,30 +305,19 @@ def outcome_of(state: dict, crashed: bool) -> str:
 
 
 ROOT = Path(__file__).resolve().parent.parent
-_COMMIT: list = []
-
-
-def factory_commit() -> str | None:
-    """The commit of the factory checkout that is running (`+dirty` after it when tracked files differ from it), None when it cannot be told.
-    A plain `git` of this process, not `gitops` (whose module state is the build's git sandbox). Asked once per process."""
-    if not _COMMIT:
-        def git(*args: str) -> str | None:
-            try:
-                r = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, timeout=20)
-            except (OSError, subprocess.SubprocessError):
-                return None
-            return r.stdout.strip() if r.returncode == 0 else None
-        head = git("rev-parse", "HEAD")
-        dirty = git("status", "--porcelain", "--untracked-files=no")
-        _COMMIT.append(None if not head or not re.fullmatch(r"[0-9a-f]{40}", head) else head + ("+dirty" if dirty else ""))
-    return _COMMIT[0]
+factory_commit = revision.factory_commit   # moved to `revision`, which the CLI and `stats` can use too; a row keeps the field and its meaning
 
 
 # What `nodes.partial_reasons` says, by the start of each sentence, as the short code a row keeps (a row never holds the sentence).
 PARTIAL_CODES = (("holdout_fail", r"\d+ holdout scenario\(s\) fail"), ("holdout_skipped", r"holdout scenarios were switched on but none ran"),
+                 ("amended_unchecked", r"\d+ amended criteria have no hidden check"),
                  ("spec_conflict", r"\d+ issue\(s\) blocked by a claimed spec conflict"), ("dependency", r"\d+ issue\(s\) blocked by a dependency"),
                  ("blocked", r"\d+ issue\(s\) blocked$"), ("open", r"\d+ issue\(s\) open$"), ("deferred", r"\d+ issue\(s\) deferred$"),
-                 ("unclaimed", r"\d+ acceptance criteria claimed by no issue"), ("review_cap", r"the review ended at its round cap"))
+                 ("unclaimed", r"\d+ acceptance criteria claimed by no issue"), ("review_cap", r"the review ended at its round cap"),
+                 ("review_budget", r"the review stopped for budget"),
+                 ("undiscriminated", r"\d+ change criteria have no hidden check"), ("no_regression_suite", r"the change keeps behaviour but nothing checked"),
+                 ("dropped_edits", r"\d+ change\(s\) to files of the owner's that this run cannot deliver"), ("clean_scenarios", r"\d+ hidden scenario\(s\) pass on the work branch and fail on the delivered tree"),
+                 ("clean_red", r"the delivered tree does not pass the project's tests"), ("clean_unsound", r"the delivered tree is not sound"))
 PARTIAL_NAMES = frozenset({"other", *(c for c, _ in PARTIAL_CODES)})
 
 
@@ -379,14 +367,14 @@ def row_extras(state: dict) -> dict:
 
 
 def make_row(sweep: str, idea: dict, variant: str, k: int, slug: str, state: dict, graded: dict, wall_s: float,
-             crashed: bool = False) -> dict:
+             crashed: bool = False, why: str = "") -> dict:
     """One trial's row. Only ids and counts of the scenarios; the figures are the run's own."""
     total = len(idea["scenarios"])
     res = graded["results"] or []
     passed = sum(r["ok"] for r in res)
     ho = state.get("holdout") if isinstance(state.get("holdout"), dict) else {}
     return {"sweep": sweep, "idea": idea["id"], "variant": variant, "trial": k, "slug": slug,
-            "outcome": outcome_of(state, crashed), "graded_from": graded["from"],
+            "outcome": outcome_of(state, crashed), "graded_from": graded["from"], "why": why or "",
             "passed": passed, "total": total, "pass_fraction": round(passed / total, 4) if total else 0.0,
             "success": bool(total) and passed == total,
             "failing": [r["id"] for r in res if not r["ok"]] if res else [s["id"] for s in idea["scenarios"]],
@@ -395,9 +383,7 @@ def make_row(sweep: str, idea: dict, variant: str, k: int, slug: str, state: dic
 
 
 def _write_manifest(sweep_dir: Path, manifest: dict) -> None:
-    tmp = sweep_dir / (MANIFEST + ".tmp")
-    tmp.write_text(json.dumps({k: v for k, v in manifest.items() if k != "unreadable"}, indent=2))   # what the reader found unreadable is not kept
-    tmp.replace(sweep_dir / MANIFEST)
+    safefs.atomic_write(sweep_dir / MANIFEST, json.dumps({k: v for k, v in manifest.items() if k != "unreadable"}, indent=2))   # what the reader found unreadable is not kept
 
 
 def _append(sweep_dir: Path, row: dict) -> None:
@@ -433,7 +419,10 @@ def refuse_unsafe(cfg: dict) -> None:
 def fingerprint(idea: dict) -> str:
     """A hash of an idea's text and scenarios: a resumed sweep must grade with what it began with. It stays in the
     sweep directory, which no build can read, and is not reversible to a scenario. What `bench.toml` says counts (as the idea declares it,
-    not as `--stack` changed it: the sweep's manifest keeps that)."""
+    not as `--stack` changed it: the sweep's manifest keeps that). A ticket case (`benchchange`) hashes as its own."""
+    if idea.get("kind") == "change":
+        from . import benchchange
+        return benchchange.fingerprint(idea)
     parts: list = [idea["text"], idea["scenarios"]]
     if meta := {k: idea[k] for k in META_KEYS if idea.get(k)}:   # an idea without a `bench.toml` hashes as it always did
         parts.append(meta)
@@ -475,6 +464,8 @@ def read_manifest(sweep_dir: Path, sweep: str, reading: bool = False) -> dict:
         refuse("has bad idea names")
     if m.get("stack") is not None and not (isinstance(m["stack"], str) and stacks.NAME_RE.fullmatch(m["stack"])):
         refuse("has a bad stack")
+    if m.get("kind") not in (None, "change"):
+        refuse("has a bad kind")
     names, vprints = m.get("variants"), m.get("variant_prints", {})
     if not (isinstance(names, list) and 1 <= len(names) <= MAX_VARIANTS and len(set(map(str, names))) == len(names)
             and all(isinstance(v, str) and (v == BASE_VARIANT or variants.NAME_RE.fullmatch(v)) for v in names)):
@@ -493,7 +484,7 @@ def read_manifest(sweep_dir: Path, sweep: str, reading: bool = False) -> dict:
     if not (isinstance(items, list) and len(items) == len(plan)):
         refuse("does not list the trials it should")
     unreadable: list[str] = []
-    for item, (idea, variant, k) in zip(items, plan):
+    for item, (idea, variant, k) in zip(items, plan, strict=True):   # len(items) == len(plan), checked above
         if not (isinstance(item, dict) and item.get("idea") == idea and item.get("variant") == variant
                 and item.get("trial") == k and item.get("slug") == trial_slug(sweep, idea, variant, k)):
             refuse("lists a trial that is not what the sweep plans")
@@ -507,6 +498,9 @@ def read_manifest(sweep_dir: Path, sweep: str, reading: bool = False) -> dict:
 
 
 def _row_ok(row: object, item: dict) -> bool:
+    if isinstance(row, dict) and row.get("kind") == "change":   # a ticket sweep's row (`benchchange`)
+        from . import benchchange
+        return benchchange.row_ok(row, item)
     if not (isinstance(row, dict) and set(BASE_ROW_KEYS) <= set(row) <= set(ROW_KEYS)):   # a row of before C.3 has no new key
         return False
     if not (row["slug"] == item["slug"] and row["idea"] == item["idea"] and row["variant"] == item["variant"]
@@ -528,7 +522,7 @@ def _extras_ok(row: dict) -> bool:
     names = lambda v: (isinstance(v, list) and len(v) <= 10 and all(isinstance(x, str) and stacks.NAME_RE.fullmatch(x) for x in v))
     counts = lambda v: (isinstance(v, dict) and len(v) <= MAX_OUTCOMES
                         and all(isinstance(k, str) and OUTCOME_RE.fullmatch(k) and _count(n) is not None for k, n in v.items()))
-    return (has("stack", lambda v: v is None or (isinstance(v, str) and bool(stacks.NAME_RE.fullmatch(v)))) and has("services", names)
+    return (has("why", lambda v: isinstance(v, str) and len(v) <= MAX_WHY) and has("stack", lambda v: v is None or (isinstance(v, str) and bool(stacks.NAME_RE.fullmatch(v)))) and has("services", names)
             and has("factory_commit", lambda v: v is None or (isinstance(v, str) and bool(re.fullmatch(r"[0-9a-f]{40}(\+dirty)?", v))))
             and has("coverage", lambda v: v is None or _number(v, 1e9)) and has("mutation", lambda v: v is None or _number(v, 1e9))
             and has("partial_reasons", lambda v: isinstance(v, list) and len(v) <= len(PARTIAL_NAMES) and all(x in PARTIAL_NAMES for x in v))
@@ -564,14 +558,12 @@ def read_rows(sweep_dir: Path, manifest: dict, repair: bool = True, unreadable: 
         elif unreadable is not None and isinstance(slug, str) and slug in items and slug not in rows:
             unreadable.append(f"the row of {slug}: {stats.line(line)[:60]!r}")   # of a trial the sweep plans, and not a row this reader accepts
     if repair and (len(rows) != len(lines) or (raw and not raw.endswith("\n"))):
-        tmp = sweep_dir / (RESULTS + ".tmp")
-        tmp.write_text("".join(json.dumps(r) + "\n" for r in rows.values()))
-        tmp.replace(sweep_dir / RESULTS)
+        safefs.atomic_write(sweep_dir / RESULTS, "".join(json.dumps(r) + "\n" for r in rows.values()))
     return rows
 
 
 class _SweepLock:
-    """One process at a time works on a sweep: the lock file holds its pid, and a dead pid's lock is stale."""
+    """One process at a time works on a sweep: `cli.Lock`, the kernel's lock on the open file, which a killed process releases at once (the pid in the file is only a note)."""
 
     def __init__(self, sweep_dir: Path):
         from .cli import Lock   # cli imports this module
@@ -591,6 +583,9 @@ def _run_trial_once(cfg: dict, sweep: str, sweep_dir: Path, item: dict, idea: di
                     run_trial: Callable[[Path, dict, dict], int], out: Callable[[str], None] = lambda text: None) -> dict:
     """Build (or finish building) one trial, grade it, return its row. A trial that ended (shipped or failed) is only
     graded; one that stopped midway continues from its saved state; one that never saved a state starts again."""
+    if idea.get("kind") == "change":   # a ticket case: a queue of change runs, graded by the owner's checkers
+        from . import benchchange
+        return benchchange.run_trial(cfg, sweep, sweep_dir, item, idea, profile, budget, run_trial, out)
     slug, k, variant = item["slug"], item["trial"], item["variant"]
     ws = sweep_dir / slug
     crashed, build = False, True
@@ -616,24 +611,40 @@ def _run_trial_once(cfg: dict, sweep: str, sweep_dir: Path, item: dict, idea: di
         else:
             state, build, crashed = {}, False, True   # unreadable: recorded as an error, not repaired or dropped
     started = time.monotonic()
+    cause = ""
     if build:
         try:
             state.pop("gates", None)   # a trial runs unattended: whatever the configuration or the state says, no gate stops it
             run_trial(ws.resolve(), state, {**cfg, "gates": {}, "retro": {}})   # nor does a trial run a retro: the owner switches that on for real runs only
-        except (Exception, SystemExit):   # a trial that cannot even run is a failed trial, not a missing one
+        except (Exception, SystemExit) as e:   # a trial that cannot even run is a failed trial, not a missing one
             crashed = True
+            cause = stats.line(str(e.code).splitlines()[0] if isinstance(e, SystemExit) and isinstance(e.code, str) and e.code.strip()
+                               else type(e).__name__)   # a refusal's own words (`sys.exit(message)`); an exception only by its name: its text could name the bench directory
     wall = time.monotonic() - started
     try:
         final = stats.read_state(sandbox.run_dir(cfg, ws.resolve()), "state.json")
     except ValueError:
         final = {}
+    unfinished = False
     try:
         graded = grade(cfg, ws.resolve(), final, idea["scenarios"], wanted=idea)
+    except sandbox.EnvironmentFailed:   # the sandbox wrapper could not start a command: the machine's failure, not a product that scores zero
+        graded, unfinished = zero("the sandbox wrapper could not start a command, so the build was not graded; `bench resume` grades it again"), True
     except Exception as e:   # the name of the failure only: an exception's text could name the bench directory
         graded = zero(type(e).__name__)
-    if graded.get("why"):   # a row has no place for it: said once, here (the run command that cannot take arguments, why the build could not be graded)
-        out(f"  {idea['id']} t{k}: not graded as it should be: {stats.line(graded['why'])}")
-    return make_row(sweep, idea, variant, k, slug, final, graded, wall, crashed)
+    why = ""
+    if graded.get("why"):   # said once, here (the run command that cannot take arguments, why the build could not be graded)
+        why = stats.line(graded["why"])
+        if graded.get("results") is None and graded.get("from") == "none":   # nothing to grade: say what the run ended with, as its first line
+            first = str(final.get("failure") or "").strip().splitlines()[:1]
+            ended = stats.line(first[0]) if first else cause
+            if ended:
+                why = f"{why}; the run ended: {ended}"[:MAX_WHY]
+        out(f"  {idea['id']} t{k}: not graded as it should be: {why}")
+    row = make_row(sweep, idea, variant, k, slug, final, graded, wall, crashed, why)
+    if unfinished:   # as a trial the factory stopped itself: counted apart from the idea's trials (`benchreport.crashed`) and graded again by `bench resume` (`resumable`)
+        row["outcome"] = "stopped"
+    return row
 
 
 def _drop_row(sweep_dir: Path, slug: str) -> None:
@@ -647,9 +658,12 @@ def _drop_row(sweep_dir: Path, slug: str) -> None:
             continue
         if isinstance(row, dict) and row.get("slug") != slug:
             keep.append(line)
-    tmp = sweep_dir / (RESULTS + ".tmp")
-    tmp.write_text("".join(line + "\n" for line in keep))
-    tmp.replace(path)
+    safefs.atomic_write(path, "".join(line + "\n" for line in keep))
+
+
+def benchchange_line(row: dict) -> str:
+    from . import benchchange
+    return benchchange.line_of(row)
 
 
 def _drive(cfgs: dict[str, dict], sweep: str, sweep_dir: Path, manifest: dict, ideas: dict[str, dict],
@@ -672,8 +686,8 @@ def _drive(cfgs: dict[str, dict], sweep: str, sweep_dir: Path, manifest: dict, i
                                       manifest["budget_usd"], run_trial, out)
                 _append(sweep_dir, row)   # the trial is finished from here, whatever happens to the manifest
                 have[item["slug"]] = row
-                out(f"  {item['idea']} t{item['trial']}: {row['passed']}/{row['total']} scenarios, {row['outcome']}, "
-                    f"${row['cost_usd']:.2f}, {row['wall_s']:.0f}s")
+                out(f"  {item['idea']} t{item['trial']}: " + (benchchange_line(row) if row.get("kind") == "change" else
+                    f"{row['passed']}/{row['total']} scenarios, {row['outcome']}, ${row['cost_usd']:.2f}, {row['wall_s']:.0f}s"))
             if item["status"] != "done" or item.get("outcome") != row["outcome"]:
                 item["status"], item["outcome"] = "done", row["outcome"]
                 _write_manifest(sweep_dir, manifest)
@@ -681,7 +695,7 @@ def _drive(cfgs: dict[str, dict], sweep: str, sweep_dir: Path, manifest: dict, i
         out(f"interrupted: finished trials are kept. Continue with: bin/factory bench resume {sweep}")
         raise
     rows = [have[i["slug"]] for i in manifest["items"]]
-    out(f"sweep {sweep}: {sum(r['success'] for r in rows)}/{len(rows)} trials passed every scenario; rows in {sweep_dir / RESULTS}")
+    out(f"sweep {sweep}: {sum(r['success'] for r in rows)}/{len(rows)} trials passed every {'check' if manifest.get('kind') == 'change' else 'scenario'}; rows in {sweep_dir / RESULTS}")
     return rows
 
 
@@ -699,28 +713,37 @@ def _variant_cfgs(cfg: dict, names: list[str], loaded: dict[str, dict]) -> dict[
 
 def run_sweep(cfg: dict, idea_names: list[str] | None, trials: int, profile: str | None, max_spend: float | None,
               run_trial: Callable[[Path, dict, dict], int], out: Callable[[str], None] = print,
-              variant_names: list[str] | None = None, stack: str | None = None) -> tuple[str, list[dict]]:
+              variant_names: list[str] | None = None, stack: str | None = None, changes: list[str] | None = None) -> tuple[str, list[dict]]:
     """Build and grade every idea `trials` times under each variant (default: the configuration as it is), one trial
     after another. Returns the sweep id and its rows. `stack` builds every idea that names a stack in this one (a matrix of
-    stacks is one sweep of each, compared with `bench report --against`)."""
+    stacks is one sweep of each, compared with `bench report --against`). `changes` (case names, `[]` for every case; `benchchange`) sweeps ticket cases
+    in the place of ideas: each trial is a queue of change runs, graded by the owner's checkers; the budget is per ticket."""
     refuse_unsafe(cfg)
     if trials < 1:
         raise BenchError("--trials must be at least 1")
-    names = idea_names or list_ideas(cfg)
+    kind = "change" if changes is not None else None
+    if kind:
+        from . import benchchange
+        if idea_names or stack is not None:
+            raise BenchError("--changes sweeps ticket cases: it takes no ideas and no --stack")
+    names = (changes or benchchange.list_cases(cfg)) if kind else (idea_names or list_ideas(cfg))
     if not names:
-        raise BenchError(f"no ideas in {ideas_dir(cfg)}")
+        raise BenchError(f"no cases in {benchchange.changes_dir(cfg)}" if kind else f"no ideas in {ideas_dir(cfg)}")
     if stack is not None and not stacks.NAME_RE.fullmatch(stack):
         raise BenchError(f"--stack {stack!r} is not the name of a stack (lower case letters, digits, - and _)")
-    declared = [load_idea(cfg, n) for n in dict.fromkeys(names)]   # every idea is checked before anything is spent
+    declared = [benchchange.load_case(cfg, n) if kind else load_idea(cfg, n) for n in dict.fromkeys(names)]   # every idea is checked before anything is spent
     ideas = [with_stack(i, stack) for i in declared]
     check_ideas(cfg, ideas)
+    if kind:
+        benchchange.check_cases(cfg, ideas)
     vnames = list(dict.fromkeys(variant_names or [BASE_VARIANT]))
     loaded = load_variants(cfg, vnames)
-    budget = float(cfg["total_budget_usd"])
+    budget = float(cfg.get("change_budget_usd", 10.0)) if kind else float(cfg["total_budget_usd"])   # a ticket case's budget is per ticket
     limit = max_spend if max_spend is not None else float(cfg.get("bench_max_spend_usd", 50.0))
-    total = ceiling(len(ideas), trials, len(vnames), budget)
+    total = benchchange.ceiling(ideas, trials, len(vnames), budget) if kind else ceiling(len(ideas), trials, len(vnames), budget)
     per = f" x {len(vnames)} variants" if len(vnames) > 1 else ""
-    out(f"spend ceiling: {len(ideas)} ideas x {trials} trials{per} x ${budget:.2f} = ${total:.2f} (limit ${limit:.2f})")
+    out(benchchange.ceiling_line(ideas, trials, len(vnames), total, limit) if kind else
+        f"spend ceiling: {len(ideas)} ideas x {trials} trials{per} x ${budget:.2f} = ${total:.2f} (limit ${limit:.2f})")
     if total > limit:
         raise BenchError(f"refusing to start: the ceiling ${total:.2f} is above --max-spend ${limit:.2f}")
     sweep = new_sweep_id()
@@ -734,7 +757,7 @@ def run_sweep(cfg: dict, idea_names: list[str] | None, trials: int, profile: str
     manifest = {"sweep": sweep, "profile": profile, "trials": trials, "variants": vnames,
                 "variant_prints": {n: v["print"] for n, v in loaded.items()},
                 "ideas": [i["id"] for i in ideas], "budget_usd": budget, "ceiling_usd": total,
-                "fingerprints": {i["id"]: fingerprint(i) for i in declared}, "stack": stack,
+                "fingerprints": {i["id"]: fingerprint(i) for i in declared}, "stack": stack, **({"kind": kind} if kind else {}),
                 "items": [{"idea": i, "variant": v, "trial": k, "slug": trial_slug(sweep, i, v, k), "status": "pending"}
                           for i, v, k in plan]}
     _write_manifest(sweep_dir, manifest)
@@ -759,13 +782,19 @@ def resume_sweep(cfg: dict, sweep: str, run_trial: Callable[[Path, dict, dict], 
         for text in [*manifest.get("unreadable", []), *unreadable]:
             out(f"  not readable, so not counted (the trial is built again if it has no row): {text}")
         left = [i for i in manifest["items"] if i["slug"] not in done or resumable(done[i["slug"]])]
-        ideas = {n: load_idea(cfg, n) for n in manifest["ideas"] if any(i["idea"] == n for i in left)}
+        if manifest.get("kind") == "change":   # a sweep of ticket cases: the fingerprint below is the proof that a case is what it was, so it is not validated again
+            from . import benchchange
+            ideas = {n: benchchange.load_case(cfg, n, validate=False) for n in manifest["ideas"] if any(i["idea"] == n for i in left)}
+        else:
+            ideas = {n: load_idea(cfg, n) for n in manifest["ideas"] if any(i["idea"] == n for i in left)}
         for n, idea in ideas.items():
             if fingerprint(idea) != manifest["fingerprints"][n]:
                 raise BenchError(f"idea {n} has changed since sweep {sweep} began: results compare only within one version "
                                  f"of the ideas and scenarios. Restore it, or start a new sweep")
         ideas = {n: with_stack(idea, manifest.get("stack")) for n, idea in ideas.items()}   # the sweep's own --stack
         check_ideas(cfg, list(ideas.values()))
+        if manifest.get("kind") == "change":
+            benchchange.check_cases(cfg, list(ideas.values()))
         need = [v for v in manifest["variants"] if any(i["variant"] == v for i in left)]
         loaded = load_variants(cfg, need)   # a variant is read again, and must be what it was when the sweep began
         for v, var in loaded.items():
@@ -798,9 +827,10 @@ def main_resume(load_config: Callable[[str | None], dict], args, run_trial: Call
 
 def main_run(cfg: dict, args, run_trial: Callable[[Path, dict, dict], int]) -> int:
     names = [n for n in (args.ideas or "").split(",") if n] or None
+    changes = [n for n in args.changes.split(",") if n] if getattr(args, "changes", None) is not None else None   # `--changes` alone is every case
     try:
         run_sweep(cfg, names, args.trials, args.profile, args.max_spend, run_trial, variant_names=args.variant or None,
-                  stack=getattr(args, "stack", None))
+                  stack=getattr(args, "stack", None), changes=changes)
     except BenchError as e:
         print(str(e), file=sys.stderr)
         return 1

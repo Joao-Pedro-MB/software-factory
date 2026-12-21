@@ -310,7 +310,7 @@ def load_stored(cfg: dict, slug: str) -> list[dict]:
         name, det, check = target.get("name"), item.get("deterministic"), item.get("check")
         if (target.get("kind") not in TARGETS or not isinstance(name, str) or not NAME.fullmatch(name)
                 or not isinstance(det, bool) or not isinstance(check, str)
-                or any(not isinstance(v, str) or not v or v != clean(v, limit) for (k, v), limit in zip(texts.items(), (MAX_OBSERVATION, MAX_EVIDENCE)))
+                or any(not isinstance(v, str) or not v or v != clean(v, limit) for (k, v), limit in zip(texts.items(), (MAX_OBSERVATION, MAX_EVIDENCE), strict=True))
                 or check != clean(check, MAX_CHECK) or (not det and check)):
             break
         kept.append({"id": item["id"], "observation": texts["observation"], "evidence": texts["evidence"],

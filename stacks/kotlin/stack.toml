@@ -16,6 +16,9 @@ neutral_paths = '^(build\.gradle\.kts|settings\.gradle\.kts|gradle\.properties|g
 # Gradle's and Kotlin's project caches (the setup compiles nothing; build/ is listed because Gradle may create it, and the stages that
 # compile or test remove what they are about to rebuild and rerun every task).
 setup_outputs = [".gradle-home/", ".gradle/", ".kotlin/", "build/"]
+# What the stack's own tools write in the workspace (Gradle's and Kotlin's caches and the build output): the build's .gitignore gets these lines once the
+# stack is chosen. tests/test_leftovers.py checks them against what the gate's tools write.
+gitignore = ["/.gradle/", "/.gradle-home/", "/.kotlin/", "/build/"]
 
 # Paths that would override the factory's pinned configuration or the init script's effect. The stack's own files are let
 # through by the regex itself (the root .editorconfig, the root detekt*.yml, gradle/factory.init.gradle); anything else of

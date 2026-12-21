@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import selectors
+import signal
 import subprocess
 import time
 from typing import Callable
@@ -26,7 +27,7 @@ def pump(proc: subprocess.Popen, readers: list, sinks: list[Callable[[bytes], No
     stdin = proc.stdin
     view = memoryview(data or b"")
     try:
-        for r, sink in zip(readers, sinks):
+        for r, sink in zip(readers, sinks, strict=False):
             if r is not None:
                 os.set_blocking(r.fileno(), False)
                 sel.register(r, selectors.EVENT_READ, sink)
@@ -72,6 +73,26 @@ def pump(proc: subprocess.Popen, readers: list, sinks: list[Callable[[bytes], No
         sel.close()
         if stdin is not None:
             _close(stdin)
+
+
+def kill_group(proc: subprocess.Popen, wait: float = 5.0) -> None:
+    """Kill the process group of a child that was started with `start_new_session` (the child and whatever it started), and reap the child.
+    For the `except BaseException` of whoever waits for it: Ctrl-C, SIGTERM or any error must not leave a command working, and spending, after
+    the orchestrator has gone. Quiet when the group is already gone."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=wait)
+    except subprocess.TimeoutExpired:   # not reaped: it is dead or dying, and nothing here may block the exit
+        pass
+    for f in (proc.stdin, proc.stdout, proc.stderr):
+        if f is not None:
+            _close(f)
 
 
 def _close(f) -> None:

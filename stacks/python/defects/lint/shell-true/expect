@@ -1,0 +1,2 @@
+stage: lint
+contains: subprocess-popen-with-shell-equals-true

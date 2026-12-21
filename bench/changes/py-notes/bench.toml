@@ -1,0 +1,5 @@
+# A ticket case (see docs/bench.md). Every key is optional:
+#   stack = "..."            the stack a project the factory built names in its own contract (none for a foreign repository, as here)
+#   test_cmd = "..."         pin the project's test command (default: the survey finds it)
+#   budget_usd = 10          the most one ticket may spend (default: the profile's change_budget_usd)
+#   checker_timeout_s = 900  how long one checker may run on the delivered branch (default 900)

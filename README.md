@@ -12,14 +12,9 @@ changelog, a factory report and a release tag.
 ./bin/factory new "A CLI that dedupes photos by perceptual hash"
 ```
 
-It can also work on a project that already exists. `factory change` takes a repository and an issue from GitHub,
-GitLab or Jira, implements the issue under the project's own lint, type and test commands, has a different model
-review it against the project's conventions, and opens a **draft** pull or merge request. See
-[docs/existing-projects.md](docs/existing-projects.md).
-
-```
-./bin/factory change --repo git@github.com:acme/app.git --issue 123
-```
+It does two things. `factory new` builds a product from an idea. `factory change` makes one change (a bug fix, a
+feature or a refactoring) to a project that already exists: your own, or one the factory built earlier. See
+[Changing an existing project](#changing-an-existing-project).
 
 ## Status
 
@@ -27,22 +22,20 @@ This project is experimental. Read this section before you spend money on it.
 
 - It runs on one Linux machine, with your own Claude Code login. It has no CI and no hosted service.
 - Real builds have been run in Python, Go and Kotlin. They are written up in `reports/`.
-- On a data-intensive brief backed by Postgres (`orders-pg`, from the bench), each stack's build passed all 18 of the
-  brief owner's grading scenarios at the cheapest profile (Haiku only). Each cost about $1.1 to $1.4 and took 38 to 78
-  minutes. See `reports/2026-12-06-builds-with-postgres.md`.
-- All three of those builds were tagged `partial`, not complete. A build is **partial** when it shipped but one of
-  these holds: a hidden scenario fails, the hidden scenarios were skipped, an issue is blocked, open or deferred, or the
-  review ended at its round cap with a blocker or major finding still open. A partial build is tagged
-  `v0.1.N-partial`, `factory new` exits with status 2, and the build's own `docs/FACTORY-REPORT.md` opens with the reasons.
-  Those three builds were partial because review findings were still open when the round cap was reached.
-- `factory change` (issues in an existing project) has had three real runs. Two were on a toy project with a local
-  repository as its remote and a local server standing in for GitHub: each delivered a correct change for $0.07 to
-  $0.10 (`reports/2026-12-07-first-change-runs.md`). The third was on the owner's own local RAG program, at the
-  default models with nothing pushed: it replaced hand-written search with bm25s and FAISS, ended complete for $6.23,
-  and the project's slow real-model tests pass on the result (`reports/2026-12-07-change-run-local-simple-rag.md`).
-  It has not been run against a real forge, GitLab or Jira.
-- Those builds ran before the last round of fixes, and the cheap profile has changed since (it now allows two review
-  rounds instead of one). No build has been run on the current tip yet.
+- On 2026-12-18 and 19, at the cheapest profile (Haiku only), a Python product with retries, a Go product backed by
+  Postgres and a Kotlin product each ended **complete** with every one of the brief owner's grading scenarios passing,
+  for $0.62 to $1.92 and 44 to 70 minutes each. A medium-size Python product (a brief of about 17,600 characters, 120
+  acceptance criteria) ended complete with 60 of 60 at $1.91 in 68 minutes, on its second build: the first passed 59 of
+  60, and what it took to close that gap is in `reports/2026-12-19-complete-builds.md`.
+- Small changes to an existing repository (a bug fix, a feature, a refactor) ended complete in each of the three stacks.
+- Each of those is one build, not a rate: no repeat trials have been run, and nothing has been run on the default
+  profile.
+- A build is **partial** when it shipped but one of these holds: a hidden scenario fails, the hidden scenarios were
+  skipped, an issue is blocked, open or deferred, or the review ended at its round cap with a blocker or major finding
+  still open. A partial build is tagged `v0.1.N-partial`, `factory new` exits with status 2, and the build's own
+  `docs/FACTORY-REPORT.md` opens with the reasons. The Postgres builds of 2026-12-06 in all three stacks
+  (`reports/2026-12-06-builds-with-postgres.md`) passed all 18 owner scenarios and were partial for review findings
+  still open at the round cap.
 
 ## How it works
 
@@ -50,7 +43,7 @@ This project is experimental. Read this section before you spend money on it.
 intake → research → decide → prd ⇄ plan_review → scaffold → holdout → issues
                                     (≤2 revisions)      (optional: hidden acceptance scenarios)
        → implement ⟲ (one issue per session, TDD, ≤3 attempts per issue, stops early on a repeated failure)
-       → review ──changes──▶ new issues ─▶ implement   (≤2 rounds; also runs the holdout scenarios)
+       → review ──changes──▶ new issues ─▶ implement   (≤4 rounds; also runs the holdout scenarios)
               └─ship──▶ ship → END (tag v0.1.N, or v0.1.N-partial)
 ```
 
@@ -84,7 +77,41 @@ itself. Why its verdict can be trusted:
 
 The orchestrator also bounds every loop (plan revisions, attempts per issue, implement runs, review rounds, retries),
 caps spend per session and per run, saves a checkpoint after every node, and keeps an outage (a dropped connection, a
-429 or 5xx from the API) apart from a failed attempt. Planning nodes may write only their own artifact.
+5xx from the API) apart from a failed attempt, and waits out a usage limit (429) instead of failing on it. Planning nodes may write only their own artifact.
+
+## Changing an existing project
+
+`factory change "<request>" [PATH]` works on a project that already has code and tests. Without `PATH` the project is the
+git repository the current directory is in. The factory clones the project at one commit, reads it, changes it in the
+clone with the same checked loop as a build (tests run by the orchestrator, hidden checks, a review by another model),
+and at the end puts the result into your repository as a new branch, `factory/<slug>`. It needs `[sandbox] mode =
+"bwrap"`, because it runs the project's own tests and setup.
+
+```bash
+cd ~/code/my-project
+/path/to/software-factory/bin/factory change --slug leap-day "the date parser rejects 29 February in leap years"
+# when it ends it prints where the change went and the commands to use:
+#   delivered: refs/heads/factory/leap-day in ~/code/my-project
+#   look:      git -C ~/code/my-project log --oneline <start commit>..factory/leap-day
+#   merge:     git -C ~/code/my-project merge factory/leap-day   (from the branch you want it on)
+```
+
+- Your checkout is untouched until you merge. The run writes one branch name under `factory/` into your repository and
+  nothing else: not your working tree, your index, `HEAD` or any other branch. Uncommitted work is not part of the run.
+- The branch holds your project plus the change, without any of the factory's files (`docs/PRD.md`, `issues/`,
+  `.factory/`). A change to a project the factory built also adds `docs/changes/<slug>/`, a record of the change.
+- The project's own tests must pass at the start. If they fail the run stops before it spends on a plan, and says so.
+  `--red-baseline` is for a request to fix failing tests: the run may start red, and its first green gate is the one that
+  makes them pass. `--test-cmd "<command>"` names the test command yourself, when the survey cannot find it or the full
+  suite is too slow or needs a service.
+- A change is `complete` or `partial` as a build is, and `factory change` exits 0 or 2. A partial change is delivered as
+  `factory/<slug>-partial`, with the reasons printed.
+- A change run is capped at `change_budget_usd` (10.0 by default; `--budget` changes it). In this project's own trial
+  runs, small changes on small projects cost cents to tens of cents on the `cheap` profile. That is what was seen, not a
+  promise.
+
+Every option, each step, what a run never touches and what to do after a refusal or a kill are in
+[docs/usage.md](docs/usage.md#change-runs).
 
 ## Stacks
 
@@ -128,8 +155,7 @@ from the sandbox is one Unix socket, bound read-only. No session ever sees Docke
   expire is refused before a session starts.
 - Per stack: `uv` and `python3` for Python; `go` for Go; a JDK 17 or later for Kotlin (installing the Kotlin toolbox
   also needs `curl` and `unzip`). A toolchain that lives under your home directory must be listed in
-  `[sandbox] home_readable` (in `config.local.toml`, which then lists every path), because the sandbox hides everything
-  else in `~`.
+  `[sandbox] home_readable` (in `config.local.toml`, which then lists every path), because the sandbox hides everything else in `~`.
 - Docker, only for Postgres: the `docker` CLI and a daemon that answers on a local Unix socket under `/run`.
 
 ## Install and first build
@@ -137,7 +163,7 @@ from the sandbox is one Unix socket, bound read-only. No session ever sees Docke
 There is nothing to install for the orchestrator itself: run it from a clone.
 
 ```bash
-git clone https://github.com/Joao-Pedro-MB/software-factory.git && cd software-factory
+git clone <repository-url> software-factory && cd software-factory
 bin/factory sandbox-check                  # probes bubblewrap and the isolation policies; every line should say ok
 bin/factory stacks install python          # one toolbox per stack you want (network on); also: go, kotlin
 bin/factory stacks list                    # each stack: allowed? its tools, is the toolbox installed?
@@ -149,12 +175,12 @@ bin/factory resume <slug>                  # continue after Ctrl-C or a crash
 bin/factory resume <slug> --retry          # continue after a FAILED run, once you have fixed the cause
 ```
 
-Before the first build, open `config.toml`. The default `builds_dir` is `~/software-factory-builds`; change it to where
-you want builds to go. Values that belong to your machine alone (this one, and the path of a toolchain under your home)
+Before the first build, open `config.toml`. The default `builds_dir` is `~/software-factory-builds`; change it to
+where you want builds to go. Values that belong to your machine alone (this one, and the path of a toolchain under your home)
 go in `config.local.toml` next to it, which git ignores and which replaces the same key of `config.toml` (see
-[docs/settings.md](docs/settings.md)). Without `--stack` the decide step chooses among the stacks that can run on your
-machine, and a stack whose toolbox is missing is left out with a note that gives the command to run. Without Docker the
-build simply has no Postgres. Exit codes of `new` and `resume`: 0 complete, 2 partial, 3 paused at a gate, 4 stopped at a
+[docs/settings.md](docs/settings.md)). Without `--stack` the decide step chooses among the stacks that can run on your machine,
+and a stack whose toolbox is missing is left out with a note that gives the command to run. Without Docker the build
+simply has no Postgres. Exit codes of `new` and `resume`: 0 complete, 2 partial, 3 paused at a gate, 4 stopped at a
 gate, 1 failed or not finished. Every command and flag is in [docs/usage.md](docs/usage.md) and in
 `bin/factory --help`.
 
@@ -167,8 +193,10 @@ Every run has a hard USD cap, and so does every session. These are the defaults 
 - Models: Opus for decide, prd, review and holdout; Sonnet for research, plan review, issues, scaffold and implement;
   Haiku for ship. Reasoning effort is set per node. The full model IDs are pinned in `[models]`.
 - `--profile cheap` puts Haiku on every node at low effort, caps the run at $4, allows at most 3 issues, 2 attempts per
-  issue and 2 review rounds. It is meant for checking the plumbing. The builds in `reports/` were all made with it. No
+  issue and up to 4 review rounds (a round with nothing serious ends the review; the total budget cap still applies). It is meant for checking the plumbing. The builds in `reports/` were all made with it. No
   report there covers a build at the default profile, so this repository documents no measured cost for one.
+- `--profile medium-cheap` is the same models and effort with room for a medium-size product: $10, at most 8 issues, 2
+  attempts per issue, up to 4 review rounds. It is meant for the bench's medium idea, `tracker` (see `bench/README.md`).
 - `bin/factory stats` lists cost, outcomes and friction for every run on this machine.
 
 Where things are written (all of it is configurable; read `config.toml`):
@@ -223,8 +251,7 @@ intervals overlap and the report says so. See [docs/bench.md](docs/bench.md) and
 | [docs/pipeline.md](docs/pipeline.md) | The graph node by node, why it can run unattended, issue dependencies, criterion tracing |
 | [docs/sandbox.md](docs/sandbox.md) | The sandbox, exports, the guarantees and the limits they leave |
 | [docs/hidden-scenarios.md](docs/hidden-scenarios.md) | Hidden acceptance scenarios: who writes them, where they are kept, when they run |
-| [docs/usage.md](docs/usage.md) | Commands, gates, partial or complete, skills and agents |
-| [docs/existing-projects.md](docs/existing-projects.md) | `factory change`: an issue of an existing repository, ending in a draft pull or merge request |
+| [docs/usage.md](docs/usage.md) | Commands, change runs, gates, partial or complete, skills and agents |
 | [docs/reports-and-lessons.md](docs/reports-and-lessons.md) | The factory report, stats, the event log, the retro and lessons |
 | [docs/bench.md](docs/bench.md) | `bench run`, variants, resuming a sweep, `bench report` |
 | [docs/stacks.md](docs/stacks.md) | Stacks, staged gates, toolbox, red check, frozen tests, mutation check |
@@ -239,7 +266,7 @@ intervals overlap and the report says so. See [docs/bench.md](docs/bench.md) and
 
 ## Repository layout
 
-- `factory/`: the orchestrator, standard-library Python only (graph runner, nodes, gate, sandbox, services, bench).
+- `factory/`: the orchestrator, standard-library Python only (graph runner, nodes and the small modules of their helpers, gate, sandbox, services, bench; see `docs/development.md`).
 - `bin/`: `bin/factory`, the command-line entry point.
 - `prompts/`: the prompt of each node, the rules every session reads, and per-stack and per-service blocks.
 - `stacks/`: the three stacks: definition, guide, pinned files, fixture project and seeded defects.
@@ -253,16 +280,20 @@ intervals overlap and the report says so. See [docs/bench.md](docs/bench.md) and
 - `docs/`: the manual, decision records and design records.
 - `reports/`: reports of real builds and research reports.
 - `research_notes/`: source notes behind the research reports.
+- `.scratch/`: working drafts and tickets kept for history in the development checkout; the published repository does not have
+  them. Nothing reads them at run time.
 - `config.toml`: every setting, with comments. `config.local.toml` (git-ignored, yours) holds the values of your own
   machine.
 
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests -v   # fake model, real git, real test gate: calls no model and costs nothing
+python3 -B tests/run_parallel.py           # the suite over worker processes (about 9 minutes): fake model, real git, real test gate; calls no model and costs nothing
+python3 -m unittest discover -s tests -v   # the same suite, serially (about 22 minutes)
+ruff check factory tests   # the lint preflight (optional development tool; the orchestrator itself needs nothing installed)
 ```
 
-The suite takes about 22 minutes. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to set up, what else can be run, and
+See [CONTRIBUTING.md](CONTRIBUTING.md) for how to set up, what else can be run, and
 the project's conventions.
 
 ## License

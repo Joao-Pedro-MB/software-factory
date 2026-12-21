@@ -303,7 +303,9 @@ def prepared(ctx: "Ctx", tree: str, *, setup_cmd: str | None, verify: Sequence[s
                 dispose(dest)
                 return dest, Setup(False, "\n".join(problems), True)
         if cached:
-            safefs.write(root, name + ".ok", f"{want} {checked}")
+            # whole or not at all: a marker cut short is read as no marker (`_marked`), which only costs a rebuild, and a rename leaves no such file
+            safefs.write(root, name + ".ok.tmp", f"{want} {checked}", sync=True)
+            safefs.replace(root, name + ".ok.tmp", name + ".ok")
     except BaseException:
         dispose(dest)
         raise

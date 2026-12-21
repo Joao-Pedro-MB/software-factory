@@ -8,7 +8,7 @@ issues at most, two attempts per issue, one review round. Go and Python ran side
 are the first real sessions on the Postgres service, the frozen tests and the rule that charges a database fault to
 the build that caused it.
 
-Where the records are: the sweeps under `<builds_dir>/bench/` (`s20261206T102217-8d47` Go,
+Where the records are: the sweeps under `~/Projects/software-factory/runs/bench/` (`s20261206T102217-8d47` Go,
 `s20261206T102217-a81b` Python, `s20261206T110822-75a6` Kotlin; each has `results.jsonl` and the build with its
 `docs/FACTORY-REPORT.md`); events and state under
 `~/.local/state/software-factory/sandbox/bench.<sweep>.orders-pg.base.t1/run/`. The numbers below are the ones the

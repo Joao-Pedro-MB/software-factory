@@ -23,6 +23,7 @@ not set it):
 name = "python"                                      # the directory's name
 setup_cmd = "uv sync --locked --all-groups"          # optional: the contract's setup_cmd must be exactly this
 setup_outputs = [".venv/"]                           # optional: what the setup may add besides the tree (directory prefixes: relative, end with "/")
+gitignore = ["/.coverage", "/.mypy_cache/"]          # optional: ignore lines for what the stack's tools write in the workspace; added to the build's .gitignore
 forbidden_paths = '(^|/)(setup\.cfg|tox\.ini)$'       # optional regex over the tree's paths: a path it matches is a red gate (the stack's own files excepted)
 test_paths = '(^|/)tests/'                           # optional regex: which paths are tests (for the red check: see below)
 neutral_paths = '^(pyproject\.toml|uv\.lock)$'       # optional regex: manifests and lock files, neither a test nor implementation for the red check
@@ -49,6 +50,7 @@ max = 12                                             # changes counted per gate 
 min = 60.0                                           # percent of the counted changes the tests must notice
 budget_s = 240                                       # optional: seconds the changed runs may take (the run on the code as it is does not count); 0 or absent: no limit
 least = 5                                            # optional (4 to max; default 5): changes counted before the budget may end the check, so that it never passes unjudged
+tool = "...{files}..."                              # optional: the stack's own mutation tool, see "The mutation check" (with tool_pattern, tool_survivor, tool_timeout_s)
 cache_env = "GOCACHE"                                # optional: a build cache the check shares between the runs of the changes (Go): see "The mutation check"
 
 [toolbox]                                            # optional: the judges the factory installs itself (see "The toolbox"); all three keys are required
@@ -419,7 +421,7 @@ its to report.
 fix keeps behaviour) or `fix` (the change alters what the app does: an invariant the API can violate); the review block turns the first into `kind: refactor` and reports
 the second as a plain correctness finding, whose fix starts with a failing test. An issue made from a `refactor` finding has `kind: refactor` and no `covers:` line, and its
 acceptance criteria say that the problem is gone, behaviour is unchanged and the full gate is green with the existing tests, none removed or
-weakened (a `fix` still says "covered by a test that would have caught it"), so the red check exempts it and the existing tests are what
+weakened, after the finding's `done_when` line when it gave one (a `fix` still says "covered by a test that would have caught it"), so the red check exempts it and the existing tests are what
 judge it. A refactor finding that names `holdout_ids`, or a PRD criterion id in its title or detail, delivers criteria, so it is filed as a `fix` and
 the review document says so on a `Note:` line when an issue is filed from it (a `minor` finding is not filed, so it has none); any other value of `kind`, and any `kind` in a build without a stack, is ignored.
 
@@ -446,7 +448,7 @@ skills, and the retro's vocabulary lists only those), so `lessons propose` does 
 
 ## The red check and issue `kind`
 
-`[quality] red_check = true` (the default; it applies only to a build that has a stack). After an implement attempt whose gate is green and
+`[quality] red_check = true` (the default; it applies to a build that has a stack and, with the survey's facts instead of a stack's, to a change run: see `docs/usage.md`, "Test-first check"). After an implement attempt whose gate is green and
 before anything is committed (the `done: true` commit, the `wip` commit of a green attempt that says it is not done, and the paths of
 `per_issue_holdout` alike), the orchestrator checks that the tests the attempt added or changed fail without the attempt's code.
 
@@ -463,12 +465,13 @@ added or modified neutral paths from the attempt's tree as well, so that a test 
 
 | outcome | when | the attempt |
 |---|---|---|
-| `exempt` | the issue's `kind` is `refactor` or `chore`, or this is the one extra attempt `per_issue_holdout` grants (the event says `"why": "hidden_hint"`: it is told only which hidden scenario ids fail, and a code-only fix is the honest answer); nothing is run | passes |
-| `tests_only` | tests changed and no implementation did (a review finding "this case is not tested"); nothing is run | passes |
+| `exempt` | the issue's `kind` is `refactor` or `chore`, or this is the one extra attempt `per_issue_holdout` grants (the event says `"why": "hidden_hint"`: it is told only which hidden scenario ids fail, and a code-only fix is the honest answer), or this is the extra session told about leftovers (`"why": "leftover_tidy"`); nothing is run | passes |
+| `tests_only` | tests changed and no implementation did (a review finding "this case is not tested"); nothing is run | passes; when it is committed as progress the test is kept (`state["tests_kept"]`), and a later attempt of the issue that adds nothing or only code closes the issue on it instead of failing as `no_change` or `no_tests` |
 | `no_change` | neither did (documentation only, or a deleted test); nothing is run | passes |
 | `no_tests` | implementation changed, `changed` is empty | **fails**: `no test was added or changed for this issue: write the failing test first, then the code` |
 | `red` | the tests-only run exits non-zero, prints a count below the attempt's own, or prints none after a setup that worked | passes |
 | `setup_red` | the tests-only tree cannot be set up (or its verification fails), even with HEAD's neutral paths | **fails**: `the tests cannot be set up without the implementation; the setup must not depend on it (a failed setup is not proof that a test fails)`, then the tail of the setup |
+| `skipped` | a change run without a stack whose survey facts do not allow the run (the project's own tests were red at the base, `test_paths` matches none of the project's test files, the test command counted no new test, every file the attempt changed is a manifest, CI or docs file, or the contract cannot be read); nothing is run, the reason is `state["red_skipped"]`, the `red_check` event's `skipped` and the report | passes |
 | `not_red` | the tests-only run exits 0 with a count at or above the attempt's | **fails**: `the new or changed tests pass without your implementation ...`, then the `changed` paths (at most 10) |
 
 `not_red` also ends with the way out, because the usual cause is not a hollow test but a behaviour that an earlier issue already built: *keep the tests, take your code change out, and the attempt is accepted* (it is `tests_only`). The stack rules' test-first paragraph and the retry note say the same (not `prompts/implement.md`, which a build without a stack renders as it did before stacks). Tests that pass together with a code change stay refused.
@@ -529,9 +532,9 @@ next attempt may still change them), its cases, and `at`, the commit that last c
 **What an issue may change, and who allows it.** An attempt (green gate, red check passed) is refused at the stage `frozen_tests` when a recorded test is missing (no longer run, or failing), has fewer
 cases than before, or fails; the retry reads the message below, the attempt counts like any red one and the work stays in the workspace. It may *add* tests and cases, *extend* files, and *move* a test: an id
 that is gone and appears under another file with the same test name (exactly one old and one new id with that name, or several that the file names pair one to one) is a move, keeps its provenance and may not lose
-cases. An issue may retire a test or lower its cases only when the test's provenance is the issue itself or an issue the planner listed in
+cases. An issue may retire a test or lower its cases only when the test's provenance is the issue itself, the scaffold (its tests are placeholders that no issue owns: the count rule and the review's sight of every test edit still apply to them) or an issue the planner listed in
 **`revises`**: `revises: [001, scaffold]` in the issue's frontmatter, one line, written by the `issues` session before any code exists, or by the review on the issue it files from a finding (an optional `revises` list
-of the finding: only done issues and `scaffold` survive). The implementer declares nothing and cannot change the issue text it is judged by (HEAD's copy); a `revises` that names an issue that does not exist, that is not
+of the finding: only done issues and `scaffold` survive). A finding that names none but whose evidence cites, as `path:line`, a file that declares frozen tests gets the same grant for the origins of that file's tests (for the whole file), recorded in `revises_granted` with `by: evidence`. The implementer declares nothing and cannot change the issue text it is judged by (HEAD's copy); a `revises` that names an issue that does not exist, that is not
 earlier than the issue, or is the issue itself, or has more than 10 entries, fails the `issues` node like a wrong `kind` (retried; after the retries it counts as no `revises` and the report's "Bounds reached" lists `revises_invalid`). Ids of tests are not
 in `revises`: the planner cannot know the names of tests that do not exist yet. The author of the permission is never its beneficiary.
 
@@ -735,6 +738,10 @@ export, with the one changed file **bound read-only over the export's own** (`Po
 changed in place and restored). A change is *noticed* when the command exits non-zero, or runs longer than the limit the run of the command on the code as it is gives: three times that run
 plus a second (at least 30 seconds, at most the test timeout). A run that goes over that limit when it is **below the test timeout counts as noticed** (a change that makes the code loop is what a test is for), and the limit comes from the baseline of this gate run, so a load that arrives after a fast baseline can push a run over it and have it counted as noticed: the verdict can be a little kinder than the tests deserve on a busy machine. A change that outlives the test timeout itself (the limit is the timeout when three times the baseline plus a second reaches it, at a baseline of about 200 seconds) says
 nothing about the tests: it is `unjudged`, dropped like one that does not compile, and never an excuse for a pass.
+
+**A stack's own mutation tool** (optional; no shipped stack declares one yet: a tool is added to a stack only when its install script pins it by version and sha256 like the rest of the toolbox). `[mutation]` may name `tool = "<command with {files}>"`, `tool_pattern = '<regex with the named groups (?P<killed>..) and (?P<total>..)>'`, optionally `tool_survivor = '<regex matching one line per survivor>'` and `tool_timeout_s` (1 to 3600, default 300, never above the test timeout). The factory then runs the command once, in the sandbox with the network off, in the set-up export, over the files under `paths` the attempt added lines to (all of them when it added none), reads `killed/total` from the one line the pattern matches, and judges it against the same floor (`min`, `[quality.min] mutation`) with the same consequences as the built-in check: red below the floor, the survivor lines (at most twenty) in the `gate` event, `mutation_last`, the report and the review's "Changes no test noticed". The tool runs only after the stack's mutation command has passed on the code as it is (a red baseline is the built-in check's red result). An output with no count (or two lines that match, a total below four changes, a tool that exits non-zero, or one that outlives its cap) is not a verdict: the built-in changes below run instead, so a declared tool never makes the check weaker, and the built-in result's note begins with `WARNING:` and the reason the tool gave no usable result. Tool and built-in results share the kept verdict (the key includes the tool).
+
+**What each shipped stack runs today.** All three use the factory's own text-level changes (above) through the stack's own test command in the sandbox: python `factory-py-test --mutant` over `src/app/{domain,application}` (max 20, budget 150 s), go `go test -failfast -count=1 ./...` over `internal/{domain,app}` (max 10, no budget, shared `GOCACHE`), kotlin `sh gradle/gate.sh mutant` over `src/main/kotlin/app/{domain,application}` (max 10, budget 240 s). A low score is a red gate (floor 60), not only a report. A project without a stack (a change run on any repository) has no mutation check: it needs a language, the paths that hold the logic and a command that stops at the first failure, which only a stack declares; it is not available there.
 
 **Which changes.** Deterministic: the seed is a digest of the stack's `[mutation]` table and the blob ids of the files under `paths`, so the same code is given the same changes on
 every machine (adding a test does not change them: a session that answers a survivor finds the same change again and sees it die). The same changes are *drawn*; whether a suite

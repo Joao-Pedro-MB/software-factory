@@ -10,19 +10,81 @@ max_node_retries = 2            # a node that errors is retried this many times,
 # not use a node retry, an implement run or an issue attempt. At the cap the run fails, resumable with --retry.
 max_infra_retries = 4
 infra_backoff_s = 30
+# A dead network (the CLI cannot reach the API: no connection, DNS, a refused connection, or a session that ends with no result while the API's host cannot
+# be reached from here) is waited out for longer: after max_infra_retries tries the node goes on waiting, the pause doubling up to 10 minutes, until
+# infra_wait_s seconds (all the waits of that node together; 2 hours here) have gone by. Then the run stops for the environment (not as a failed
+# build; with a proxy or another provider route set in the environment the connection check says nothing, so only the CLI's own words count): `factory resume <slug> --retry`, or `bench resume <sweep>`, goes on at the same node. 0: only max_infra_retries tries, as before.
+infra_wait_s = 7200
+# A usage limit (the API's own, for your account) is not an outage: a retry in half a minute meets the same limit. A session that ends in one
+# is waited out instead, with no node retry, no outage retry, no step and no issue attempt. The orchestrator asks the CLI for the reset time
+# with a probe of its own (the model whose session hit the limit, since a limit can be one model's alone; no tools, at most $0.05, charged to the run) and waits until it plus a minute; with no reset time it
+# pauses 1, 2, 4 ... up to 30 minutes and asks again after each. usage_limit_wait_s is how long all the waits of one run may take together
+# (6 hours; 0 stops the run at once, as it would for a login that expired). A reset beyond what is left stops the run and says when it resets.
+# `factory resume <slug>` goes on with the rest of the wait; `--retry` starts the bound anew. A bench variant may not set it. See docs/settings.md.
+usage_limit_wait_s = 21600
+# The stored Claude login (~/.claude/.credentials.json) lasts 8 hours and the CLI renews it only once it HAS lapsed, so for the length of a session
+# before every lapse no session can start. With login_wait = true (the default) a run sleeps until the login has lapsed (at most the session bound
+# plus 5 minutes), renews it with one minimal call of the CLI (the cheapest model, no tools, at most $0.05, outside the sandbox with your own
+# environment) and goes on; a login that is still short after that ends the run as before. false: it ends the run at once, as before.
+# A token (CLAUDE_CODE_OAUTH_TOKEN) or an API key in the environment never waits. A bench variant may not set it. See docs/settings.md.
+login_wait = true
+
+# Keep this machine awake while a run works: the orchestrator holds `systemd-inhibit --what=idle:sleep --mode=block ... cat` for the length of the
+# run (`factory new`, `resume`, `approve` and every bench trial), with `cat`'s stdin a pipe only the orchestrator holds, so that the lock goes when
+# the orchestrator ends, however it ends. A machine without systemd-inhibit, or one that refuses the lock, gets one warning line and the run goes
+# on. A bench variant may not set it. See docs/settings.md.
+prevent_sleep = true
 max_plan_revisions = 2          # prd ⇄ plan_review round trips
-max_issues = 8                  # MVP scope cap; extra issues are marked deferred
+fidelity_check = true           # after each PRD, a session per batch of `fidelity_batch` units of docs/IDEA.md says whether the PRD still carries each at the brief's strength; weakened or missing units go back with the plan review's problems (the same `max_plan_revisions`)
+fidelity_batch = 40             # units of the brief one fidelity session judges (a short brief is one session)
+fidelity_max_units = 300        # units of the brief judged at all; the rest are reported as not checked
+max_issues = 8                  # MVP scope cap; extra issues are marked deferred; the PRD may have at most this times 20 criteria
 max_attempts_per_issue = 3      # then the issue is marked blocked and its changes discarded
 max_implement_runs = 30         # total implement sessions per run
-max_review_rounds = 2           # review → fix issues → implement round trips
+max_review_rounds = 4           # review → fix issues → implement round trips: round 1 reviews the whole build, a later one the fixes and what changed since (the owner's decision, 2026-12-17; docs/pipeline.md)
+max_prd_amendments = 2          # a review that confirms a spec conflict sends the run to `amend`, which corrects the PRD from the brief (one session each, one more review round each); 0 is off
+# What a budget that cannot pay the work after a review does. "first": it sends back what the money covers: `implement` stops (the issues it leaves are blocked "Not attempted:
+# what is left of the budget does not cover it", or "Stopped" if they had an attempt, the bound `implement_budget`) when what is left cannot pay one more attempt and the review round and ship after it (not before the first review has been paid for: until then the review is priced at its cap), and the review
+# asks of each decision to send work back (an amendment, the issues, the fixes) whether its first unit (with an amendment: what is built before the amended issue, the repair and one issue filed again) and the round and ship after it (never priced under the $0.10 a session needs to start) fit, not the whole of it. "whole": the review
+# sends back nothing when the whole of the work does not fit (`review_budget`, `prd_amendment_budget`), as before this setting.
+budget_stop = "first"
 test_timeout_s = 600
+leftover_check = true           # files an implement attempt adds that no other text file refers to (and the issue does not name) are told to the next attempt once, and listed for the review and in the report; false: committed as ever
+issue_cap_retry = true          # more issue files than `max_issues` is a planning error: while node retries remain the planning step is retried once for the count, with a message naming the count, the cap and the files over it; false: not retried
+issue_stub_drop = true          # an over-cap file that names no PRD criterion and plans nothing (body under 20 characters, or only placeholder/todo/tbd/n/a/none) is removed and listed in the report instead of deferred (deferred means the build is partial)
+
+# `factory change "<request>"`: one feature, fix or task in an existing project, made in a clone of it on a branch of its own (docs/usage.md, "Change runs").
+# A change is small by design, so these cap it harder than a build: at most change_max_issues issues, a change PRD of at most change_max_criteria
+# acceptance criteria, and change_budget_usd for the run unless --budget says otherwise (max_issues, the PRD's limit and total_budget_usd are the
+# product build's and are not read by a change run). A change that does not fit says so and stops; it does not grow. A bench variant may not set them.
+change_max_issues = 4
+change_max_criteria = 15
+change_budget_usd = 10.0
+# prd <-> plan_review round trips of a change run (a cheap model may need more than a product's 2 to get a PRD whose header and examples the review accepts);
+# the product's max_plan_revisions is not read by a change run. A plan the review still rejects after that stops the run: edit docs/PRD.md, then `factory resume <slug> --retry`.
+change_max_plan_revisions = 4
+change_fidelity_rounds = 1      # rounds of repair for the request's statements the change PRD weakens or lacks, apart from change_max_plan_revisions; the PRD the plan review approved is kept, and what stays open is reported, never built (0: judge and report only)
+change_fidelity_min_units = 2   # a change run's request (or whole ticket) is checked against the change's PRD when it has at least this many units (statements); a one-statement request costs no session
 
 # Hidden acceptance scenarios: written from the PRD by a separate session, stored
 # outside the build repo, run by the orchestrator at review and ship.
 use_holdouts = true
 holdout_dir = "~/.local/state/software-factory/holdouts"
+# One writer session covers at most holdout_batch_criteria acceptance criteria and writes at most max_holdout_scenarios scenarios. A PRD with more criteria
+# is written in batches (one session each, told which criteria are its own, in PRD order), then one top-up session asks for the criteria still without a
+# scenario that are not listed as uncheckable. max_holdout_total bounds the store in all (the batches' scenarios, and what an amendment adds to it).
+# A batch the budget cannot pay is not written; the report lists the criteria with no hidden check.
 max_holdout_scenarios = 40
+holdout_batch_criteria = 30
+max_holdout_total = 240
 holdout_scenario_timeout_s = 30
+# Failing hidden checks that no finding explains and nobody disputed are judged by the arbiter once, before a fix issue is filed for them;
+# a correction that keeps every expectation as stored settles the check with no fix tried (docs/hidden-scenarios.md). false: filed as fix issues first.
+holdout_triage = true
+# Every correction of a hidden check (a rename of its fixtures included) is stored only when a separate, cheap session (`holdout_support`: no
+# tools, shown the PRD and two candidate expectations in an order a hash fixes, and nothing of the build or of the arbiter's reasons) chooses the corrected
+# one as the right check; otherwise the correction is refused and the check stands (docs/hidden-scenarios.md). false: not asked, as before.
+holdout_support = true
 
 # `factory bench run`: the owner's ideas and the scenarios that grade them live in bench_dir (relative to this repository).
 # It is hidden from every sandboxed process, like holdout_dir. A sweep refuses to start above bench_max_spend_usd
@@ -51,8 +113,6 @@ lessons_log = "docs/lessons-log.md"
 #   inherit  everything (user CLAUDE.md, plugins, skills, hooks, MCP servers)
 #   project  only settings inside the build repo; user settings and MCP servers skipped
 #   bare     nothing; requires ANTHROPIC_API_KEY (does not use the Claude Code login)
-# (`factory change` runs on someone else's repository: its sessions load the user settings of their private sandbox home only, never the
-# project's own .claude/ or CLAUDE.md, whatever this says, unless it says bare.)
 session_isolation = "project"
 
 # Load the factory's own plugin (plugin/: method skills and review subagents) into every session.
@@ -73,12 +133,21 @@ command_network = false   # tests and holdout scenarios run offline
 # Tests and scenarios run with an EMPTY home. A path (relative to ~) that a session filled and that offline tests
 # need, e.g. ".cargo/registry", can be listed here: it is mounted read-only into the test sandbox. This trusts its contents.
 command_cache = []
+# The most memory one wrapped command (a session, a gate, a scenario, a setup or survey command: everything it starts, together) may hold. A program that
+# allocates past it is killed and nothing else on the machine is; its caller sees "killed: it used more memory than the limit of ...". A size ("4g",
+# "512m"), a share of the RAM ("40%"), "off", or "auto" (also what no key means): the smaller of half the RAM and 6 GiB, never under 2 GiB. A
+# Gradle build with the Kotlin daemon needs two to three GiB. Enforced by a transient systemd user scope (MemoryMax, no swap), probed once per run;
+# without one, a per-process data limit (prlimit); without that, a one-line warning at the start and no limit. `factory sandbox-check` says which.
+memory_max = "auto"
+# Opt-in: hosts a session may reach. A session then has a network namespace of its own and goes through a proxy that allows only these (a name, "host:port",
+# or "*.example.com" for subdomains; 443 when no port). Absent or empty: a session has the host's network. Needs mode = "bwrap". See docs/sandbox.md.
+# egress = ["api.anthropic.com"]
 
 # Installs are made with the network on and agents choose what is installed. A package published within the last
 # min_release_age_days days does not resolve, so a hallucinated or squatted name gives a red gate. The date is fixed when
 # the run begins and is the same after a resume. It is passed to sessions and to the contract's setup_cmd for uv
 # (0.4.0 or later), pip (26.0 or later) and npm (11.10.0 or later), and only for those. 0 switches it off. The sandbox
-# must be on: with `mode = "off"` nothing is passed. A `factory change` run does not apply it: the project's own lock file is the pin.
+# must be on: with `mode = "off"` nothing is passed.
 [supply_chain]
 min_release_age_days = 7
 
@@ -89,21 +158,26 @@ default = "claude-sonnet-5-5"
 research = "claude-sonnet-5-5"
 decide = "claude-opus-5-5"
 prd = "claude-opus-5-5"
+amend = "claude-opus-5-5"       # corrects the PRD from the brief after a confirmed spec conflict; the model that wrote it
+amend_judge = "claude-sonnet-5-5"   # reads the amendment against the brief before it is committed; not the model that wrote it
 plan_review = "claude-sonnet-5-5"
 issues = "claude-sonnet-5-5"
 scaffold = "claude-sonnet-5-5"
-onboard = "claude-sonnet-5-5"     # `factory change`: reads the project and writes its contract and conventions
 implement = "claude-sonnet-5-5"
 review = "claude-opus-5-5"
+survey = "claude-sonnet-5-5"    # a change run: reads the project, writes its contract and SURVEY.md (one session; none for a project the factory built)
 ship = "claude-haiku-5-5"
 holdout = "claude-opus-5-5"
+holdout_arbiter = "claude-opus-5-5"   # settles a hidden scenario that a review disputed: on the writer's side of the wall, a model's judgement (not required to differ from the writer's)
+holdout_support = "claude-haiku-5-5"   # reads the PRD blind for a hidden check's corrected expectation (`holdout_support`): no tools, the cheapest model
+issue_prune = "claude-haiku-5-5"   # judges which issue files beyond `max_issues` are not needed (`issue_stub_drop`): the cheapest model; the cheap profile sets it like every other
 retro = "claude-sonnet-5-5"     # the retro session (see [retro]); the cheap profile sets it like every other
 
 # Models a session falls back to, in order, when its own model is busy or unavailable (`claude --fallback-model`).
-# node name = list of model names; `default` covers every node without its own entry. plan_review, holdout and
+# node name = list of model names; `default` covers every node without its own entry. plan_review, amend_judge, holdout and
 # review are judges: they get NO fallback unless named here, because a judge that silently becomes the author's
 # model breaks the rule that work is judged by a different model. A judge's list may not contain the model of the
-# work it judges (plan_review judges prd; holdout and review judge implement); the config is refused if it does.
+# work it judges (plan_review judges prd; amend_judge judges amend; holdout and review judge implement); the config is refused if it does.
 # The run log says when a session's result shows a model other than the one asked for.
 [fallback_models]
 # default = ["claude-sonnet-5-5"]
@@ -117,6 +191,8 @@ retro = "claude-sonnet-5-5"     # the retro session (see [retro]); the cheap pro
 # Any gate also accepts "shadow": it never stops the run (exactly as "auto") but writes a `gate_shadow` event saying whether
 # it would have paused and why (ids and counts only), and `factory stats` counts them per gate. Use it to see how often a
 # gate would fire before switching it on. `factory bench` forces every gate to "auto", so a trial never shadows.
+# `after_plan_review` also accepts "pause_if_changes", for a change run: it waits for you only when the plan changes behaviour the project
+# already has. A change run with this gate "auto" goes on (the plan review alone approves what it alters; `factory change --pause-if-changes` asks for the stop).
 [gates]
 after_plan_review = "auto"
 # before the ship session: "auto", "pause" (always) or "pause_if_partial" (only when the build would be partial: the
@@ -145,7 +221,6 @@ timeout_s = 300
 
 # Experiment flags, for `factory bench` variants (bench/variants/*.toml may set this table too). A closed set of booleans, all off:
 # nothing changes unless one is set. Each only removes something. A run reads them once, when it begins, and keeps them after a resume.
-# A `factory change` run applies none of them.
 #   no_web_in_code    scaffold, implement and ship sessions have no WebSearch and WebFetch (research keeps them)
 #   skip_research     the research node does not run: no docs/research.md, and no prompt refers to it
 #   skip_plan_review  the plan review does not run; the after_plan_review gate still pauses when it is set to
@@ -164,15 +239,28 @@ deny_list_shell = false
 stop_hook_tests = false
 per_issue_holdout = false
 
+# Model escalation: `implement = ["model-a", "model-b"]` is the model of the 1st, 2nd, ... attempt at ONE issue, the last one repeating for further
+# attempts. The attempt is the issue's own counter, so a resumed run, an attempt given back after an outage and a fix issue filed by the review (a new
+# issue: it starts at the first model again) each get the right step. Absent or empty: every attempt runs on [models] implement, as ever. A model of the
+# list other than [models] implement itself may not be the model of `review` or `holdout` (or of their fallbacks): a judge is not the model it judges. A profile may carry its own table
+# (`[profiles.cheap-escalate.escalation]`), which replaces this one. The budget guard prices a session per node from the run's own sessions, scaled by the relative price of the
+# model they ran on (docs/settings.md, "Model escalation"). A model may be an alias (opus, sonnet, haiku), a full or a dated id; one the factory cannot resolve is refused at load.
+# [escalation]
+# implement = ["claude-haiku-5-5", "claude-sonnet-5-5"]
+
 # Reasoning effort per node. Never changed inside a session (that would drop the prompt cache).
 [effort]
 default = "medium"
 decide = "high"
-onboard = "medium"
 prd = "high"
+amend = "high"
+amend_judge = "high"
 review = "high"
 holdout = "high"
+holdout_arbiter = "high"
 ship = "low"
+holdout_support = "low"
+issue_prune = "low"
 retro = "low"
 
 # Quality gates. `stacks` is the allowed set (names of directories of stacks_dir; for example ["python", "go", "kotlin"]); a run
@@ -215,50 +303,6 @@ cpus = 2.0
 data = "512m"            # size of the tmpfs the data directory lives in
 timezone = "Asia/Kolkata"   # the server's TimeZone, on purpose not UTC
 
-# `factory change --repo <url or path> --issue <ref>`: implement one issue of an EXISTING project and end with a draft pull or merge
-# request (docs/existing-projects.md). The run clones the project, reads it (the onboard step writes its contract from its own CI
-# configuration and tests; the base commit must pass it), implements the issue with the usual review loop, and pushes ONE commit with
-# none of the factory's files in it. The sandbox must be on ("bwrap"): with it off a session would inherit your tokens. A run keeps
-# the values below in its state when it begins; a resume does not read them again.
-#   branch_prefix    the pushed branch is <prefix><issue>-<slug of the title>; never forced: a branch that already exists is a refusal
-#   publish          "draft": push the branch and open a draft request; "branch": push only; "none": leave the branch in the workspace
-#   publish_partial  false: a partial run (its review or tests did not all end well) publishes nothing
-#   holdouts         hidden acceptance scenarios (use_holdouts above is NOT read by a change run); they fit a program driven from a shell
-#   clone_depth      0: the whole history; N: a shallow clone of N commits
-#   max_issues       work items one tracker issue is cut into (max_issues above is NOT read by a change run)
-[change]
-branch_prefix = "factory/"
-publish = "draft"
-publish_partial = true
-holdouts = false
-clone_depth = 0
-max_issues = 3
-
-# The trackers `factory change` reads issues from and opens requests on. The orchestrator alone calls them, from the host and never
-# from a session, with a token from the environment variable named here (or, for GitHub, `gh auth token`); a token is sent only to
-# this host and never follows a redirect. A name must be one the sandbox removes from a session's environment: put TOKEN, SECRET or
-# PASSWORD in it, or the config is refused. A url is https:// (http:// only for a local test server) with no credentials. A host that
-# is neither github.com nor gitlab.com (an enterprise server) is named here too: it is how a remote is recognised as a forge.
-[tracker]
-timeout_s = 30            # one request to a tracker
-max_body_chars = 20000    # of an issue's description; more is cut and the run is told
-max_comments = 10         # comments of an issue that are kept
-max_comment_chars = 4000  # of one comment
-
-[tracker.github]
-url = "https://github.com"
-token_env = ["GITHUB_TOKEN", "GH_TOKEN"]
-gh_cli = true             # without either variable, ask `gh auth token`
-
-[tracker.gitlab]
-url = "https://gitlab.com"
-token_env = ["GITLAB_TOKEN"]
-
-[tracker.jira]            # off until url is set (a Jira Cloud site: https://<name>.atlassian.net)
-url = ""
-email_env = "JIRA_EMAIL"
-token_env = ["JIRA_API_TOKEN"]
-
 # Optional MCP servers per node: node name = path (relative to this file) of an
 # MCP config JSON. Nodes not listed get no MCP servers. See mcp/example.json.
 [mcp]
@@ -269,16 +313,20 @@ token_env = ["JIRA_API_TOKEN"]
 default = 3.0
 research = 3.0
 implement = 4.0
-onboard = 4.0
 review = 4.0
+survey = 2.0
 ship = 1.0
+holdout_support = 0.5
+issue_prune = 0.5
 
 [timeouts_s]
 default = 900
 research = 1200
 implement = 1800
-onboard = 1800
 review = 1200
+holdout_support = 300
+issue_prune = 300
+survey = 600   # a change run's survey: it reads the project and writes two files
 
 # `factory new --profile cheap "..."` — a tracer-bullet run to check the
 # plumbing end to end without spending much.
@@ -288,4 +336,40 @@ effort_all = "low"
 total_budget_usd = 4.0
 max_issues = 3
 max_attempts_per_issue = 2
-max_review_rounds = 2   # with one round a finding can never become an issue that is fixed: the three real builds of `orders-pg` ended `partial` on it
+max_review_rounds = 4   # with one round a finding can never become an issue that is fixed (the three real builds of `orders-pg` ended `partial` on it); four is the default's, and a round with nothing serious ends the review, so a small run does not spend them
+
+# `bench run --ideas tracker --profile medium-cheap` — the cheap models on a medium-size product (about 8 issues, $10 cap).
+[profiles.medium-cheap]
+model_all = "claude-haiku-5-5"
+effort_all = "low"
+total_budget_usd = 10.0
+max_issues = 8
+max_attempts_per_issue = 2
+max_review_rounds = 4
+usage_limit_wait_s = 21600
+
+# `bench run --ideas ... --profile cheap-escalate` — the cheap profile, but the second attempt at an issue runs on the next model up (the review stays on the cheap model, so it is not the model it judges).
+[profiles.cheap-escalate]
+model_all = "claude-haiku-5-5"
+effort_all = "low"
+total_budget_usd = 4.0
+max_issues = 3
+max_attempts_per_issue = 2
+max_review_rounds = 4
+
+[profiles.cheap-escalate.escalation]
+implement = ["claude-haiku-5-5", "claude-sonnet-5-5"]
+
+# `bench run --ideas tracker --profile medium-escalate` — the medium-cheap profile with the same escalation: a medium-size product
+# on the cheap model, the second attempt at an issue one model up.
+[profiles.medium-escalate]
+model_all = "claude-haiku-5-5"
+effort_all = "low"
+total_budget_usd = 10.0
+max_issues = 8
+max_attempts_per_issue = 2
+max_review_rounds = 4
+usage_limit_wait_s = 21600
+
+[profiles.medium-escalate.escalation]
+implement = ["claude-haiku-5-5", "claude-sonnet-5-5"]

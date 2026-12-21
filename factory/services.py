@@ -31,7 +31,7 @@ import time
 from pathlib import Path
 
 from . import sandbox
-from .graph import MachineStopped, RunStopped
+from .graph import MachineStopped
 
 ROOT = Path(__file__).resolve().parent.parent
 KNOWN = ("postgres",)
@@ -713,7 +713,7 @@ def limit_s(cfg: dict, purpose: str) -> float:
     if purpose == "session":
         return float(max([v for v in (cfg.get("timeouts_s") or {}).values() if isinstance(v, (int, float))] or [1800]))
     if purpose == "scenarios":
-        return float(cfg.get("max_holdout_scenarios", 40)) * float(cfg.get("holdout_scenario_timeout_s", 30))
+        return float(max(cfg.get("max_holdout_total", 0), cfg.get("max_holdout_scenarios", 40))) * float(cfg.get("holdout_scenario_timeout_s", 30))
     return float(cfg.get("test_timeout_s", 600)) * 30   # a gate: every stage, the mutants and the baseline, a red check, a frozen run
 
 
@@ -759,7 +759,7 @@ def labelled() -> list[dict]:
     for text in r.stdout.splitlines():
         cols = text.split("\t")
         if len(cols) == 2 + len(LABELS):
-            rows.append({"id": cols[0], "name": cols[1], **dict(zip(LABELS, cols[2:]))})
+            rows.append({"id": cols[0], "name": cols[1], **dict(zip(LABELS, cols[2:], strict=True))})
     return rows
 
 

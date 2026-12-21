@@ -2,9 +2,6 @@
 
 A commit's tree is a finite, immutable list of (path, mode, size, link text). Every rule here is a question about that
 list alone, so nothing a working directory can hold on top of it (ignored files, hidden rules, bytecode) matters.
-
-In change mode the tree starts as an existing project's own, which the factory did not write and may not judge: `problems` then
-takes the paths in which the tree differs from the project's base tree and applies the per-entry rules to those only.
 """
 from __future__ import annotations
 
@@ -105,73 +102,71 @@ def _leaves(link: Entry, by_path: dict[bytes, Entry]) -> bool:
     return False
 
 
-def problems(entries: Iterable[Entry], changed: Iterable[bytes] | None = None, base: Iterable[Entry] | None = None) -> list[str]:
-    """Why this tree must not be committed: one line per reason, at most MAX_REPORTED, in listing order. Empty when
-    it may be.
-    `changed` (change mode: the paths in which the tree differs from the project's base tree, deletions included): an entry is judged
-    by the per-entry rules (protected name, bytecode, gitlink, size, path length, depth, link that leaves the tree) only when its own
-    path is in `changed`, because what the run did not touch is the project's business. The whole listing still resolves links. Two
-    rules hold whatever `changed` says, as they are about the factory's own paths: `ORCHESTRATOR_DIRS` and the contract. A changed
-    path that the listing no longer has (the run deleted it) is a problem when a component of it has a protected name: a run may
-    neither add, change nor delete an instruction file a later session would load; these are reported after the listing's own
-    problems. None: every entry is judged, as before.
-    A link is judged on its own path only by what it points at, and what it points at is what the run may have changed: replacing the
-    directory `a/q` by a link makes the untouched link `a/L -> q/../..` leave the tree. So with `changed` the link rule runs on every
-    link of the listing, changed or not, except the project's own: an unchanged link that is a link in `base` (the base tree's listing)
-    and leaves the tree resolved against `base` already did before the run. A caller that gives `changed` should give `base` too; without
-    it unchanged links are not judged (the project's escaping links cannot be told from the run's)."""
+# The reasons `offending` gives, one text each: `problems` prints them as they are, and `change.set_aside_plan` sorts the offenders by them.
+R_PROTECTED = "protected path (.claude/, CLAUDE.md, CLAUDE.local.md, AGENTS.md and .mcp.json are off limits)"
+R_BYTECODE = "bytecode (__pycache__, .pyc, .pyo)"
+R_ORCHESTRATOR_DIR = "a path the orchestrator writes into must be a directory (not a file, link or submodule)"
+R_GITLINK = "a submodule or nested repository (gitlink)"
+R_BIG = f"file over {MAX_FILE_BYTES // (1024 * 1024)} MiB"
+R_LONG = f"path longer than {MAX_PATH_BYTES} bytes"
+R_DEEP = f"path deeper than {MAX_DEPTH} levels"
+R_CONTRACT = "the contract must be a regular, non-executable file"
+R_LEAVES = "link that is absolute, too long or leaves the tree"
+
+
+def offending(entries: Iterable[Entry]) -> list[tuple[bytes, str]]:
+    """Every path of the listing that breaks a rule, with the reason, in listing order and each pair once, with no cap. A protected name or
+    bytecode is reported at the first component that is one (`.claude` for `.claude/settings.json`, and again at each deeper component that is
+    one); every other rule at the entry itself. `problems` is this list as lines; `change.set_aside_plan` is the other reader. Pure."""
     es = list(entries)
     by_path = {e.path: e for e in es}
-    changed = None if changed is None else frozenset(changed)
-    base_by_path = None if base is None else {e.path: e for e in base}
-    out: list[str] = []
-    seen: set[str] = set()
+    out: list[tuple[bytes, str]] = []
+    seen: set[tuple[bytes, str]] = set()
 
     def add(reason: str, path: bytes) -> None:
+        if (path, reason) not in seen:
+            seen.add((path, reason))
+            out.append((path, reason))
+
+    for e in es:
+        parts = e.path.split(b"/")
+        for i, comp in enumerate(parts):
+            prefix = b"/".join(parts[:i + 1])
+            last = i == len(parts) - 1
+            is_dir = not last or e.mode in (DIR, LINK, GITLINK)
+            name = os.fsdecode(comp)
+            if protected_name(name, is_dir):
+                add(R_PROTECTED, prefix)
+            f = _fold(name)
+            if f == "__pycache__" or f.endswith((".pyc", ".pyo")):
+                add(R_BYTECODE, prefix)
+        if len(parts) == 1 and e.path in ORCHESTRATOR_DIRS and e.mode != DIR:
+            add(R_ORCHESTRATOR_DIR, e.path)
+        if e.mode == GITLINK:
+            add(R_GITLINK, e.path)
+        if e.size is not None and e.mode != LINK and e.size > MAX_FILE_BYTES:
+            add(R_BIG, e.path)
+        if len(e.path) > MAX_PATH_BYTES:
+            add(R_LONG, e.path)
+        if len(parts) > MAX_DEPTH:
+            add(R_DEEP, e.path)
+        if e.path == CONTRACT and e.mode != REG:
+            add(R_CONTRACT, e.path)
+        if e.mode == LINK and _leaves(e, by_path):
+            add(R_LEAVES, e.path)
+    return out
+
+
+def problems(entries: Iterable[Entry]) -> list[str]:
+    """Why this tree must not be committed: one line per reason, at most MAX_REPORTED, in listing order. Empty when
+    it may be."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for path, reason in offending(entries):
         line = f"{reason}: {_clip(path)}"
         if line not in seen:
             seen.add(line)
             out.append(line)
-
-    protected = "protected path (.claude/, CLAUDE.md, CLAUDE.local.md, AGENTS.md and .mcp.json are off limits)"
-    for e in es:
-        parts = e.path.split(b"/")
-        if changed is None or e.path in changed:
-            for i, comp in enumerate(parts):
-                prefix = b"/".join(parts[:i + 1])
-                last = i == len(parts) - 1
-                is_dir = not last or e.mode in (DIR, LINK, GITLINK)
-                name = os.fsdecode(comp)
-                if protected_name(name, is_dir):
-                    add(protected, prefix)
-                f = _fold(name)
-                if f == "__pycache__" or f.endswith((".pyc", ".pyo")):
-                    add("bytecode (__pycache__, .pyc, .pyo)", prefix)
-        if len(parts) == 1 and e.path in ORCHESTRATOR_DIRS and e.mode != DIR:
-            add("a path the orchestrator writes into must be a directory (not a file, link or submodule)", e.path)
-        if changed is None or e.path in changed:
-            if e.mode == GITLINK:
-                add("a submodule or nested repository (gitlink)", e.path)
-            if e.size is not None and e.mode != LINK and e.size > MAX_FILE_BYTES:
-                add(f"file over {MAX_FILE_BYTES // (1024 * 1024)} MiB", e.path)
-            if len(e.path) > MAX_PATH_BYTES:
-                add(f"path longer than {MAX_PATH_BYTES} bytes", e.path)
-            if len(parts) > MAX_DEPTH:
-                add(f"path deeper than {MAX_DEPTH} levels", e.path)
-        if e.path == CONTRACT and e.mode != REG:
-            add("the contract must be a regular, non-executable file", e.path)
-        if e.mode == LINK and (changed is None or e.path in changed or base_by_path is not None) and _leaves(e, by_path):
-            was = base_by_path.get(e.path) if base_by_path is not None and changed is not None and e.path not in changed else None
-            if was is None or was.mode != LINK or not _leaves(was, base_by_path):   # not the project's own escaping link
-                add("link that is absolute, too long or leaves the tree", e.path)
-        if len(out) >= MAX_REPORTED:
-            break
-    if changed is not None:
-        for path in sorted(p for p in changed if p not in by_path):
             if len(out) >= MAX_REPORTED:
                 break
-            parts = path.split(b"/")
-            for i, comp in enumerate(parts):
-                if protected_name(os.fsdecode(comp), True):   # the last component may have been a directory (or a link to one) too
-                    add(protected, b"/".join(parts[:i + 1]))
-    return out[:MAX_REPORTED]
+    return out

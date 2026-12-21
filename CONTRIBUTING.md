@@ -11,18 +11,20 @@ there is nothing to `pip install`. Work from a clone and run it as `bin/factory`
 a stack you also need that stack's tools and toolbox: see "Requirements" and "Install and first build" in the
 [README](README.md), and [docs/development.md](docs/development.md).
 
-Settings are in `config.toml`. Values that belong to your machine alone (where builds go, a toolchain under your home)
-go in `config.local.toml`, which is git-ignored and is read only by `bin/factory`: the tests never read it
-(see [docs/settings.md](docs/settings.md), "A local file").
-
 ## What to run, and what it costs
 
-None of these commands calls a model, so none of them spends money on your Claude account.
+None of the commands in this table calls a model, so none of them spends money on your Claude account. `ruff` is a
+development tool only (`pipx install ruff`): the orchestrator stays standard-library Python and runs without it.
+
+**Real builds cost money.** `bin/factory new`, `change`, `resume`, `approve`, `bench run` and `bench resume` start real
+Claude sessions on your login and spend what the run's caps allow (see "What a run costs" in the [README](README.md)).
+Do not run them to check a change that the test suite can check, and do not point one at a change you have not tested.
 
 | command | what it does | time |
 |---|---|---|
-| `python3 -m unittest discover -s tests -v` | the whole test suite, with a fake model, real git and a real test gate | about 22 minutes |
-| `python3 -B -m unittest tests.test_change tests.test_change_git tests.test_tracker` | `factory change` only: the mode end to end with a fake model, local repositories as the remote and a local HTTP server as the forge | about a minute |
+| `python3 -B tests/run_parallel.py` | the same suite over worker processes (`-j N`, default 4 or fewer when memory is short; class names after the options pick classes) | about 9 minutes with 3 workers |
+| `ruff check factory tests/run_parallel.py` | the lint preflight (`ruff.toml`: pyflakes and bugbear, no line length, no formatting); `tests/test_lint.py` runs the same and is skipped when `ruff` is not installed | seconds |
+| `python3 -m unittest discover -s tests -v` | the whole test suite, serially, with a fake model, real git and a real test gate | about 22 minutes |
 | `bin/factory sandbox-check` | probes bubblewrap under the session, command and setup policies | short |
 | `bin/factory stacks check python` | the Python stack's fixture and seeded defects through the real gate | about 20 minutes |
 | `bin/factory stacks check go` | the same for Go | roughly 75 to 90 minutes |
@@ -34,12 +36,11 @@ which is much faster when you changed one defect. All three stack checks and the
 pinned Postgres image (`bin/factory services pull postgres`), because every stack's fixture has Postgres tests. Run
 `python3` with `-B` when a script walks `stacks/`: the tree check refuses `__pycache__` and bytecode, so none should be
 written into a stack. The tests do not
-call a model. Do not point a real build at a change you have not tested.
+call a model.
 
 ## Conventions
 
-- **Every change comes with a test.** The suite is `tests/test_factory.py`, with
-  `tests/test_change.py`, `tests/test_change_git.py` and `tests/test_tracker.py` for `factory change`. In this repository's design records, each
+- **Every change comes with a test.** The suite is `tests/test*.py` (most of it in `tests/test_factory.py`); the factory's own code also passes the lint preflight above. In this repository's design records, each
   fix is listed with the test that fails before it. A change to a stack comes with a seeded defect under
   `stacks/<name>/defects/` that the gate must catch, or a case that it must keep accepting (`honest/`).
 - **Design records.** Larger pieces of work are designed first, in a dated file under `docs/superpowers/plans/`
@@ -47,7 +48,9 @@ call a model. Do not point a real build at a change you have not tested.
   and where it differs from the plan. See [docs/README.md](docs/README.md).
 - **Decisions.** Architecture decisions are recorded in `docs/adr/`, one numbered file each.
 - **Commit messages** start with a lower-case type and a colon (`feat:`, `fix:`, `docs:`, `test:`) and then say what
-  changed and, where it matters, why. `git log --oneline -20` shows the style. Subjects are long and specific.
+  changed and, where it matters, why, in one long descriptive line. `git log --oneline -20` shows the style. Keep the
+  version in `pyproject.toml` and `factory/__version__` the same (a test checks it) and add user-visible changes to
+  [CHANGELOG.md](CHANGELOG.md).
 - **No new third-party dependencies in `factory/`.** The orchestrator is standard-library Python on purpose (see
   `docs/adr/0001-plain-python-graph-runner-not-langgraph.md`).
 - **Documentation says what is true of the code.** If you change behaviour, change the page in `docs/` that describes it,

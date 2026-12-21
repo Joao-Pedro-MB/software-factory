@@ -4,12 +4,12 @@
 
 **Goal:** Turn the factory from "enforces integrity, cannot measure itself" into a factory that reports honest outcomes, measures its own success rate and cost, traces every acceptance criterion from PRD to verdict, lets the operator set where a human steps in, proposes its own improvements for review, and (after an explicit scope decision) can change an existing repository as well as build a new one.
 
-**Tickets:** one ticket per vertical slice of sessions S0 to S12 (39 tickets with blocking edges) was written as a working draft; the drafts are not part of the published repository. Sessions S13 to S16 are ticketed after ADR 0002.
+**Tickets:** `.scratch/industry-lessons-roadmap/` holds one ticket per vertical slice of sessions S0 to S12 (39 tickets with blocking edges; index in `spec.md`). Sessions S13 to S16 are ticketed after ADR 0002.
 
 **Inputs:**
 
 - `reports/Software factory improvement review.md`: 17 ranked improvements. Row 1 (`AGENTS.md`) is done. Rows 2–17 are not in the code (checked by grep on `main` @ `b0f38ac`).
-- The industry study of Factory AI (Droid), Mastra Factory and Warp Factories: kept as notes outside this repository (a distillation, with per-vendor findings and sources).
+- The industry study of Factory AI (Droid), Mastra Factory and Warp Factories: `~/Projects/software-factories-from-the-industry/notes/distillation.md`, with per-vendor findings and sources beside it.
 - The two kept builds, `runs/tracer-export5` and `runs/tracer-plugin1`. Both are cheap-profile tracers ($0.15 and $0.20).
 
 **Starting point (2026-12-02):**

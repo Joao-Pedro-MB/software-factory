@@ -14,7 +14,7 @@ import re
 import stat
 from pathlib import Path
 
-from . import gates as gates_mod, llm as llm_mod, safefs
+from . import gates as gates_mod, llm as llm_mod, revision, safefs
 from .nodes import line
 
 MAX_STATE_BYTES = 16 * 1024 * 1024
@@ -27,7 +27,10 @@ LOG_NAME = re.compile(r"^(\d{1,6})-([A-Za-z_]{1,40})\.json$")
 
 COLUMNS = ["slug", "outcome", "cost_usd", "wall_s", "issues_done", "issues_blocked", "cost_per_done_issue",
            "attempts_per_issue", "red_attempt_share", "review_issue_share", "review_rounds", "holdout_pass_rate",
-           "denials_per_session", "interventions", "tokens_by_model", "validation_share"]
+           "denials_per_session", "interventions", "tokens_by_model", "validation_share",
+           "factory_commit", "serious_by_round"]
+MAX_ROUND, MAX_ROUNDS_SHOWN = 1000, 20   # a review round number above this is not believed; only this many rounds are shown
+SHORT_COMMIT = 10
 TOKEN_KEYS = ("tokens_in", "tokens_out", "cache_read", "cache_write")
 
 
@@ -134,6 +137,22 @@ def issue_figures(events: list[dict] | None) -> dict:
             "issues": len(last), "from_review": len(review), "attempts": attempts, "red": red}
 
 
+def serious_by_round(events: list[dict] | None) -> list[int] | None:
+    """Blockers plus majors per review round, in round order, from the `review` events: a round that appears again counts once, with
+    its last event (a failed attempt is repeated as the same round). An event without a whole round number or whole counts is
+    ignored. None when there is no log or no usable review event: that is not a run with no serious finding."""
+    last: dict[int, int] = {}
+    for ev in events or ():
+        if ev.get("kind") != "review":
+            continue
+        rnd, blocker, major = ev.get("round"), ev.get("blocker"), ev.get("major")
+        if not all(isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= llm_mod.MAX_COUNT for v in (blocker, major)):
+            continue
+        if isinstance(rnd, int) and not isinstance(rnd, bool) and 1 <= rnd <= MAX_ROUND:
+            last[rnd] = blocker + major
+    return [last[r] for r in sorted(last)][:MAX_ROUNDS_SHOWN] or None
+
+
 def outcome_of(state: dict) -> str:
     node = state.get("node")
     if node == "FAILED":
@@ -194,6 +213,8 @@ def row_of(state: dict, name: str, events: list[dict] | None, sessions: list[dic
         "interventions": (len(interventions) if isinstance(interventions, list) else 0)
                          + int(num(state.get("interventions_dropped"))),
         "shadow": shadow_figures(events),
+        "factory_commits": revision.commits_of(state.get("factory_commits")) or None,
+        "serious": serious_by_round(events),
         "tokens": tokens, "val_s": split["gate"] + split["holdout"], "all_s": sum(split.values()),
     }
 
@@ -286,7 +307,18 @@ def cells(r: dict) -> dict[str, str]:
         "tokens_by_model": "; ".join(f"{m} {p['tokens_in']}/{p['tokens_out']}/{p['cache_read']}/{p['cache_write']}"
                                      for m, p in sorted(r["tokens"].items())),
         "validation_share": f(ratio(r["val_s"], r["all_s"]), "{:.0%}"),
+        "factory_commit": short_commit(r.get("factory_commits")),
+        "serious_by_round": ",".join(map(str, r.get("serious") or ())),
     }
+
+
+def short_commit(commits: list[str] | None) -> str:
+    """The latest factory commit of a run, short (`+dirty` kept), with the number of different ones in brackets when there was
+    more than one; empty when the run recorded none."""
+    if not commits:
+        return ""
+    last = commits[-1]
+    return last[:SHORT_COMMIT] + ("+dirty" if last.endswith("+dirty") else "") + (f" ({len(commits)})" if len(commits) > 1 else "")
 
 
 def safe_cell(text: str) -> str:
@@ -301,7 +333,8 @@ def csv_text(rows: list[dict]) -> str:
     w.writerow(COLUMNS)
     for r in [*rows, total_of(rows)] if rows else []:
         c = cells(r)
-        w.writerow([safe_cell(c[k]) for k in COLUMNS])
+        w.writerow([";".join(r.get("factory_commits") or ()) if k == "factory_commit" and r.get("factory_commits")   # whole, not cut to a line:
+                    else safe_cell(c[k]) for k in COLUMNS])                                                      # `revision.commits_of` checked each one
     return out.getvalue()
 
 
@@ -309,7 +342,8 @@ HEADERS = {"slug": "run", "outcome": "outcome", "cost_usd": "cost $", "wall_s": 
            "issues_blocked": "blocked", "cost_per_done_issue": "$/done", "attempts_per_issue": "att/issue",
            "red_attempt_share": "red", "review_issue_share": "from review", "review_rounds": "rounds",
            "holdout_pass_rate": "holdout", "denials_per_session": "denied/sess", "interventions": "interv",
-           "tokens_by_model": "tokens in/out/cacheR/cacheW by model", "validation_share": "validating"}
+           "tokens_by_model": "tokens in/out/cacheR/cacheW by model", "validation_share": "validating",
+           "factory_commit": "factory", "serious_by_round": "serious/round"}
 
 
 def shadow_text(total: dict) -> str:

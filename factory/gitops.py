@@ -5,18 +5,20 @@ import errno
 import functools
 import os
 import re
-import shutil
 import signal
 import stat
 import subprocess
-from collections import Counter
+import tempfile
 from pathlib import Path
-from typing import Iterable, NamedTuple
+from typing import NamedTuple
 
 from . import safefs
 from . import sandbox
 from . import treecheck
 from .graph import NodeError
+
+
+EnvironmentFailed = sandbox.EnvironmentFailed   # what `git` raises when the wrapper could not start it (a NodeError, so no `except RuntimeError` takes it for git's own answer)
 
 
 _policy: sandbox.Policy | None = None
@@ -36,11 +38,13 @@ def _host_identity() -> tuple[str, str]:
     return get("user.name", DEFAULT_IDENTITY[0]), get("user.email", DEFAULT_IDENTITY[1])
 
 
-def configure(policy: sandbox.Policy | None, *, required: bool = False) -> None:
+def configure(policy: sandbox.Policy | None, *, required: bool = False, note=None) -> None:
     """Run every workspace git call under `policy` (None: unsandboxed, as before). With `required`, a call made
-    while no policy is set raises instead of running unsandboxed (the sandbox is on and something went wrong)."""
+    while no policy is set raises instead of running unsandboxed (the sandbox is on and something went wrong). `note(text)` receives the
+    wrapper's own message when it could not start a command (see `git`)."""
     global _policy, _required, _identity
     _policy, _required = policy, required
+    sandbox.set_wrapper_note(note)
     if policy is not None:   # the sandboxed home is empty: carry the operator's identity in explicitly
         _identity = _host_identity()
 
@@ -48,18 +52,14 @@ def configure(policy: sandbox.Policy | None, *, required: bool = False) -> None:
 def _argv(args: tuple[str, ...]) -> list[str]:
     """The per-trick defences: an agent can write .git/config, hooks and .gitmodules (whose `ignore = none` beats
     the config key), and none of them may make the orchestrator's own git run its code. `--attr-source` with the
-    empty tree makes git ignore every working-tree `.gitattributes` (filters, eol, working-tree-encoding, ident). A cloned project's
-    local config, or the operator's global one when the sandbox is off, must not make a commit wait for a gpg agent
-    (`commit.gpgsign`, `tag.gpgSign`), recurse into submodules on a reset (`submodule.recurse`) or convert line endings while the
-    attributes are ignored (`core.autocrlf`): those are pinned off as well."""
+    empty tree makes git ignore every working-tree `.gitattributes` (filters, eol, working-tree-encoding, ident)."""
     i = 0
     while args[i:i + 1] == ("-c",):   # `-c key=value` options before the subcommand (the diff of `_added_by_diff` pins some)
         i += 2
     if args[i:i + 1] and args[i] in ("status", "diff"):
         args = (*args[:i + 1], "--ignore-submodules=all", *args[i + 1:])
     return ["git", "--literal-pathspecs", f"--attr-source={EMPTY_TREE}", "-c", "core.quotepath=off", "-c", "core.fsmonitor=false",
-            "-c", "core.hooksPath=/dev/null", "-c", "diff.ignoreSubmodules=all",
-            "-c", "commit.gpgsign=false", "-c", "tag.gpgSign=false", "-c", "submodule.recurse=false", "-c", "core.autocrlf=false", *args]
+            "-c", "core.hooksPath=/dev/null", "-c", "diff.ignoreSubmodules=all", *args]
 
 
 def _kill_group(proc: subprocess.Popen) -> None:
@@ -111,24 +111,33 @@ def git(ws: Path, *args: str, check: bool = True, stdin: str | bytes | None = No
         penv = {**(os.environ if penv is None else penv), **env}
     limit = GIT_TIMEOUT if timeout is None else timeout
     data = stdin.encode("utf-8") if isinstance(stdin, str) else stdin
-    proc = subprocess.Popen(argv, cwd=ws, env=penv, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
-                            preexec_fn=sandbox.preexec() if _policy is not None else None)
-    try:
-        out, err = proc.communicate(data, timeout=limit)
-    except subprocess.TimeoutExpired:
-        _kill_group(proc)
-        clear_index_lock(ws)   # a killed `git add` leaves its lock, which would fail every later call
-        raise RuntimeError(f"git {args[0] if args else ''} timed out after {limit:g}s") from None
-    except BaseException:   # Ctrl-C and the like: nothing git started may outlive the orchestrator
-        try:
-            _kill_group(proc)
-        finally:
-            clear_index_lock(ws)   # nor the lock it held: see `clear_index_lock`
-        raise
     dec = lambda b: b.decode("utf-8", "backslashreplace") if isinstance(b, bytes) else b   # any byte may be in a name
+    for attempt in range(1, len(sandbox.WRAPPER_PAUSES) + 2):
+        proc = subprocess.Popen(argv, cwd=ws, env=penv, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+                                preexec_fn=sandbox.preexec() if _policy is not None else None)
+        try:
+            out, err = proc.communicate(data, timeout=limit)
+        except subprocess.TimeoutExpired:
+            _kill_group(proc)
+            clear_index_lock(ws)   # a killed `git add` leaves its lock, which would fail every later call
+            raise RuntimeError(f"git {args[0] if args else ''} timed out after {limit:g}s") from None
+        except BaseException:   # Ctrl-C and the like: nothing git started may outlive the orchestrator
+            try:
+                _kill_group(proc)
+            finally:
+                clear_index_lock(ws)   # nor the lock it held: see `clear_index_lock`
+            raise
+        text = dec(err)
+        lines = text.splitlines()
+        if not sandbox.wrapper_failed(proc.returncode, text, dec(out), argv):   # git said something, or ran: see there for what a wrapper that could not start it prints
+            sandbox.wrapper_unknown(f"git {args[0] if args else ''}", proc.returncode, text, dec(out))
+            break
+        # the message names mounts, so it goes to the operator's log and not into the error, which can reach a session's prompt
+        if not sandbox.wrapper_try(f"git {args[0] if args else ''}", attempt, proc.returncode, text):
+            raise EnvironmentFailed(f"git {args[0] if args else ''}: the sandbox wrapper could not start the command ({attempt} tries; exit status {proc.returncode})")
+        argv = sandbox.retry_argv(argv, attempt, proc.returncode, text)   # a scope that cannot be made any more: the next try runs under prlimit, or the run stops
     if check and proc.returncode != 0:
-        lines = dec(err).splitlines()
         err_text = "\n".join(l for l in lines if not l.startswith("bwrap:")).strip()   # bwrap lines name mounts
         if not err_text:   # nothing of git's own to say: a process that was killed (a signal is a negative status) or a wrapper that could not start git
             err_text = f"exit status {proc.returncode}" + (" (the sandbox wrapper's own message is not shown)" if any(l.startswith("bwrap:") for l in lines) else "")
@@ -321,13 +330,12 @@ def stage_all(ws: Path) -> str:
 
 
 @orchestrated
-def status_paths(ws: Path, ignored: bool = True) -> list[str]:
+def status_paths(ws: Path) -> list[str]:
     """Every path in which the workspace differs from HEAD, as git sees it and without changing a file of the
     workspace: modified, deleted, added, untracked (each file, not just its directory) and ignored ones (an ignored
-    directory as `dir/`). Used to compare a workspace an operator has touched with what the orchestrator committed.
-    `ignored=False` leaves the ignored ones out."""
+    directory as `dir/`). Used to compare a workspace an operator has touched with what the orchestrator committed."""
     raw = git(ws, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all",
-              *(["--ignored=matching"] if ignored else []), strip=False, raw=True)
+              "--ignored=matching", strip=False, raw=True)
     return [os.fsdecode(rec[3:]) for rec in raw.split(b"\0") if len(rec) > 3]
 
 
@@ -388,6 +396,25 @@ def tree_blob_ids(ws: Path, tree: str, paths: list[str]) -> dict[str, tuple[int,
     return found
 
 
+def _batch_blob(out: bytes, pos: int, oid: bytes | str) -> tuple[bytes, int]:
+    """(the bytes of the blob `oid`, the offset after it) read from the `git cat-file --batch` output `out` at `pos`. The header must be
+    `<oid> blob <size>` with a numeric size and the data and the newline that ends it must be there; anything else (`<oid> missing`
+    for an object the repository lacks, another type, a cut-off answer) is a RuntimeError that names the object and what git said, not an
+    IndexError or ValueError from the middle of a parse."""
+    name = oid.decode(errors="replace") if isinstance(oid, bytes) else oid
+    nl = out.find(b"\n", pos)
+    head = out[pos:nl] if nl >= 0 else out[pos:pos + 200]
+    fields = head.split()
+    if nl < 0 or len(fields) != 3 or fields[1] != b"blob" or not fields[2].isdigit():
+        said = head[:120].decode("utf-8", "replace")
+        raise RuntimeError(f"git cat-file --batch gave an unexpected answer for object {name}: {said!r}")
+    n = int(fields[2])
+    end = nl + 1 + n
+    if len(out) < end + 1 or out[end:end + 1] != b"\n":
+        raise RuntimeError(f"git cat-file --batch gave an incomplete answer for object {name}: {n} bytes announced")
+    return out[nl + 1:end], end + 1
+
+
 @orchestrated
 def tree_dir_blobs(ws: Path, tree: str, directory: str, suffix: str) -> list[tuple[str, int, bytes | None]]:
     """(name, mode, content) of every entry of `directory` (a top-level directory) in `tree` whose name ends in `suffix`,
@@ -404,6 +431,8 @@ def tree_dir_blobs(ws: Path, tree: str, directory: str, suffix: str) -> list[tup
         mode, kind, oid, size = meta.split()
         name = os.fsdecode(path.rsplit(b"/", 1)[-1])
         if name.endswith(suffix):
+            if kind == b"blob" and not size.isdigit():   # `ls-tree -l` prints `BAD` for an object the repository lacks
+                raise RuntimeError(f"git ls-tree gave no size for the object {oid.decode(errors='replace')} of {name!r} ({size[:20].decode(errors='replace')!r})")
             rows.append((name, int(mode, 8), oid, kind == b"blob" and int(mode, 8) in (treecheck.REG, treecheck.EXEC)
                          and int(size) <= safefs.MAX_READ))
     want = [oid for _, _, oid, ok in rows if ok]
@@ -412,10 +441,7 @@ def tree_dir_blobs(ws: Path, tree: str, directory: str, suffix: str) -> list[tup
         out = git(ws, "cat-file", "--batch", stdin=b"\n".join(dict.fromkeys(want)) + b"\n", strip=False, raw=True)
         pos = 0
         for oid in dict.fromkeys(want):
-            nl = out.index(b"\n", pos)
-            n = int(out[pos:nl].split()[2])
-            data[oid] = out[nl + 1:nl + 1 + n]
-            pos = nl + 1 + n + 1
+            data[oid], pos = _batch_blob(out, pos, oid)
     return [(name, mode, data.get(oid) if ok else None) for name, mode, oid, ok in rows]
 
 
@@ -425,6 +451,20 @@ def changed_between(ws: Path, a: str, b: str) -> list[bytes]:
     out = git(ws, "diff-tree", "-r", "-z", "--name-only", "--no-renames", "--ignore-submodules=none", a, b,
               strip=False, raw=True)
     return [n for n in out.split(b"\0") if n]
+
+
+@orchestrated
+def paths_since(ws: Path, since: object, head: str) -> list[str] | None:
+    """The files that differ between the commit `since` and the commit `head` (a rename is the old path and the new one, a deletion the
+    deleted path), or None when `since` is not a commit id that `head` has in its history: anything else (a state from before, text of
+    a damaged file, a branch or a tree name, an option) is not a range. Read from git's objects, never from the working tree."""
+    if not isinstance(since, str) or not re.fullmatch(r"[0-9a-f]{40}", since) or git(ws, "cat-file", "-t", since, check=False) != "commit":
+        return None
+    try:
+        git(ws, "merge-base", "--is-ancestor", since, head)   # exit 1: not an ancestor
+    except RuntimeError:
+        return None
+    return [os.fsdecode(n) for n in changed_between(ws, since, head)]
 
 
 class Unscanned(str):
@@ -488,7 +528,7 @@ def _sizes(ws: Path, oids: list[str], limit: int | None = None) -> dict[str, int
     head = git(ws, "cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)", stdin=b"\n".join(o.encode() for o in wanted) + b"\n",
                strip=False, raw=True).split(b"\n")
     sizes: dict[str, int | None] = {}
-    for oid, row in zip(wanted, head):
+    for oid, row in zip(wanted, head, strict=False):   # the batch output ends in an empty element
         fields = row.split()
         sizes[oid] = int(fields[2]) if len(fields) == 3 and fields[1] == b"blob" and int(fields[2]) <= (MAX_SCAN_BYTES if limit is None else limit) else None
     return sizes
@@ -512,10 +552,7 @@ def _blobs(ws: Path, oids: list[str], limit: int | None = None) -> dict[str, byt
         out = git(ws, "cat-file", "--batch", stdin=b"\n".join(o.encode() for o in batch) + b"\n", strip=False, raw=True)
         pos = 0
         for oid in batch:
-            nl = out.index(b"\n", pos)
-            n = int(out[pos:nl].split()[2])
-            found[oid] = out[nl + 1:nl + 1 + n]
-            pos = nl + 1 + n + 1
+            found[oid], pos = _batch_blob(out, pos, oid)
         batch, held = [], 0
     for oid in wanted:
         n = sizes[oid]
@@ -734,6 +771,155 @@ def commit_staged(ws: Path, tree: str, message: str) -> bool:
     return True
 
 
+class Refused(RuntimeError):
+    """A git operation that was refused on purpose (a source that is not what it must be, a ref that may not be written): the message is one
+    line and says why."""
+
+
+HOST_GIT_TIMEOUT = 900   # seconds one host git call may take (a clone of a large repository)
+MAX_COMMIT_MESSAGE = 16 * 1024   # bytes of a commit message `commit_tree` writes
+_SHA1 = re.compile(r"[0-9a-f]{40}")
+
+
+def host_git(cwd: Path, *args: str, stdin: bytes | None = None, timeout: float | None = None,
+             overrides: tuple[str, ...] = ()) -> tuple[int, bytes, str]:
+    """One git call about a repository the factory does not own (the operator's checkout a change run reads and delivers into), run
+    on the host and never under the workspace's sandbox policy. Returns (exit status, stdout bytes, one-line stderr).
+    It has the defences of `_argv` and these: every `GIT_*` variable of the process is dropped (`GIT_DIR`, `GIT_SSH_COMMAND`,
+    `GIT_EXTERNAL_DIFF` and the rest cannot steer it), no global or system config is read (`GIT_CONFIG_GLOBAL=/dev/null`,
+    `GIT_CONFIG_NOSYSTEM`, and a `HOME` that is an empty directory made for the call, so there is no `~/.config/git` either), only
+    the `file` protocol may be used (`GIT_ALLOW_PROTOCOL`: an `url.*.insteadOf` in the repository cannot turn a path into an ssh or
+    ext transport), nothing is asked of a terminal, no optional lock is taken (a read never rewrites an index) and no LFS filter
+    runs. `overrides` are `key=value` config pairs given on the command line, which beat the repository's own config. A call
+    that takes longer than `timeout` is killed with its process group."""
+    home = tempfile.mkdtemp(prefix="sf-git-home-")
+    try:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update({"HOME": home, "XDG_CONFIG_HOME": home, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+                    "GIT_ALLOW_PROTOCOL": "file", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0", "GIT_LFS_SKIP_SMUDGE": "1",
+                    "GIT_ASKPASS": "true", "LC_ALL": "C"})
+        argv = _argv((*(x for kv in overrides for x in ("-c", kv)), *args))
+        proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        limit = HOST_GIT_TIMEOUT if timeout is None else timeout
+        try:
+            out, err = proc.communicate(stdin, timeout=limit)
+        except subprocess.TimeoutExpired:
+            _kill_group(proc)
+            raise RuntimeError(f"git {args[0] if args else ''} timed out after {limit:g}s") from None
+        except BaseException:
+            _kill_group(proc)
+            raise
+        lines = [l.strip() for l in err.decode("utf-8", "backslashreplace").splitlines() if l.strip()]
+        return proc.returncode, out, " ".join(lines)[:300]
+    finally:
+        safefs.remove_tree(Path(home))
+
+
+def _host_ok(cwd: Path, *args: str, overrides: tuple[str, ...] = ()) -> str:
+    """`host_git` that must succeed; its stdout as stripped text."""
+    rc, out, err = host_git(cwd, *args, overrides=overrides)
+    if rc != 0:
+        raise RuntimeError(f"git {args[0]} failed: {err or f'exit status {rc}'}")
+    return out.decode("utf-8", "backslashreplace").strip()
+
+
+# What the source's own config could otherwise run while its objects are read (upload-pack runs in it): `core.alternateRefsCommand` names a
+# program the repository's own config chooses. The command line beats the repository's config, and reaches the child process.
+SOURCE_OVERRIDES = ("core.alternateRefsCommand=true",)
+
+
+def clone_at(src: Path, dest: Path, rev: str) -> str:
+    """A clone of the repository whose top level is `src`, checked out at the commit `rev` names (a sha, a branch, a tag, `HEAD~2`: read
+    in `src`) as the branch `main`, in the new (or empty) directory `dest`; returns the commit's full sha.
+    The clone owns every object (`--no-local`: they travel through upload-pack, so nothing is hard-linked and no alternate of the source
+    is carried over; `--no-hardlinks` as well), has no submodule and no LFS content (the files are the blobs the tree names, no filter,
+    eol or `.gitattributes` conversion is applied), no tags, no `origin`, no other branch, no hook and none of the source's config, and
+    the factory's identity as `init` sets it. No global or system config is read (see `host_git`). `src` is only read: no file under it
+    is written (no `FETCH_HEAD`, no index refresh).
+    Refused (`Refused`, one line, `dest` left as it was): `src` is not the top level of a repository with a work tree (a subdirectory,
+    a bare repository, a work tree whose git directory says another one), is shallow (its history is not whole), is not sha1, `rev` names
+    no commit of it, or a commit that no branch of it reaches; `dest` is not empty or lies inside `src`. A `.git` file (a linked worktree,
+    a submodule checkout) is cloned like any other: the clone has its own `.git` directory and shares nothing with it."""
+    src, dest = Path(os.path.abspath(src)), Path(os.path.abspath(dest))
+    if not isinstance(rev, str) or not rev or rev.startswith("-") or any(c in rev for c in "\0\n\r"):
+        raise Refused("the revision is not a name git can resolve to a commit")
+    if not src.is_dir():
+        raise Refused("the source is not a directory")
+    if safefs.covers(src, dest):
+        raise Refused("the clone cannot be made inside the source")
+    existed = dest.is_dir() and not dest.is_symlink()
+    if dest.exists() or dest.is_symlink():
+        if not existed or any(dest.iterdir()):
+            raise Refused("the destination exists and is not an empty directory")
+    try:
+        try:
+            top = host_git(src, "rev-parse", "--show-toplevel")
+            if top[0] != 0 or os.path.realpath(os.fsdecode(top[1].strip())) != os.path.realpath(src):
+                raise Refused("the source is not the top level of a repository with a work tree (a subdirectory, a bare repository or not a repository)")
+            if _host_ok(src, "rev-parse", "--show-object-format") != "sha1":
+                raise Refused("the source repository does not use sha1 object names")
+            if _host_ok(src, "rev-parse", "--is-shallow-repository") != "false":
+                raise Refused("the source repository is shallow: its history is not whole (git fetch --unshallow)")
+            rc, out, _ = host_git(src, "rev-parse", "--verify", "-q", "--end-of-options", f"{rev}^{{commit}}")
+            sha = out.decode().strip()
+            if rc != 0 or not _SHA1.fullmatch(sha):
+                raise Refused("the revision does not name a commit of the source repository")
+        except RuntimeError as e:
+            if isinstance(e, Refused):
+                raise
+            raise Refused(f"the source repository cannot be read: {str(e)[:200]}") from None
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        rc, _, err = host_git(dest.parent, "clone", "--quiet", "--no-local", "--no-hardlinks", "--no-checkout", "--no-tags",
+                              "--no-recurse-submodules", "--reject-shallow", "--template=", "--", str(src), str(dest), overrides=SOURCE_OVERRIDES)
+        if rc != 0:
+            raise Refused(f"the clone failed: {err[:200]}")
+        if host_git(dest, "cat-file", "-e", f"{sha}^{{commit}}")[0] != 0:
+            raise Refused("the commit is reachable from no branch of the source, so a clone does not have it")
+        for gone in ("objects/info/alternates", "shallow"):
+            if (dest / ".git" / gone).exists():
+                raise Refused(f"the clone is not self-contained (.git/{gone})")
+        _host_ok(dest, "checkout", "--quiet", "--force", "-B", "main", sha)   # the empty index of `--no-checkout` is thrown away, not merged
+        _host_ok(dest, "remote", "remove", "origin")
+        for ref in _host_ok(dest, "for-each-ref", "--format=%(refname)").splitlines():
+            if ref != "refs/heads/main":
+                _host_ok(dest, "update-ref", "-d", ref)
+        _host_ok(dest, "config", "user.email", DEFAULT_IDENTITY[1])
+        _host_ok(dest, "config", "user.name", DEFAULT_IDENTITY[0])
+        exclude(dest, ".factory/events.jsonl")
+        if _host_ok(dest, "rev-parse", "HEAD") != sha:
+            raise Refused("the clone is not at the commit that was asked for")
+        return sha
+    except BaseException:
+        safefs.remove_tree(dest)
+        if existed:
+            dest.mkdir(exist_ok=True)
+        raise
+
+
+@orchestrated
+def commit_tree(ws: Path, tree: str, parents: list[str] | tuple[str, ...], message: str, *, date: str | None = None) -> str:
+    """The id of a new commit whose tree is `tree`, with `parents` in order, by plumbing: no index, work tree, HEAD or ref is touched (the
+    object is only written). The author and committer are the factory's identity (`configure`'s, as every commit of the orchestrator),
+    whatever the environment or the repository's config say, and the commit is not signed. `message` is cleaned (NUL bytes dropped,
+    text that is not UTF-8 made safe), cut at MAX_COMMIT_MESSAGE bytes, never empty, and ends in one newline. `date` (git's raw form,
+    `"<seconds> <+hhmm>"`) is the author and committer date: given, the same input is the same commit id, which a branch built again
+    relies on; left out, it is the time now. ValueError for a tree or parent that is not a full sha1; a missing object is a NodeError."""
+    for oid in (tree, *parents):
+        if not isinstance(oid, str) or not _SHA1.fullmatch(oid):
+            raise ValueError("a tree and its parents are named by full object ids")
+    text = safefs.text(message).replace("\0", "")
+    data = text.encode("utf-8")[:MAX_COMMIT_MESSAGE].decode("utf-8", "ignore").rstrip()
+    body = (data or "(no message)") + "\n"
+    name, email = _identity
+    env = {"GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email, "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email}
+    if date is not None:
+        if not re.fullmatch(r"\d{1,12} [+-]\d{4}", date):
+            raise ValueError("a date is `<seconds> <+hhmm>`")
+        env.update({"GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date})
+    return git(ws, "commit-tree", "--no-gpg-sign", *(x for p in parents for x in ("-p", p)), "-F", "-", tree, stdin=body, env=env)
+
+
 @orchestrated
 def export_tree(ws: Path, tree: str, dest: Path) -> None:
     """Write the files of `tree` into the new directory `dest` (which must not exist), and make an empty `dest/.git`
@@ -799,9 +985,6 @@ def head(ws: Path) -> str:
 
 
 TEST_PATH = re.compile(r"(^|/)tests?/|(^|/)test_[^/]*$|_test\.[a-z]+$|\.(test|spec)\.[a-z]+$")
-# For a project the factory did not lay out: what `TEST_PATH` matches, and the other places and names test code lives in.
-WIDE_TEST_PATH = re.compile(TEST_PATH.pattern + r"|(^|/)__tests__/|(^|/)spec/|(^|/)testdata/|(^|/)fixtures?/|_spec\.[a-z]+$|(^|/)conftest\.py$"
-                            r"|Tests?\.(java|kt|kts|scala|cs|swift|groovy)$|(^|/)src/test/")
 
 
 def tag(ws: Path, base: str = "v0.1", suffix: str = "") -> str:
@@ -813,253 +996,3 @@ def tag(ws: Path, base: str = "v0.1", suffix: str = "") -> str:
     name = f"{base}.{n}{suffix}"
     git(ws, "tag", "-a", name, "-m", f"software-factory release {name}")
     return name
-
-
-# ---- host-side git: the only code that runs git outside the sandbox, and the only that may use the network ----
-
-HOST_GIT_TIMEOUT = 900   # seconds: a clone or a push of a large project
-_HOST_DROP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR",
-              "GIT_NAMESPACE", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
-              "GIT_CURL_VERBOSE", "GIT_ALLOW_PROTOCOL", "GIT_SHALLOW_FILE", "GIT_QUARANTINE_PATH", "GIT_REPLACE_REF_BASE")   # each overrides a pin
-_HOST_DROP_PREFIX = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_", "GIT_TRACE")   # a trace (GIT_TRACE, GIT_TRACE_PACKET, GIT_TRACE2) would end up in an error text
-_URL_USERINFO = re.compile(r"(?<=://)[^/@\s]*@")
-# a porcelain line of a push refused because of what the remote branch holds; `[remote rejected]` (a hook, branch protection, a
-# checked-out branch) is another matter
-_REJECTED_LINE = re.compile(r"!\t\S+\t\[rejected\] \((?:non-fast-forward|fetch first|already exists|stale info)\)")
-
-
-class HostGitError(RuntimeError):
-    """A host-side git call failed. The message is git's own stderr (last 500 characters, one credential-free text: see `scrub_url`).
-    `.rejected` is True when a push was refused because the remote branch exists with other content (git's own `[rejected]` status:
-    non-fast-forward, fetch first, already exists, stale info); a refusal by the remote's own rules (a hook, protection) is not."""
-    def __init__(self, message: str, rejected: bool = False):
-        super().__init__(message)
-        self.rejected = rejected
-
-
-def scrub_url(text: str) -> str:
-    """The text with the userinfo of every URL replaced: `https://user:secret@host/x` becomes `https://***@host/x`."""
-    return _URL_USERINFO.sub("***@", text)
-
-
-def source_problem(src: str) -> str:
-    """Why `src` may not be cloned from or pushed to ("" when it may): what git would read as an option or as a transport that
-    runs a command, and a URL with a password in it (the URL is stored in the run state, and a password must not be)."""
-    if not src.strip():
-        return "the repository is empty"
-    if src.startswith("-"):
-        return "a repository that starts with - would be read as an option"
-    if "\0" in src or "\n" in src:
-        return "a repository with a NUL or a line break in it"
-    if re.match(r"[A-Za-z][A-Za-z0-9+.-]*::", src):
-        return "a repository that names a transport (ext::, fd::, ...) is not accepted: such a transport runs a command"
-    m = re.match(r"([A-Za-z][A-Za-z0-9+.-]*)://([^/?#]*)", src)
-    if m and "@" in m.group(2) and ":" in m.group(2).rsplit("@", 1)[0]:
-        return "the URL holds a password: use a credential helper or an ssh remote instead (the URL would be stored in the run state)"
-    if m and m.group(1).lower() in ("http", "https"):   # a token as the user name or in the query is as much a secret as a password
-        if "@" in m.group(2):
-            return "the URL holds a user name or token: use a credential helper (or an ssh remote) instead (the URL would be stored in the run state)"
-        if "?" in src or "#" in src:
-            return "the URL has a query or a fragment, where a token may be: use a credential helper (or an ssh remote) instead"
-    return ""
-
-
-def _run_host(args: tuple[str, ...], cwd: Path | str, timeout: float | None) -> tuple[int, str, str]:
-    """(exit status, stdout, stderr) of one host git call; see `host_git`."""
-    argv = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false",
-            "-c", "protocol.ext.allow=never", *args]
-    env = {k: v for k, v in os.environ.items() if k not in _HOST_DROP and not k.startswith(_HOST_DROP_PREFIX)}
-    env.update({"GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1"})
-    limit = HOST_GIT_TIMEOUT if timeout is None else timeout
-    proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            start_new_session=True)
-    try:
-        out, err = proc.communicate(timeout=limit)
-    except subprocess.TimeoutExpired:
-        _kill_group(proc)
-        raise HostGitError(f"git {next((a for a in args if not a.startswith('-')), '')} timed out after {limit:g}s") from None
-    except BaseException:   # Ctrl-C and the like: nothing git started may outlive the orchestrator
-        _kill_group(proc)
-        raise
-    return proc.returncode, out.decode("utf-8", "backslashreplace"), err.decode("utf-8", "backslashreplace")
-
-
-def host_git(*args: str, cwd: Path | str = "/", timeout: float | None = None, check: bool = True) -> str:
-    """Run git on the host, with the network, in the operator's own environment (global config, credential helpers, ssh agent): the
-    only call that does, and so it never goes through `git`, `_policy` or `_required`. Used only where the repository holds nothing an
-    agent wrote (a fresh clone, a bare scratch repository). The defences that matter here are on the command line, and no variable
-    that points git at another repository or config is passed on. A prompt for a password is turned off: an unattended run fails
-    instead of waiting. Returns stdout, stripped; a failure with `check` raises `HostGitError` with git's stderr, credentials scrubbed."""
-    code, out, err = _run_host(args, cwd, timeout)
-    if check and code != 0:
-        raise HostGitError(scrub_url(err.strip()[-500:] or f"exit status {code}"))
-    return out.strip()
-
-
-def clone(src: str, ws: Path, *, depth: int = 0, timeout: float | None = None) -> None:
-    """Clone `src` into `ws` (which must not exist, or be an empty directory) without checking anything out: the factory's own git
-    ignores every `.gitattributes`, so the working tree must later be written by it, never by a checkout that applies LFS or
-    end-of-line filters. A SHA-256 repository is refused, and a failed clone leaves nothing behind."""
-    if (why := source_problem(src)):
-        raise ValueError(why)
-    ws = Path(ws)
-    if ws.exists() and (not ws.is_dir() or any(ws.iterdir())):
-        raise ValueError("the clone target exists and is not an empty directory")
-    existed = ws.exists()
-    try:
-        host_git("clone", "--no-checkout", "--origin", "origin", *(["--depth", str(depth), "--no-single-branch"] if depth else []),
-                 "--", src, str(ws), timeout=timeout)
-        if host_git("-C", str(ws), "rev-parse", "--show-object-format") != "sha1":
-            raise HostGitError("SHA-256 repositories are not supported")
-    except BaseException:
-        if existed:   # a directory the caller made stays, empty
-            for child in list(ws.iterdir()):
-                safefs.remove_tree(child)
-        else:
-            shutil.rmtree(ws, ignore_errors=True)
-        raise
-
-
-def source_info(path: Path) -> tuple[str, str]:
-    """Of a local checkout: (its `remote.origin.url` or "", the short name of the branch it has checked out or "" when HEAD is detached)."""
-    url = host_git("-C", str(path), "config", "--get", "remote.origin.url", check=False)
-    branch = host_git("-C", str(path), "symbolic-ref", "-q", "--short", "HEAD", check=False)
-    return url, branch
-
-
-def _branch_ok(ws: Path, name: str) -> bool:
-    """Whether `name` is a branch name git accepts (and not an option)."""
-    if not name or name.startswith("-") or "\0" in name or "\n" in name:
-        return False
-    return _run_host(("-C", str(ws), "check-ref-format", "--branch", name), "/", None)[0] == 0
-
-
-def resolve_base(ws: Path, base: str | None) -> tuple[str, str]:
-    """(branch name, commit id) of the base in a fresh clone made by `clone`: the branch `origin/HEAD` points at, or the one named."""
-    w = str(ws)
-    if base is None:
-        ref = host_git("-C", w, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD", check=False)
-        branch = ref[len("origin/"):] if ref.startswith("origin/") else ""
-        if not branch:
-            raise HostGitError("the repository does not say which branch is its default (its HEAD is detached or missing): name the branch with --base")
-    else:
-        branch = base
-        if not _branch_ok(ws, branch) or not host_git("-C", w, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}^{{commit}}", check=False):
-            have = [b for b in host_git("-C", w, "for-each-ref", "--format=%(refname:strip=3)", "refs/remotes/origin").split() if b != "HEAD"]
-            raise HostGitError(f"the repository has no branch {safefs.text(branch)[:100]!r}; its branches: "
-                               + (", ".join(safefs.text(b) for b in have[:10]) or "(none)"))
-    return branch, host_git("-C", w, "rev-parse", "--verify", f"refs/remotes/origin/{branch}^{{commit}}")
-
-
-def start_work(ws: Path, branch: str, sha: str) -> None:
-    """Make the run branch at `sha`, point HEAD at it and cut the clone off from where it came from: no remote (so no URL in
-    `.git/config`, which a session can read), no remote-tracking refs, no other local branch. Nothing is checked out: the index and the
-    working tree stay empty for the factory's own git to fill (`reset_worktree`)."""
-    w = str(ws)
-    if not _branch_ok(ws, branch):
-        raise ValueError(f"not a branch name: {safefs.text(branch)[:100]!r}")
-    host_git("-C", w, "update-ref", f"refs/heads/{branch}", sha)
-    host_git("-C", w, "symbolic-ref", "HEAD", f"refs/heads/{branch}")
-    host_git("-C", w, "remote", "remove", "origin")
-    for ref in host_git("-C", w, "for-each-ref", "--format=%(refname)", "refs/heads").splitlines():
-        if ref != f"refs/heads/{branch}":
-            host_git("-C", w, "update-ref", "-d", ref)
-    # the reflog keeps the source URL ("clone: from ...") and the operator's name and e-mail, and a session can read `.git`; the run needs none
-    host_git("-C", w, "config", "core.logAllRefUpdates", "false")
-    shutil.rmtree(ws / ".git" / "logs", ignore_errors=True)
-
-
-@orchestrated
-def tree_without(ws: Path, tree: str, drop: Iterable[bytes]) -> str:
-    """`tree` minus the paths in `drop`, built in a temporary index file inside `.git`: the workspace's own index and files are never
-    touched. A path that is a directory of `tree` (with or without a trailing `/`) takes every blob under it; a path `tree` does not hold
-    is ignored. Paths are compared as bytes against the tree's own listing, never handed to git as pathspecs. The result is listed again
-    and a path equal to or under a dropped one that is still there is an error: a delivery must never be pushed with what was to go."""
-    wanted = [d[:-1] if d.endswith(b"/") else d for d in dict.fromkeys(drop)]
-    wanted = [d for d in wanted if d]
-    index = ws / ".git" / f"factory-tree-{os.getpid()}.index"
-    extra = {"GIT_INDEX_FILE": str(index)}
-
-    def held(listing: list[bytes]) -> list[bytes]:
-        return [p for p in listing if any(p == d or p.startswith(d + b"/") for d in wanted)]
-
-    def names(of: str) -> list[bytes]:
-        return [n for n in git(ws, "ls-tree", "-r", "-z", "--name-only", "--full-tree", of, strip=False, raw=True).split(b"\0") if n]
-    try:
-        paths = held(names(tree)) if wanted else []
-        git(ws, "read-tree", tree, env=extra)
-        if paths:
-            git(ws, "update-index", "--force-remove", "-z", "--stdin", stdin=b"\0".join(paths) + b"\0", env=extra)
-        out = git(ws, "write-tree", env=extra)
-        if wanted and (left := held(names(out))):
-            raise RuntimeError(f"{len(left)} dropped path(s) are still in the tree, e.g. {safefs.text(os.fsdecode(left[0]))[:100]!r}")
-        return out
-    finally:
-        safefs.remove_tree(index)
-        safefs.remove_tree(Path(f"{index}.lock"))
-
-
-@orchestrated
-def commit_tree(ws: Path, tree: str, parent: str, message: str) -> str:
-    """A commit of `tree` on `parent`, written with the identity every factory commit has; no ref moves. The message goes in on stdin: an
-    argument over the kernel's limit would fail the call."""
-    text = safefs.text(message).replace("\0", "")
-    return git(ws, "commit-tree", tree, "-p", parent, "-F", "-", stdin=text if text.endswith("\n") else text + "\n")
-
-
-_BRANCH_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
-
-
-@orchestrated
-def set_branch(ws: Path, name: str, sha: str) -> None:
-    """Point the local branch `name` at `sha`."""
-    if not _BRANCH_NAME.fullmatch(name) or ".." in name or "//" in name or name.endswith(("/", ".lock")):
-        raise ValueError(f"not a branch name the factory makes: {safefs.text(name)[:100]!r}")
-    git(ws, "update-ref", f"refs/heads/{name}", sha)
-
-
-def remote_branch(url: str, branch: str, *, timeout: float | None = None) -> str:
-    """The id `refs/heads/<branch>` has at the remote `url`; "" when it has none. `ls-remote` matches a pattern against the tail of a
-    ref name (`feat/x` also finds `other/feat/x`), so only the line whose ref is exactly that one counts."""
-    out = host_git("ls-remote", "--heads", "--", url, f"refs/heads/{branch}", timeout=timeout)
-    for line in out.splitlines():
-        sha, _, ref = line.partition("\t")
-        if ref.strip() == f"refs/heads/{branch}":
-            return sha.strip()
-    return ""
-
-
-def publish(ws: Path, branch: str, sha: str, url: str, scratch: Path, *, timeout: float | None = None, base: str = "") -> None:
-    """Push the one commit `sha` as `refs/heads/<branch>` to `url`, never forced. The networked call runs in a bare scratch repository
-    (`scratch`, which must not exist) that borrows the workspace's objects through `alternates`: the workspace's own config, hooks and
-    remotes are not used, and no object is copied. A remote branch that already has other content is a refusal (`HostGitError.rejected`).
-    The scratch repository knows none of the remote's tips, so git cannot tell what the remote already has: with `base` (the commit the
-    run started from) that commit is `refs/factory/base` and the push negotiates with the remote (`push.negotiate`), so that only the
-    delivery goes up even when the remote's base branch has moved since the clone. The workspace's `shallow` file is carried over, or a
-    push from a shallow clone fails on a parent it does not have."""
-    if (why := source_problem(url)):
-        raise ValueError(why)
-    objects = os.path.abspath(Path(ws) / ".git" / "objects")
-    if "\n" in objects or str(ws).startswith('"'):
-        raise ValueError("the workspace path has a line break in it or starts with a quote: the alternates file could not name it")
-    scratch = Path(scratch)
-    if scratch.exists():
-        raise ValueError("the scratch directory exists")
-    s, ref = str(scratch), f"refs/heads/{branch}"
-    try:
-        host_git("init", "-q", "--bare", s)
-        (scratch / "objects" / "info").mkdir(parents=True, exist_ok=True)
-        (scratch / "objects" / "info" / "alternates").write_text(f"{objects}\n")
-        shallow = Path(ws) / ".git" / "shallow"
-        if shallow.is_file():
-            shutil.copyfile(shallow, scratch / "shallow")
-        host_git("-C", s, "update-ref", ref, sha)
-        if base:
-            host_git("-C", s, "update-ref", "refs/factory/base", base)
-        push = ("-c", "push.negotiate=true") if base else ()
-        code, out, err = _run_host(("-C", s, *push, "push", "--porcelain", "--no-verify", "--", url, f"{ref}:{ref}"), "/", timeout)
-        if code != 0:
-            text = scrub_url(err.strip()[-500:] or out.strip()[-500:] or f"exit status {code}")
-            raise HostGitError(text, rejected=any(_REJECTED_LINE.match(line) for line in out.splitlines()))
-    finally:
-        shutil.rmtree(scratch, ignore_errors=True)

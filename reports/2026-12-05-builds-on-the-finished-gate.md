@@ -3,7 +3,7 @@
 The same three ideas as `2026-12-05-first-stack-builds.md`, built again after the third hardening and the mutation
 check: the cheap profile (haiku only) with two review rounds and a 6 USD cap, from a copy of `c038542` whose only
 changes were `[quality] stacks = ["python", "go", "kotlin"]` and `[profiles.cheap] max_review_rounds = 2`. Builds are
-under `<builds_dir>/<slug>`, run records under `~/.local/state/software-factory/sandbox/<slug>/run/`.
+under `~/Projects/software-factory/runs/<slug>`, run records under `~/.local/state/software-factory/sandbox/<slug>/run/`.
 The observer read records; it did not run the stages on the final trees again and did not read the sources in full, so
 the judgement of the code rests on the gate's events and on the reviews the builds wrote.
 

@@ -41,7 +41,7 @@ To assert that something is absent use `stdout_not_contains` and `stderr_not_con
 non-empty strings that must not appear in that stream, at most 100 entries of 2000 characters) and `files_absent`
 (a non-empty list of paths below `$HOLDOUT_TMP` that must not exist, relative, without `..`, at most 100). Use them
 for "no file is created on invalid input" and "the old text is gone", and always together with a positive
-expectation such as `exit_code`, so a command that does nothing does not pass. `title` is one
+expectation such as `exit_code`, so a command that does nothing does not pass. A program that does nothing may also exit 0, so a scenario whose expected result is empty output must carry a positive control in the same `cmd`: a command whose output the PRD fixes, with that output asserted too. `title` is one
 line of at most 120 characters.
 
 Rules:
@@ -50,6 +50,12 @@ Rules:
   expected values.
 - Commands use only the documented interface (the PRD's Interface section and
   `run_cmd`). Never call internal modules the PRD does not name.
+- A scenario that brings its own helper (a script the program is told to run, a stand-in for a server or a
+  source, a file one fixture reads from another) must be consistent with itself: every file the helper opens is
+  among the scenario's `files` under exactly the name the helper builds. You cannot run the helper here, so trace
+  its first call by hand, as the program will make it, and write down the path it opens (a helper that reads
+  `$1/$2.out` for page 1 needs the fixture `1.out`, not `p1.out` or `page1.out`). A helper that cannot find its
+  file makes the scenario fail on a correct program. Keep one helper and one naming rule for the whole file.
 - `cmd` runs under POSIX `sh -c` (dash on most hosts), not bash: no `[[ ]]` (use `[ ]`), here-strings
   (`<<<`), `$'...'`, process substitution or `echo -e`. `printf` does not read `\xHH` there: write a
   byte in octal, `printf '\377'`. A scenario command with one of these is refused and you write it again.

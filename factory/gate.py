@@ -21,6 +21,7 @@ from __future__ import annotations
 import ast
 import base64
 import binascii
+import collections
 import contextlib
 import dataclasses
 import hashlib
@@ -29,9 +30,7 @@ import math
 import os
 import re
 import shutil
-import signal
 import subprocess
-import sys
 import tempfile
 import time
 import unicodedata
@@ -40,7 +39,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, NamedTuple, Sequence
 
-from . import gitops, mutate, safefs, services, stacks, treecheck
+from . import gitops, mutate, procio, safefs, services, stacks, treecheck
 from . import sandbox as sb
 from .sandbox import Policy, wrap
 
@@ -68,6 +67,7 @@ class StageRun(NamedTuple):
     name: str
     ok: bool
     seconds: float
+    cached: bool = False   # a verdict that was kept, not run again (the mutation check's): its seconds are the first run's, spent earlier
 
 
 @dataclass
@@ -91,6 +91,7 @@ class GateResult:
     frozen: "FrozenCheck | None" = None      # what `nodes.frozen_checked` found (the check of the frozen tests), kept for `commit_green`
     setup_retried: bool = False              # a stack's gate whose setup command failed once and was run again (`export.prepared_retrying`)
     setup_first_s: float = 0.0               # ... and the seconds the first attempt took
+    tests_failed: bool = False               # red because the tests ran, were counted and the command exited non-zero (and for no other reason): readers use this, never the words of `reason`
     setup_failed: bool = False               # the setup command failed (once or, for a stack, twice): the one fact every reader of "the setup was lost" uses, never the reason's text
 
     def summary(self) -> str:
@@ -141,20 +142,6 @@ def contract_of(ws: Path, tree: str, stacks_allowed: bool = True, services_allow
         raise ValueError(f"{CONTRACT}: 'stack', when present, must be the name of a stack (lower case letters, digits, - and _)")
     if SERVICES_KEY in c and (not isinstance(c[SERVICES_KEY], list) or not all(isinstance(n, str) and stacks.NAME_RE.fullmatch(n) for n in c[SERVICES_KEY])):
         raise ValueError(f"{CONTRACT}: 'services', when present, must be a list of service names (lower case letters, digits, - and _)")
-    if (rx := c.get("test_count_regex")) not in (None, ""):
-        if not isinstance(rx, str):
-            raise ValueError(f"test_count_regex must be a string (a regular expression), not {type(rx).__name__}")
-        if len(rx) > 500:
-            raise ValueError(f"test_count_regex is longer than 500 characters ({len(rx)})")
-        try:
-            groups = re.compile(rx, re.MULTILINE).groups
-        except (re.error, RecursionError, OverflowError) as e:
-            raise ValueError(f"test_count_regex does not compile: {' '.join(str(e).split())[:100]}") from None
-        if groups > 1:
-            raise ValueError(f"test_count_regex has {groups} capture groups, at most one is read")
-        if re.compile(rx, re.MULTILINE).search("") is not None:
-            raise ValueError("test_count_regex matches the empty string (it would match everywhere and count nothing real): "
-                             "make it require some text, e.g. a test line's own words")
     return c, hashlib.sha256(raw).hexdigest()
 
 
@@ -244,87 +231,33 @@ def failure_signature(reason: str, output_tail: str, stage: str = "") -> str:
     return hashlib.sha1((head + norm(safefs.text(reason)) + "\n" + norm(tail)).encode()).hexdigest()[:12]
 
 
-CUSTOM_COUNT_TIMEOUT = 10   # seconds a contract's own count pattern may take (a session wrote it: `^(a+)+$` never ends on a long line)
-_COUNT_SCRIPT = """
-import json, re, sys
-d = json.load(sys.stdin)
-rx = re.compile(d["pattern"], re.MULTILINE)
-n = None
-for m in rx.finditer(d["output"]):
-    if m.end() == m.start():
-        continue   # an empty match is no test
-    if rx.groups == 0:
-        add = 1
-    else:
-        g = (m.group(1) or "").strip()
-        try:
-            add = int(g) if g.isascii() and g.isdigit() else 0   # a hit that is not a decimal number counts as 0
-        except ValueError:
-            add = 0
-    n = (n or 0) + add
-sys.stdout.write(json.dumps({"n": n}))
-"""
-
-
-def _run_custom(output: str, pattern: str, timeout: float) -> tuple[bool, int | None]:
-    """(ran, count) of the contract's own pattern, applied in a child python (`-I -B`: nothing of our environment is read) that is killed
-    with its whole process group after `timeout` seconds. `ran` is False on a timeout, a crash or an answer that is not what the script
-    writes; the count is None when the pattern matched nothing."""
-    try:
-        proc = subprocess.Popen([sys.executable, "-I", "-B", "-c", _COUNT_SCRIPT], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, start_new_session=True)
-    except OSError:
-        return False, None
-    try:
-        out, _ = proc.communicate(json.dumps({"pattern": pattern, "output": output}).encode(), timeout=timeout)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            proc.kill()
-        try:
-            proc.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass
-        return False, None
-    except BaseException:   # Ctrl-C and the like: the child must not outlive us
-        proc.kill()
-        raise
-    if proc.returncode != 0:
-        return False, None
-    try:
-        n = json.loads(out.decode("utf-8", "replace"))["n"]
-    except (ValueError, KeyError, TypeError, RecursionError):
-        return False, None
-    return (True, n) if n is None or (isinstance(n, int) and not isinstance(n, bool) and n >= 0) else (False, None)
-
-
-def _count_custom(output: str, pattern: str, timeout: float | None = None) -> int | None:
-    """What the contract's own pattern counts in `output`; None when it matched nothing, timed out, crashed or answered nonsense."""
-    return _run_custom(output, pattern, CUSTOM_COUNT_TIMEOUT if timeout is None else timeout)[1]
+# Runners that print no total, only a line for each passing test: tried last, so that nothing that has a count today is counted differently.
+# `go test -v`: one `--- PASS: TestName (0.00s)` at the start of the line for each top-level test. The line of a subtest is indented
+# (`    --- PASS: TestName/sub`), so a subtest is not counted, and nor is a package's `ok  pkg 0.1s` line.
+LINE_PER_TEST = [r"^--- PASS: "]
 
 
 def count_tests(output: str, custom: str | None) -> int | None:
-    """The number of passing tests the output reports. A custom pattern with no capture group counts its matches (a runner that prints one
-    line per passing test and no total: `^\\s*--- PASS`); with one group it sums the numbers captured; an empty match is no match. A custom
-    pattern that matches nothing falls through to the built-in ones. It was written by a session, so it runs in a child process with a
-    time limit (`CUSTOM_COUNT_TIMEOUT`): one that hangs or crashes there gives no count at all. The built-in patterns run here."""
-    if custom:
-        try:
-            re.compile(custom, re.MULTILINE)
-        except (re.error, RecursionError, OverflowError):
-            pass   # a pattern that does not compile counts nothing, as it always did
-        else:
-            ran, n = _run_custom(output, custom, CUSTOM_COUNT_TIMEOUT)
-            if not ran:
-                return None
-            if n is not None:
-                return n
-    for pat in COUNT_PATTERNS:
-        hits = re.findall(pat, output, flags=re.MULTILINE)
-        if hits:
-            # a hit that is not a decimal number counts as 0, so that a loose pattern cannot take the node down
-            return sum(int(n) if n.strip().isascii() and n.strip().isdigit() else 0 for n in (h if isinstance(h, str) else h[0] for h in hits))
+    """The number of passing tests `output` says. The contract's `test_count_regex` is tried first, then COUNT_PATTERNS: the first pattern with a match wins.
+    A pattern with a capture group counts the numbers it captures, added up (a group that captures what is not a number is an error, ValueError);
+    one with none counts the numbers it matches, added up, when every match is a whole number (as it did before this rule), else one for each match (a runner that prints a line for each test and no total). Last come the built-in line-per-test patterns.
+    An output that was cut (`cut_bytes`) is missing the lines of its middle, so what adds up or counts lines is not read from it: None (the caller
+    says why: `cut_reason`), never a smaller count. A total the runner printed once, at the end (`read_ok`), is still read."""
+    for pat in ([custom] if custom else []) + COUNT_PATTERNS + LINE_PER_TEST:
+        rx = re.compile(pat, flags=re.MULTILINE)
+        found = list(rx.finditer(output))
+        if not found:
+            continue
+        if rx.groups == 0:
+            texts = [m.group(0) for m in found]
+            if all(re.fullmatch(r"[0-9]+", x) for x in texts):   # a contract written before the rule: `\d+(?= passed)` is summed, as it was
+                return sum(int(x) for x in texts) if read_ok(output, pat, found, pat == custom) else None
+            return len(found) if not cut_bytes(output) else None   # a line for each test: the lines that were cut are not counted
+        if not read_ok(output, pat, found, pat == custom):
+            return None
+        if any(m.group(1) is None for m in found):   # the group did not take part (`(?:(\d+) passed|ok)` matched `ok`)
+            raise ValueError(f"the count pattern {pat!r} matched without its capture group: {found[0].group(0)!r}")
+        return sum(int(m.group(1)) for m in found)
     return None
 
 
@@ -357,7 +290,9 @@ def run_cmd(cmd: str, ws: Path, timeout: int, sandbox: Policy | None = None, lab
     what timed out (`label`: "test command", or "setup command"). `path_first`: a directory put first on PATH when there is
     no sandbox (a stack's toolbox `bin`; with a sandbox its policy carries it, `Policy.toolbox_bin`). `env`: the variables a stack's
     `env` sets, for a command that is run without a sandbox (with one the policy's `extra_env` carries them). `before`: called once, just
-    before the command starts (a service's reset: `cli.Ctx.before`); what it raises (a service that is gone) ends the call."""
+    before the command starts (a service's reset: `cli.Ctx.before`); what it raises (a service that is gone) ends the call. What the command
+    left running (a background job) does not outlive it: its process group is killed when it exits, and output it writes later than
+    `procio.EXIT_GRACE` after the command exited is not read."""
     with bytecode_env(sandbox is not None) as py:
         return _run_cmd(cmd, ws, timeout, sandbox, py, label, path_first, env, before)
 
@@ -372,22 +307,186 @@ def _run_cmd(cmd: str, ws: Path, timeout: int, sandbox: Policy | None, py: dict[
         env = {**sb.service_free(env, stack_env), **stack_env}
     if before is not None:
         before()
-    if sandbox:
-        proc = subprocess.Popen(wrap(["sh", "-c", cmd], cwd=ws, policy=sandbox), cwd=ws,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                encoding="utf-8", errors="backslashreplace",
-                                start_new_session=True, env=sb.env(sandbox, env), preexec_fn=sb.preexec())
-    else:
-        proc = subprocess.Popen(cmd, shell=True, cwd=ws, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="backslashreplace",
-                                start_new_session=True, env=env)
+    argv = wrap(["sh", "-c", cmd], cwd=ws, policy=sandbox) if sandbox else None
+    attempt = 0
+    while True:   # a wrapper that could not start the command is tried again: the command never ran, so nothing changed (`sb.wrapper_failed`)
+        attempt += 1
+        popen = dict(stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)   # bytes: `Output` decodes, as text mode did
+        if sandbox:
+            proc = subprocess.Popen(argv, cwd=ws, env=sb.env(sandbox, env), preexec_fn=sb.preexec(), **popen)
+        else:
+            proc = subprocess.Popen(cmd, shell=True, cwd=ws, env=env, **popen)
+        sink = Output()
+        try:
+            procio.pump(proc, [proc.stdout], [sink], None, timeout)
+        except subprocess.TimeoutExpired:
+            kill_and_drain(proc, sink)
+            return _settled(before, 124, sink.text() + f"\n[factory] {label} timed out after {timeout}s")
+        except BaseException:   # Ctrl-C and the like: the command (and what it started) must not outlive the orchestrator
+            procio.kill_group(proc)
+            raise
+        procio.kill_group(proc)   # what the command left running ends with it (its exit status is already read); closes the pipe
+        out = sink.text()
+        if not sandbox or not sb.wrapper_failed(proc.returncode, out or "", argv=argv):   # the output is both streams: only the wrapper's lines
+            if sandbox:
+                sb.wrapper_unknown(label, proc.returncode, out or "")
+            return _settled(before, proc.returncode, out or "")
+        if not sb.wrapper_try(label, attempt, proc.returncode, out or ""):   # the wrapper's text is in the operator's note, not in any result
+            raise sb.EnvironmentFailed(f"the sandbox wrapper could not start the {label} ({attempt} tries; exit status {proc.returncode})")
+        argv = sb.retry_argv(argv, attempt, proc.returncode, out or "")   # a scope that cannot be made any more: the next try runs under prlimit, or the run stops
+
+
+OUTPUT_HEAD = 2 * 1024 * 1024   # bytes of a command's output kept from its start
+OUTPUT_TAIL = 8 * 1024 * 1024   # ... and from its end (the summary, the counts, the metrics and the id line come last)
+CUT_LINE = "[factory] output cut: {n} bytes omitted"   # the line that stands where the middle was left out; `CUT_RE` reads it
+OUTPUT_CUT = CUT_LINE + "\n"
+CUT_RE = re.compile("^" + re.escape(CUT_LINE).replace(re.escape("{n}"), r"(\d+)") + "$", re.MULTILINE)
+IDS_MARK = b"FACTORY-TEST-IDS"   # a line that begins with this is kept whole wherever it is printed (`parse_ids`, `stacks.Ids`)
+IDS_KEPT = 16 * 1024 * 1024   # bytes of such lines kept in all (one may be MAX_IDS_LINE long)
+IDS_LINES_KEPT = 8   # ... and at most this many lines: the verdict needs "once" or "more than once", not every copy of a flood
+IDS_OVER_LINE = "[factory] more than {k} lines begin with FACTORY-TEST-IDS ({n} not kept)"   # said in the text when there were more; `IDS_OVER_RE` reads it
+IDS_OVER_RE = re.compile("^" + re.escape(IDS_OVER_LINE).replace(re.escape("{k}"), r"(\d+)").replace(re.escape("{n}"), r"(\d+)") + "$", re.MULTILINE)
+
+
+def last_cut(text: str) -> "re.Match | None":
+    """The cut line of `text` that stands last, None when there is none. The real one is where the head ends and the tail begins, and a line a
+    build printed itself that looks like it can only stand before it (in the head) or after it (in the tail, where no value it could hide is
+    left after it): the last one makes a read only stricter, never looser."""
+    return next(iter(collections.deque(CUT_RE.finditer(text), maxlen=1)), None)
+
+
+def cut_bytes(text: str) -> int:
+    """How many bytes `Output` left out of the middle of the output `text` holds (its last cut line: see `last_cut`), 0 when it was not cut."""
+    m = last_cut(text)
+    return int(m.group(1)) if m else 0
+
+
+def cut_reason(text: str, what: str) -> str:
+    """"" when `text` was not cut; else a reason that names the cut: `what` cannot be read from an output that is missing its middle."""
+    n = cut_bytes(text)
+    return f"the output was cut ({n} bytes left out): {what}; print less, or print a count line at the end" if n else ""
+
+
+def read_ok(text: str, pattern: str, hits: Sequence[re.Match], anchored: bool = True) -> bool:
+    """Whether a value that is added up or counted from the lines `hits` of `pattern` in the whole output `text` may be believed. Always when the
+    output was not cut. When it was, only a read of one line, by a pattern anchored to the start of the line, that stands after the cut: the end of
+    an output is what a runner's own summary and a stack's wrapper lines are (a total or a metric is printed last; `anchored` False: the
+    built-in count patterns, which are not all anchored, are held to the one line after the cut only), while the lines of the middle
+    are gone, and with them any number of lines that would have been added up, counted or told apart from a copy."""
+    cut = last_cut(text)
+    return cut is None or ((not anchored or pattern.startswith("^")) and len(hits) == 1 and hits[0].start() >= cut.end())
+
+
+class Output:
+    """A sink for a command's combined output that holds about OUTPUT_HEAD + OUTPUT_TAIL bytes however much is printed, so a test loop that
+    prints without end cannot take the orchestrator's memory. It keeps the start, the end and the whole lines that begin with
+    `FACTORY-TEST-IDS` wherever they are printed (the parsers need that line whole): at most IDS_LINES_KEPT of them and IDS_KEPT bytes from
+    the middle, and when there were more, a line says so (`IDS_OVER_LINE`: a flood of them is read as "more than once", never as one). The ends are
+    cut at a line boundary, so no line is half (a first line longer than the head is not in the head at all), and a line says how much was left
+    out (`cut_bytes`). Under the cap `text()` is exactly what was printed, with the newlines read as text mode read them (`\\r\\n` and `\\r` are
+    `\\n`). A value read from the lines of the whole output (a count that adds up, lines counted) is not what was printed once the output was cut:
+    see `read_ok`.
+
+    A chunk that has no line that could begin an id line (no pending partial line, no `FACTORY-TEST-IDS` in it) is not walked line by line:
+    a read of 5 MiB/s of two-byte lines blocks the command on a full pipe."""
+
+    def __init__(self) -> None:
+        self.head, self.tail, self.total = bytearray(), bytearray(), 0
+        self.ids: list[tuple[int, bytes]] = []   # (offset, bytes) of the id lines seen that end after the head
+        self.kept = 0
+        self.over = 0   # id lines that were not kept (past IDS_LINES_KEPT or IDS_KEPT, or longer than MAX_IDS_LINE)
+        self.at, self.line, self.skip = 0, bytearray(), False   # the line in progress: where it began, its bytes while it may be an id line
+
+    def __call__(self, chunk: bytes) -> None:
+        room = max(OUTPUT_HEAD - len(self.head), 0)
+        self.head += chunk[:room]
+        self.tail += chunk[room:]
+        if len(self.tail) > 2 * OUTPUT_TAIL:   # trimmed in steps, not at every chunk
+            del self.tail[:len(self.tail) - OUTPUT_TAIL]
+        base, pos = self.total, 0
+        self.total += len(chunk)
+        if not self.line and IDS_MARK not in chunk:   # no line in progress that may be an id line, and none begins in this chunk
+            self._skim(chunk, base)
+            return
+        while pos < len(chunk):
+            nl = chunk.find(b"\n", pos)
+            end = len(chunk) if nl < 0 else nl + 1
+            self._feed(chunk[pos:end], base + pos, nl >= 0)
+            pos = end
+
+    def _skim(self, chunk: bytes, base: int) -> None:
+        """What walking `chunk` line by line leaves behind when it holds no id line and none is pending: only the last, unfinished line matters, and
+        only when it could be the start of a mark that the next chunk completes."""
+        nl = chunk.rfind(b"\n")
+        if nl >= 0:
+            self.line, self.skip = bytearray(), False
+        elif self.skip or not chunk:
+            return
+        rest = chunk[nl + 1:]
+        if not rest:
+            return
+        if IDS_MARK.startswith(rest):
+            self.at, self.line = base + nl + 1, bytearray(rest)
+        else:
+            self.skip = True
+
+    def _feed(self, piece: bytes, at: int, whole: bool) -> None:
+        """`piece` of the line in progress; `whole`: it ends the line."""
+        if not self.line and not self.skip:
+            self.at = at
+        if not self.skip:
+            self.line += piece
+            n = len(IDS_MARK)
+            if len(self.line) > MAX_IDS_LINE + n + 1 or (len(self.line) >= n and not self.line.startswith(IDS_MARK)) \
+                    or (len(self.line) < n and not IDS_MARK.startswith(bytes(self.line))):
+                if self.line.startswith(IDS_MARK) and self.at + len(self.line) > OUTPUT_HEAD:
+                    self.over += 1   # too long to keep: still a line that begins with the mark
+                self.skip, self.line = True, bytearray()
+        if whole:
+            self._end()
+
+    def _end(self) -> None:
+        if not self.skip and self.line.startswith(IDS_MARK) and self.at + len(self.line) > OUTPUT_HEAD:   # one inside the head is in the head
+            if len(self.ids) < IDS_LINES_KEPT and self.kept + len(self.line) <= IDS_KEPT:
+                self.ids.append((self.at, bytes(self.line)))
+                self.kept += len(self.line)
+            else:
+                self.over += 1
+        self.line, self.skip = bytearray(), False
+
+    def text(self) -> str:
+        """What was printed, with the middle left out when it was more than the cap."""
+        self._end()   # a last id line that has no newline
+        tail = bytes(self.tail[-OUTPUT_TAIL:])
+        head = bytes(self.head)
+        if len(head) + len(tail) >= self.total:
+            raw = head + tail
+        else:
+            cut = head.rfind(b"\n") + 1   # the head ends at its last whole line (none: nothing of it), the tail begins at its first
+            skip = tail.find(b"\n") + 1
+            tail_at = self.total - len(tail) + skip
+            extra = b"".join(b if b.endswith(b"\n") else b + b"\n" for at, b in self.ids if not (at + len(b) <= cut or at >= tail_at))
+            if self.over:
+                extra += IDS_OVER_LINE.format(k=IDS_LINES_KEPT, n=self.over).encode() + b"\n"
+            note = OUTPUT_CUT.format(n=tail_at - cut).encode()
+            raw = head[:cut] + note + extra + tail[skip:]   # (the head part ends with a newline, or is empty)
+        out = raw.decode("utf-8", errors="backslashreplace")
+        return out.replace("\r\n", "\n").replace("\r", "\n") if "\r" in out else out
+
+
+def kill_and_drain(proc: subprocess.Popen, sink: Callable[[bytes], None]) -> None:
+    """Kill the process group of `proc` (a child started with `start_new_session`, whose output is its `stdout` pipe), reap it, and pass what the
+    group had written and not yet been read to `sink`, for at most `procio.EXIT_GRACE` seconds: a process outside the group may hold the pipe open.
+    Quiet when the child is already gone; closes the pipe."""
+    rest = os.fdopen(os.dup(proc.stdout.fileno()), "rb", buffering=0)   # `kill_group` closes the pipe; what is in it stays readable through the copy
     try:
-        out, _ = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
-        out, _ = proc.communicate()
-        return _settled(before, 124, (out or "") + f"\n[factory] {label} timed out after {timeout}s")
-    return _settled(before, proc.returncode, out or "")
+        procio.kill_group(proc)
+        try:
+            procio.pump(proc, [rest], [sink], None, procio.EXIT_GRACE)
+        except subprocess.TimeoutExpired:
+            pass
+    finally:
+        rest.close()
 
 
 def _settled(before: Callable[[], None] | None, code: int, out: str) -> tuple[int, str]:
@@ -404,18 +503,21 @@ def run_gate(directory: Path, *, contract: dict, min_count: int, timeout: int, s
     code, out = run_cmd(contract["test_cmd"], directory, timeout, sandbox)
     tail = out[-3000:]
     count = count_tests(out, contract.get("test_count_regex"))
+    if count is None and (why := cut_reason(out, "the tests cannot be counted from its lines")):   # the count may be what was cut
+        return GateResult(False, 0, (f"test command exited {code}: " if code != 0 else "") + why, tail)
 
     if code != 0:
+        mem = f" ({sb.memory_note(out)})" if sb.memory_note(out) else ""   # the sandbox's memory ceiling killed something: say so, not only the status
         if count is None:
             # Nothing printed a test summary: a linter or type checker chained before the tests (the scaffold prompt asks
             # for them) stopped the chain, or the tests could not start. Say so: the agent has to fix what is printed.
-            return GateResult(False, 0, f"test command exited {code} before any test result was printed: a linter or "
+            return GateResult(False, 0, f"test command exited {code}{mem} before any test result was printed: a linter or "
                               "type checker chained before the tests probably failed (fix what it reports), or the "
                               "tests could not start", tail)
-        return GateResult(False, count, f"test command exited {code}", tail)
+        return GateResult(False, count, f"test command exited {code}{mem}", tail, tests_failed=True)
     if count is None:
         return GateResult(False, 0, "could not find a passing-test count in the output; "
-                          "add 'test_count_regex' (one capture group) to the contract", tail)
+                          "add 'test_count_regex' to the contract (one capture group holding the number, or no group to count each matching line, such as '^--- PASS: ' for go test -v)", tail)
     if count == 0:
         return GateResult(False, 0, "zero tests ran", tail)
     if count < min_count:
@@ -429,8 +531,13 @@ TAIL_CHARS = 3000
 def count_with(output: str, rule: stacks.Count) -> int | None:
     """The test count a stack's rule reads from `output`. "one": the capture group of the only match (None when there is no
     match or more than one: a number printed twice is not a count, see `count_problem`). "sum": the capture groups of every
-    match added (None when there is none, or one is not a whole number). "lines": the number of matches (0 when there is none)."""
-    hits = re.findall(rule.pattern, output, flags=re.MULTILINE)
+    match added (None when there is none, or one is not a whole number). "lines": the number of matches (0 when there is none).
+    An output that was cut (`cut_bytes`) is not read for "lines", and for "one" and "sum" only when one line matches, at the start of its line and
+    after the cut (`read_ok`): the counts of the lines that were left out are not there, so None (`count_problem` says why), never a smaller count."""
+    found = list(re.finditer(rule.pattern, output, flags=re.MULTILINE))
+    if cut_bytes(output) and (rule.mode == "lines" or not read_ok(output, rule.pattern, found)):
+        return None
+    hits = [m.group(1) if m.re.groups else m.group(0) for m in found]
     if rule.mode == "lines":
         return len(hits)
     if rule.mode == "one" and len(hits) != 1:
@@ -443,6 +550,8 @@ def count_with(output: str, rule: stacks.Count) -> int | None:
 
 def count_problem(output: str, rule: stacks.Count) -> str:
     """Why `count_with` found no count in `output` (call it when it returned None)."""
+    if why := cut_reason(output, "the tests cannot be counted from its lines"):
+        return why
     n = len(re.findall(rule.pattern, output, flags=re.MULTILINE))
     if rule.mode == "one" and n > 1:
         return f"the test count was printed {n} times: the stage must print it exactly once"
@@ -450,6 +559,25 @@ def count_problem(output: str, rule: stacks.Count) -> str:
 
 
 MAX_REFUSED_LINES = 3   # matching lines a refusal's reason shows
+
+
+def _literal_start(pattern: str) -> str:
+    """The text a pattern that begins with `^` must start with, up to its first regular-expression character ("" for any other pattern)."""
+    if not pattern.startswith("^"):
+        return ""
+    end = next((i for i, c in enumerate(pattern[1:], 1) if c in "\\()[].*+?{|$^"), len(pattern))
+    return pattern[1:end]
+
+
+MIN_WRAPPER_PREFIX = 8   # characters of a literal start that make a line the program's own (`FACTORY-TESTS passed=`), not a word any output could begin with
+
+
+def refusals_on_count_line(stage_refuse: Sequence[stacks.Refusal], count: stacks.Count | None) -> bool:
+    """Whether every pattern the stage refuses (each of its `|` alternatives) can only match the line the stack's count rule reads: it begins `^` and the
+    same literal start, `^FACTORY-TESTS passed=` of the Go and Kotlin wrappers, which print that line once, last. Such a refusal is judged where the count is
+    (`read_ok`), also in a cut output; a pattern that may match a line anywhere in the output (`FACTORY-GUARD`, a skipped test) is not."""
+    start = _literal_start(count.pattern) if count is not None else ""
+    return len(start) >= MIN_WRAPPER_PREFIX and all(alt.startswith("^" + start) for r in stage_refuse for alt in r.pattern.split("|"))
 
 
 def refused_lines(output: str, refusals: Sequence[stacks.Refusal]) -> str:
@@ -505,6 +633,10 @@ def run_stack_gate(directory: Path, *, stack: stacks.Stack, min_count: int, time
             broken = services.fault_in(out, "stage")   # the stage's own database: what it did to it is its failure
             return GateResult(False, count, f"stage {stage.name} failed (exit {code})" + (f": {broken}" if broken else ""), out[-TAIL_CHARS:],
                               stage=stage.name, stages=ran)
+        if stage.refuse and not refusals_on_count_line(stage.refuse, stack.count if stage.name == stacks.TEST_STAGE else None) \
+                and (why := cut_reason(out, "an outcome the stack refuses cannot be ruled out")):   # it may have been printed in the part that was cut
+            ran[-1] = StageRun(stage.name, False, ran[-1].seconds)
+            return GateResult(False, 0, f"stage {stage.name}: {why}", out[-TAIL_CHARS:], stage=stage.name, stages=ran)
         if refused := refused_lines(out, stage.refuse):   # an outcome the runner reports as a pass and the stack does not accept
             ran[-1] = StageRun(stage.name, False, ran[-1].seconds)
             count = (count_with(out, stack.count) or 0) if stage.name == stacks.TEST_STAGE else 0
@@ -533,7 +665,12 @@ def run_stack_gate(directory: Path, *, stack: stacks.Stack, min_count: int, time
     metrics: dict[str, float] = {}
     problems: list[tuple[str, str]] = []   # (stage, what is wrong)
     for stage, metric in stack.metrics:
-        printed = len(re.findall(metric.pattern, outputs[stage.name], flags=re.MULTILINE))
+        shown = list(re.finditer(metric.pattern, outputs[stage.name], flags=re.MULTILINE))
+        printed = len(shown)
+        if not read_ok(outputs[stage.name], metric.pattern, shown):   # the line may be in the part that was cut, or one of several
+            problems.append((stage.name, f"metric {metric.name} cannot be read from stage {stage.name}: "
+                                         + cut_reason(outputs[stage.name], "it must be printed exactly once, at the end")))
+            continue
         if printed > 1:   # one more line from a hook of the build's own code would otherwise be the value read
             problems.append((stage.name, f"metric {metric.name} was printed {printed} times: the stage must "
                                          "print it exactly once"))
@@ -565,6 +702,7 @@ MAX_SOURCE_SHOWN = 100       # characters of a survivor's source line a reason s
 MAX_MUTATION_FILE_BYTES = 512 * 1024   # a source file larger than this is not read for the check
 BASELINE_NOTE = "the command fails on the code as it is"
 SLOW_NOTE = "the runs outlived the test timeout"
+CUT_NOTE = "the runs printed more output than the factory keeps"   # not environmental: what the tests print is theirs
 
 
 @dataclass(frozen=True)
@@ -579,7 +717,7 @@ class MutationResult:
     files under the check's `paths` where a change could go; `cap`: how many of them may be counted (`max`, or `sites` when fewer); `unjudged`:
     the dropped changes (a part of `invalid`) whose run outlived the test timeout itself, which says nothing about the tests (not a change that
     did not compile); `needed`: how many of the counted changes had to be noticed for the floor (the floor of the percent, rounded up: 3 of 5 at
-    60 %, which `[quality.min]` may change); `draws_out`: the draws ended because three times `max` runs were made (most changes did not compile)
+    60 %, which `[quality.min]` may change); `cut`: the dropped changes (a part of `invalid`) whose run printed more than the factory keeps and whose `invalid` line may have been lost with the middle of the output (the tests' own doing, not the machine's: `environmental` is False for it); `warning`: why the stack's own tool gave way to the built-in changes ("" when it did not); `draws_out`: the draws ended because three times `max` runs were made (most changes did not compile)
     with at least four but fewer than the stack's `least` counted: the verdict is made on what was counted, and says so. `ok` with nothing counted (`judged` is False) is a pass that did not judge: no place to change, or none that compiles."""
     ok: bool
     reason: str = ""
@@ -597,6 +735,14 @@ class MutationResult:
     unjudged: int = 0
     needed: int = 0
     draws_out: bool = False
+    warning: str = ""
+    cut: int = 0
+
+    @property
+    def shown_note(self) -> str:
+        """The note as the operator sees it (the event, the stage report): the warning, when there is one (an external mutation tool failed and
+        the built-in changes were used), in front of the note. The note itself keeps its start, which `environmental` reads."""
+        return f"WARNING: {self.warning}. {self.note}".rstrip() if self.warning else self.note
 
     @property
     def environmental(self) -> bool:
@@ -619,8 +765,8 @@ class MutationResult:
         if not isinstance(data, dict) or not isinstance(data.get("ok"), bool):
             return None
         try:
-            kept = {k: data[k] for k in ("reason", "note") if isinstance(data.get(k), str)}
-            ints = {k: data[k] for k in ("counted", "noticed", "invalid", "sites", "cap", "unjudged", "needed") if type(data.get(k)) is int and data[k] >= 0}
+            kept = {k: data[k] for k in ("reason", "note", "warning") if isinstance(data.get(k), str)}
+            ints = {k: data[k] for k in ("counted", "noticed", "invalid", "sites", "cap", "unjudged", "needed", "cut") if type(data.get(k)) is int and data[k] >= 0}
             flags = {k: data[k] for k in ("stopped", "budget_hit", "draws_out") if isinstance(data.get(k), bool)}
             seconds = data.get("seconds")
             score = data.get("score")
@@ -652,10 +798,13 @@ def survivor_line(site: mutate.Site) -> str:
 
 def mutation_verdict(outcomes: Sequence[tuple[mutate.Site, str]], available: int, floor: float, paths: str = "", seconds: float = 0.0,
                      *, stopped: bool = False, budget_hit: bool = False, cap: int = 0, draws_out: bool = False) -> MutationResult:
-    """The verdict on the runs of the check: `outcomes` is (site, "noticed" | "survived" | "invalid" | "unjudged") for each change that was tried,
+    """The verdict on the runs of the check: `outcomes` is (site, "noticed" | "survived" | "invalid" | "unjudged" | "cut") for each change that was tried,
     `available` the number of sites there were, `floor` the percent of the counted changes that must be noticed, `cap` how many may be counted
     (0: not told). "unjudged" is a change whose run outlived the test timeout: dropped like an "invalid" one (it did not compile) but never an
     excuse: the check is red when too few changes were counted and some were unjudged, and never green with nothing counted for that reason.
+    "cut" is a change whose run printed more than the factory keeps, so that the line that says it did not compile may be lost: dropped and never
+    counted as noticed, the same way, but the red reason says the output was too long (the tests' doing, to be fixed by printing less) and the note
+    does not make the verdict environmental.
     Red when fewer than MIN_COUNTED could be counted, or when the percent noticed is below `floor`. How many are needed is held against what can
     be counted: when every site has been tried, the least is MIN_COUNTED or the number of sites that did compile, whichever is less (a small
     file whose every other change does not compile is not red for it); when the draws ended early it is MIN_COUNTED or the number of sites.
@@ -668,28 +817,30 @@ def mutation_verdict(outcomes: Sequence[tuple[mutate.Site, str]], available: int
     noticed = sum(o == "noticed" for _, o in outcomes)
     sites_left = [site for site, o in outcomes if o == "survived"]
     unjudged = sum(o == "unjudged" for _, o in outcomes)
-    invalid = sum(o in ("invalid", "unjudged") for _, o in outcomes)
+    cut = sum(o == "cut" for _, o in outcomes)
+    invalid = sum(o in ("invalid", "unjudged", "cut") for _, o in outcomes)
     counted = noticed + len(sites_left)
     cap = cap or available
     kept = tuple(survivor_line(site) for site in sites_left[:MAX_SURVIVORS_KEPT])
-    facts = dict(counted=counted, noticed=noticed, invalid=invalid, seconds=seconds, survivors=kept, sites=available, cap=cap, unjudged=unjudged,
+    facts = dict(counted=counted, noticed=noticed, invalid=invalid, seconds=seconds, survivors=kept, sites=available, cap=cap, unjudged=unjudged, cut=cut,
                  needed=math.ceil(counted * floor / 100.0 - 1e-9), draws_out=draws_out and counted > 0)
     note = (f"{counted} counted, {noticed} noticed, {invalid} invalid, {seconds:.0f}s"
             + (", decided green before every change was tried" if stopped else "") + (", time budget reached" if budget_hit else "")
             + (f", the draws ran out: judged on {counted}: most changes did not compile" if draws_out and counted else ""))
     every_site_tried = len(outcomes) >= available
-    least = min(MIN_COUNTED, available - (invalid - unjudged)) if every_site_tried else min(MIN_COUNTED, available)
+    least = min(MIN_COUNTED, available - (invalid - unjudged - cut)) if every_site_tried else min(MIN_COUNTED, available)
     if counted < least:
         over = [survivor_line(site) for site, o in outcomes if o == "unjudged"]
         slow = (f"{unjudged} run(s) outlived the test timeout and could not be judged"
                 + (" (" + "; ".join(f"`{x[:140]}`" for x in over[:3]) + (f"; and {len(over) - 3} more" if len(over) > 3 else "") + ")") + ". " if unjudged else "")
+        loud = f"{cut} run(s) printed more output than the factory keeps and could not be judged: print less in the tests. " if cut else ""
         budget = " The time budget ended the check first." if budget_hit else ""
         return MutationResult(False, (f"mutation check: only {counted} of the {len(outcomes)} changes made to the code could be counted ({invalid} did not "
-                                      f"compile or ran out of the time limit, the others could not be judged), and at least {least} are needed. {slow}The factory changes "
+                                      f"compile or ran out of the time limit, the others could not be judged), and at least {least} are needed. {slow}{loud}The factory changes "
                                       f"one token at a time in the files that match `{paths}`; give them more code that makes decisions (comparisons, "
                                       "arithmetic, conditions, constants) with tests that pin them, and keep the code compilable under such changes." + budget
                                       + (" Make the tests faster: the time limit of the check allows a few runs of them." if unjudged or budget_hit else "")),
-                              (SLOW_NOTE + ". " if unjudged else "") + note, budget_hit=budget_hit, **facts)
+                              (SLOW_NOTE + ". " if unjudged else CUT_NOTE + ". " if cut else "") + note, budget_hit=budget_hit, **facts)
     if counted == 0:   # every change there is fails to compile: nothing a test could notice or miss (a run that outlived the timeout is `unjudged`, red above)
         return MutationResult(True, note=f"nothing could be counted: {invalid} changes, none of them compiles. {note}", invalid=invalid,
                               seconds=seconds, sites=available, cap=cap)
@@ -748,7 +899,7 @@ def run_mutation(directory: Path, *, stack: stacks.Stack, sources: Mapping[str, 
     assert m is not None
     found = {path: mutate.sites(text, m.language, path) for path, text in sorted(sources.items())}
     available = sum(map(len, found.values()))
-    if available == 0:
+    if available == 0 and m.tool is None:
         return mutation_verdict([], 0, floor, m.paths)
     ordered = mutate.order({p: s for p, s in found.items() if s}, added, seed)
     invalid_re = re.compile(m.invalid, re.MULTILINE) if m.invalid else None
@@ -772,6 +923,7 @@ def run_mutation(directory: Path, *, stack: stacks.Stack, sources: Mapping[str, 
                 run_sandbox = dataclasses.replace(sandbox, overlays=(*sandbox.overlays, cache), extra_env=carried)
             else:
                 run_env = {**(env or {}), m.cache_env: str(cache)}
+        tool_failed: list[str] = []   # why the stack's own tool gave way to the built-in changes, if it did
         base_started = time.monotonic()
         code, out = run_cmd(m.cmd, directory, timeout, base_sandbox, label="mutation baseline run", path_first=path_first, env=run_env, **_hook(before))
         baseline_s = time.monotonic() - base_started
@@ -784,6 +936,13 @@ def run_mutation(directory: Path, *, stack: stacks.Stack, sources: Mapping[str, 
                 "and nothing could be learnt about the tests. Make this command pass on the unchanged code (it is the test stage without coverage, "
                 "stopping at the first failure), then the check can say what the tests notice:\n" + _plain(out[-1500:])),
                 f"{BASELINE_NOTE} (exit {code})", seconds=time.monotonic() - started)
+        if m.tool is not None:   # the stack's own tool, once the tests pass on the code as it is; a tool with no count to read falls back to the changes
+            from . import mutation_tool
+            if (made := mutation_tool.run_tool(directory, stack=stack, sources=sources, added=added, timeout=timeout, floor=floor, sandbox=sandbox,
+                                               path_first=path_first, env=env, fallback=tool_failed.append, **_hook(before))) is not None:
+                return made
+            if available == 0:
+                return _with_warning(mutation_verdict([], 0, floor, m.paths), tool_failed)
         limit = min(timeout, max(MUTANT_FLOOR_S, int(LIMIT_FACTOR * baseline_s) + 1))
         drawing_from = time.monotonic()   # the budget is for the changed runs: the run on the code as it is is the same for every suite
         for site in ordered:
@@ -801,16 +960,23 @@ def run_mutation(directory: Path, *, stack: stacks.Stack, sources: Mapping[str, 
             if code == 124 and out.rstrip().endswith(f"timed out after {limit}s"):
                 outcome = "noticed" if limit < timeout else "unjudged"
             else:
-                outcome = "survived" if code == 0 else "invalid" if invalid_re and invalid_re.search(out) else "noticed"
-            counted += outcome not in ("invalid", "unjudged")
+                outcome = "survived" if code == 0 else "invalid" if invalid_re and invalid_re.search(out) else \
+                    "cut" if invalid_re and cut_bytes(out) else "noticed"   # a cut output may have lost the line that says it did not compile: not a change the tests noticed
+            counted += outcome not in ("invalid", "unjudged", "cut")
             noticed += outcome == "noticed"
             outcomes.append((site, outcome))
             if counted >= need and 100.0 * noticed + 1e-9 >= floor * cap:
                 stopped = counted < cap   # decided green with changes still to count (at `max` the draws end anyway)
                 break
     draws_out = runs >= DRAW_FACTOR * m.max and not stopped and not budget_hit and MIN_COUNTED <= counted < least   # the draws ended before `least` changes compiled
-    return mutation_verdict(outcomes, available, floor, m.paths, time.monotonic() - started, stopped=stopped, budget_hit=budget_hit, cap=cap,
-                            draws_out=draws_out)
+    return _with_warning(mutation_verdict(outcomes, available, floor, m.paths, time.monotonic() - started, stopped=stopped, budget_hit=budget_hit,
+                                          cap=cap, draws_out=draws_out), tool_failed)
+
+
+def _with_warning(result: MutationResult, warnings: list[str]) -> MutationResult:
+    """`result` with the warning (an external mutation tool that failed and gave way to the built-in one) in a field of its own: `shown_note`
+    puts it in front of the note for the operator, and the note keeps its start, which `environmental` reads."""
+    return dataclasses.replace(result, warning=warnings[0]) if warnings else result
 
 
 def _run_mutant(directory: Path, path: str, mutated: str, original: str, cmd: str, timeout: int, sandbox: Policy | None, scratch: Path,
@@ -831,7 +997,7 @@ def _run_mutant(directory: Path, path: str, mutated: str, original: str, cmd: st
 
 # ---- the red check: the tests an attempt adds or changes must fail without the attempt's code
 
-RED_OUTCOMES = ("exempt", "tests_only", "no_change", "no_tests", "red", "not_red", "setup_red")
+RED_OUTCOMES = ("exempt", "tests_only", "no_change", "no_tests", "red", "not_red", "setup_red", "skipped")
 RED_FAILS = ("no_tests", "not_red", "setup_red")   # the outcomes that fail the attempt
 MAX_RED_PATHS = 10                    # test paths a failure names
 NO_TESTS_REASON = "no test was added or changed for this issue: write the failing test first, then the code"
@@ -852,7 +1018,8 @@ class RedCheck:
     or changed. `red_kind` (only for `red`): "ran" when the tests-only run printed a count (tests that ran and failed or were
     fewer), "no_count" when it did not (tests that could not start, compile, or a setup that failed). `count`: the count that
     run printed, None when there was none. `tree`: the tests-only tree, when one was built. `detail` (only for `setup_red`): the end of
-    what the setup, or its verification, said about the tests-only tree, with HEAD's own manifests when the attempt's gave another outcome."""
+    what the setup, or its verification, said about the tests-only tree, with HEAD's own manifests when the attempt's gave another outcome;
+    for `skipped` (a change run whose survey facts do not allow the run: nothing was run, the attempt is not failed) the reason."""
     outcome: str
     changed: tuple[str, ...] = ()
     red_kind: str = ""
@@ -919,11 +1086,15 @@ def red_outcome(kind: str, changed: Sequence[object], implementation: Sequence[s
     return None if implementation else "tests_only"
 
 
-def judge_red(code: int, output: str, stack: stacks.Stack, attempt_count: int) -> tuple[str, str, int | None]:
-    """(outcome, red_kind, count) of the stack's test stage run on the tests-only tree. It is red when it exits non-zero
+def judge_red(code: int, output: str, stack: stacks.Stack | None, attempt_count: int,
+              count_regex: str | None = None) -> tuple[str, str, int | None]:
+    """(outcome, red_kind, count) of the stack's test stage run on the tests-only tree (without a stack, a change run's test command, whose count
+    is read as the gate reads it: `count_regex` is the contract's `test_count_regex`). It is red when it exits non-zero
     (a timeout is exit code 124) or prints a count below the attempt's own (`attempt_count`) or none at all; it is not red
     when it exits 0 with a count at or above."""
-    count = count_with(output, stack.count)
+    count = count_tests(output, count_regex) if stack is None else count_with(output, stack.count)
+    if code == 0 and count is None and cut_bytes(output):   # exit 0 and a count that cannot be read from a cut output: not proof of a red run, which would let the attempt pass
+        return "not_red", "", None
     if code != 0 or count is None or count < attempt_count:
         return "red", "ran" if count is not None else "no_count", count
     return "not_red", "", count
@@ -1116,6 +1287,10 @@ def parse_ids(output: str, ids: stacks.Ids) -> ParsedIds:
     """The ids the test stage printed in `output`. The line must be there exactly once: no line is `the test-id line was printed 0 times`, and a
     second one (a test that forged its own, which could not take the real one away) is `printed 2 times`: the same rule as a count of
     mode `one`. A line that cannot be decoded, or that breaks a limit, is a problem too. Pure."""
+    if more := IDS_OVER_RE.search(output):
+        return ParsedIds(None, (), f"more than {more.group(1)} lines begin with FACTORY-TEST-IDS: the stage must print it exactly once")
+    if cut_bytes(output) and not ids.pattern.startswith("^" + IDS_MARK.decode()):   # only a line that begins with the mark is kept from the part that was cut
+        return ParsedIds(None, (), cut_reason(output, "the test-id line cannot be told from it (its pattern does not begin with FACTORY-TEST-IDS)"))
     hits = ids_matches(output, ids)
     if len(hits) != 1:
         return ParsedIds(None, (), f"the test-id line was printed {len(hits)} times: the stage must print it exactly once")   # begins NO_IDS_LINE for 0
@@ -1164,9 +1339,12 @@ def _from(entry: object) -> str:
 
 
 def revisable(frozen: Mapping[str, Mapping], issue: str, revises: Iterable[str]) -> set[str]:
-    """The frozen ids the issue `issue` may change: the ones whose provenance is that issue itself or an issue (or `scaffold`) its `revises` names.
+    """The frozen ids the issue `issue` may change: the ones whose provenance is that issue itself, an issue its `revises` names, or the scaffold.
+    The scaffold's tests (a walking skeleton's placeholders, written before any issue and before any criterion was claimed) hold no issue's criteria,
+    so every issue may change them: the frozen tests are there to stop an implementer weakening what an earlier issue's criteria rest on. What
+    still applies to them is the count rule (the number of tests never drops) and the review, which is shown every edit of a test file.
     Nothing else is allowed: the implementer declares nothing."""
-    allowed = {issue_key(issue), *(issue_key(r) for r in revises)}
+    allowed = {issue_key(issue), "scaffold", *(issue_key(r) for r in revises)}
     return {i for i, entry in frozen.items() if issue_key(_from(entry)) in allowed}
 
 
@@ -1353,6 +1531,7 @@ class FrozenCheck:
         return shown
 
 
+BASE_ORIGIN = "base"   # the provenance of a test the project had before a change run began: an issue whose `revises` names it (`base`) may change it
 UNKNOWN_ORIGIN = "unknown"   # the provenance of a test recorded from HEAD instead of from its commit: no `revises` can name it, so no issue may change it
 
 
@@ -1476,6 +1655,8 @@ def read_run(asked: Sequence[str], printed: ParsedIds, code: int, output: str, s
             soft = i in errored or (first and i in raised)
             status[i] = "unsettled" if soft else "broken"
         elif i in printed.passed:
+            if stack.ids is not None and stack.ids.failed is not None and (why := cut_reason(output, "the runner's own failure lines cannot be checked against the test-id line")):
+                return Read({}, why)   # a failure it printed may be in the part that was cut: the id line cannot be believed alone
             if any(names_id(n, i) for n in named):
                 return Read({}, f"the runner printed a failure for {_plain(i)} that the test-id line calls passed: the line cannot be believed")
             status[i] = "passed"
@@ -1506,9 +1687,13 @@ def stage_problem(code: int, output: str, stack: stacks.Stack) -> str:
         return f"it exited {code}"
     stage = stack.test_stage
     clean = strip_ids(output, stage.ids) if stage.ids is not None else output
+    if stage.refuse and not refusals_on_count_line(stage.refuse, stack.count) and (why := cut_reason(clean, "an outcome the stack refuses cannot be ruled out")):
+        return why
     if refused := refused_lines(clean, stage.refuse):
         return "it printed an outcome the stack refuses: " + refused
     count = count_with(clean, stack.count) if stack.count is not None else 1
+    if count is None and (why := cut_reason(clean, "the tests cannot be counted from its lines")):
+        return why
     if count is None or count == 0:
         return "it printed no test count" if count is None else "zero tests ran"
     return ""

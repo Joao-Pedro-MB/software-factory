@@ -8,19 +8,24 @@ The settings in `config.toml` and how to tune the prompts.
   builds go (`builds_dir`), a toolchain under the home directory (`[sandbox] home_readable`). It is git-ignored, so it
   is never committed or published. `bin/factory` reads it after `config.toml` and before the profile (`--profile`), so
   a profile still wins. The rule: a top-level key of the local file replaces the same key; a table is merged one level
-  deep (each key it names replaces that key of the table, and a nested table it names, such as `[tracker.gitlab]`,
+  deep (each key it names replaces that key of the table, and a nested table it names, such as `[services.postgres]`,
   replaces that nested table whole); a list is replaced and never joined, so a local `home_readable` names every path.
   A file that does not parse stops the command with a message that names it. The file is read only when
-  `load_config` is given no path: a caller that names a configuration file (the tests, a copy made for a purpose)
-  gets exactly that file. The file is the operator's, like `config.toml`; a bench variant still may not set what it
-  could not set before, because a variant is an overlay on the merged configuration and its own list of allowed keys
-  is unchanged. The checks the variant code makes against the builds directory, the sandbox state directory and the
-  holdout store use the merged values, so they guard the real ones. `bin/factory sandbox-check` reads both files.
-
-- **Existing projects.** `[change]` (the delivery branch, what is published, hidden scenarios, the clone) and
-  `[tracker]` (the GitHub, GitLab and Jira hosts, the environment variables that hold their tokens, the bounds on an
-  issue's text) are described in [existing-projects.md](existing-projects.md#settings).
-
+  `load_config` is given no path: a test or a bench trial that names a config file gets exactly that file.
+- **`budget_stop`** (`"first"`, the default, or `"whole"`; anything else is refused at load, before any session). What a run does when what is left of
+  `total_budget_usd` cannot pay all the work a review would send back. A run that spends the whole budget is FAILED and ships nothing, so the review and
+  `implement` price what they start (`nodes.work_estimate`, "A review does not spend the budget it would need to ship" in docs/pipeline.md).
+  - `"first"`: what the money covers is sent back. The review's decisions to send work back or to stop (an amendment of the PRD, the planned issues, the fixes,
+    the one more round at the cap, the filing again of blocked issues, the round that judges claims) ask whether the **first unit** of the work fits with the round and ship
+    after it (`nodes.stop_estimate`: with an amendment, what the round sends back that is built before the amended issue, the repair and one issue filed again; else one planned issue, else one fix; the round and ship are never priced under the $0.10 a session needs to start, `nodes.MIN_LEFT`), not the whole of it. `implement` has a guard
+    of its own before each attempt, armed once a review and an implement session have been paid for, and priced as the review priced the issue (before that the review is estimated at its cap, $4, and a $4 build would stop before its first attempt): when what is left does not cover that attempt, one review round and ship, the open issues are blocked ("Not attempted: what is left of the
+    budget does not cover it."; "Stopped: ... another attempt." for one that had an attempt; `blocked_reason` `budget`), the bound `implement_budget` is recorded and the run goes to the review, which does not file them again; the run ends `partial`, with those issues
+    counted as blocked. An implement session's own budget is also kept below what is left minus the round and ship after it, and an escalated retry that does not fit that room runs on the first model. The arbiter's guards, the choice of how to group the
+    failures of hidden checks, and the holds for a later round still price the whole of what they decide.
+  - `"whole"`: the behaviour of before the setting, the count of the issues an amendment files again included. The review sends back nothing when the whole of the work (every issue, every fix, the repair) does not fit
+    (`review_budget`, `prd_amendment_budget`), and `implement` has no guard of its own. A real build with $3.08 of $4.00 left was refused its amendment this way:
+    the repair and the issues behind it were estimated at $3.19, and the run ended `partial` having spent under half its budget.
+  A change run reads it too. A bench variant may not set it.
 - **Experiment flags.** `[experiments]` in `config.toml` is one closed table of booleans (`factory/experiments.py` holds the list; any
   other key is refused at load, and in a variant), all off. Each only removes something (but `per_issue_holdout`, below), so a flag never widens a permission, and with
   none set a run, its prompts and its tool lists are what they were. A run reads the flags once, at intake, into its state
@@ -109,17 +114,81 @@ The settings in `config.toml` and how to tune the prompts.
   that run), G1 and G3 (no tool, sandbox rule or gate is widened). Tested in `ExperimentConfig`, `ExperimentDefaults`, `NoWebInCode`,
   `SkipResearch`, `SkipPlanReview`, `SkipBoth`, `DenyListShell`, `StopHookScript`, `StopHookTests`, `PerIssueHoldout` and `ExperimentVariants`.
 - **Outages.** `max_infra_retries` (default 4) and `infra_backoff_s` (default 30; the pause doubles, at most 600 s)
-  bound the retries of a transient session failure; see "An outage is not a failed attempt".
+  bound the retries of a transient session failure; see "An outage is not a failed attempt". `infra_wait_s` (default 7200; 0 to 2592000) is how long a
+  dead network (no connection, DNS, a refused connection, or a session with no readable result while the API's host cannot be reached from here) is
+  waited out past those tries; then the run stops for the environment, resumable with `factory resume <slug> --retry` (`bench resume <sweep>` for a
+  sweep). A bench variant may not set it.
+- **Usage limit.** `usage_limit_wait_s` (default 21600, six hours; a whole number of seconds, 0 to 2592000) is how long all the
+  waits for the account's usage limit may take together in one run; 0 stops the run at once when a session hits the limit. A reset
+  time beyond what is left stops the run and names it. `factory resume --retry` starts the bound anew. A bench variant may not set it.
+  See "A usage limit is waited out" in [the pipeline](pipeline.md).
+- **Login wait.** `login_wait` (default true): the stored Claude login lasts 8 hours and the CLI renews it only once it has lapsed, so for the
+  length of a session before each lapse the factory cannot start one. With it on, the run sleeps until the login has lapsed (never longer than
+  the session bound plus five minutes; the wait is the "login" row of the report's waits and takes no retry, step or issue attempt), renews it
+  with one small CLI call (the cheapest model of `[models]` by relative price, no tools, at most $0.05, outside the sandbox, with your own environment; its cost is charged
+  to the run), and goes on. The login is read again before the sleep, between its pieces and after it: one that is good already (renewed by another process or by you) ends the wait and no call is made; processes that wait for the same lapse wake 5 to 60 seconds apart (by process id). The wait before a run starts is made inside the run's lock and the sleep inhibitor, timed and charged like the others. A login that is still short then ends the run as it did, with what was tried; `factory resume --retry` goes on. A
+  `CLAUDE_CODE_OAUTH_TOKEN` or an API key never waits. `false` ends the run at once. A bench variant may not set it.
+- **Brief fidelity.** `fidelity_check` (true), `fidelity_batch` (40 units of the brief per session) and `fidelity_max_units` (300): see "The PRD must still say what the brief said" in [the pipeline](pipeline.md). In a change run the request is the brief; `change_fidelity_min_units` (2) is the fewest statements of a request that are judged (a one-line request costs no session) and `change_fidelity_rounds` (1) the rounds of repair for the request's statements, apart from `change_max_plan_revisions`; both are whole numbers (at least 1 and at least 0), checked before the run starts. Off, the plan review is as it was.
+- **Leftover files.** `leftover_check` (true): files an implement attempt added that nothing refers to are told to the next attempt once and listed for the review and in the report; see "What a session leaves behind is not shipped unseen" in [the pipeline](pipeline.md).
+- **Issue files over the cap.** `issue_cap_retry` (true): more issue files than `max_issues` is retried once while node retries remain, with a message naming the count, the cap and the files over it. `issue_stub_drop` (**true**; the owner decided that files that plan nothing are dropped): an over-cap file that names no PRD criterion and plans nothing (a body under 20 characters, or only `placeholder`/`todo`/`tbd`/`n/a`/`none`) is removed and listed in the report instead of deferred; with it off such a file is deferred and the build partial (a run whose only fault was such a file now ends `complete`, and the report lists the dropped file). Any other over-cap file is deferred whatever the setting. With it on, a file over the cap that the rule does not settle is put to one cheap session (`[models] issue_prune`, `[effort]`, `[node_budget_usd]` and `[timeouts_s]` `issue_prune`) that may drop it as not needed; a file that claims a criterion no kept issue claims is never dropped. See "More issue files than `max_issues`" in [the pipeline](pipeline.md).
+- **Change runs.** `change_max_issues` (4), `change_max_criteria` (15), `change_max_plan_revisions` (4: how often the plan review may send a change PRD back; a build's `max_plan_revisions` is 2 and is not read by a change run) and `change_budget_usd` (10.0) bound `factory change` (see "Change
+  runs" in [usage](usage.md)): a change run uses the smaller of `max_issues` and `change_max_issues`, a PRD of at most `change_max_criteria`
+  criteria, and the budget unless `--budget` names another. They are read again each time the run goes on, so a resume sees the file as
+  it is. The first three are whole numbers of at least 1, the last a number above 0; anything else stops the command at load. A bench variant
+  may not set them. `[gates] after_plan_review` also accepts `pause_if_changes`, for a change run: it stops only when the plan changes
+  behaviour the project already has; a build never stops there. A change run does not get it unless you ask (this setting or `factory change --pause-if-changes`).
+- **Sleep.** `prevent_sleep` (default `true`): while a run works (`factory new`, `resume`, `approve`, `reject`, and every `factory bench`
+  trial, which runs through the same function) the orchestrator holds `systemd-inhibit --what=idle:sleep --mode=block ... cat`; see "The
+  machine does not go to sleep under a run" in [the pipeline](pipeline.md). `false` starts nothing. A bench variant may not set it.
 - **Fallback models.** `[fallback_models]` maps a node name to an ordered list of models the session falls back to
   when its own model is busy or unavailable (passed as `claude --fallback-model a,b`); `default` covers nodes
-  without an entry. `plan_review`, `holdout` and `review` judge other models' work, so they get no fallback unless
+  without an entry. `plan_review`, `amend_judge`, `holdout` and `review` judge other models' work, so they get no fallback unless
   named, even when `default` is set, and a judge's list may not contain the model of the work it judges (`plan_review`
-  judges `prd`; `holdout` and `review` judge `implement`): such a config is refused at load. When a session's result
+  judges `prd`; `amend_judge` judges `amend`; `holdout` and `review` judge `implement`): such a config is refused at load. When a session's result
   shows a model other than the one asked for, the run log says so (`answered by X, asked for Y`).
+- **Model escalation.** `[escalation] implement = ["model-a", "model-b"]` is the model of the 1st, 2nd, ... attempt at one issue, the last one
+  repeating (at most 8 entries); only `implement` can escalate. Absent or empty, every attempt runs on `[models] implement` and the session call is
+  the one it always was. The step is read from the issue's own attempt counter (`state["issue_attempts"]`), so a resumed run, an attempt given
+  back after an outage or an interrupt (the counter goes back, so does the step) and a fix issue the review files (a new issue: it starts at the
+  first entry again) each get the right model. A profile carries the table as `[profiles.<name>.escalation]`, which replaces the top-level one
+  (the loader applies a profile with a plain update of the configuration); `[profiles.cheap-escalate]` is the `cheap` profile with
+  `implement = ["claude-haiku-5-5", "claude-sonnet-5-5"]`, and `[profiles.medium-escalate]` is `medium-cheap` with the same list. Judges: an entry other than `[models] implement` itself may not be the model of
+  `review` or `holdout`, nor one of their `[fallback_models]` (they judge `implement`): refused at load, "a judge is not the model it judges".
+  The node's own model is allowed even where a judge shares it (the `cheap` profile runs everything on one model today). Names: a model may be written as a family alias (`opus`, `sonnet`, `haiku`), a
+  full id, a dated id (`claude-sonnet-5-5-20261001`), a `-latest` id or with `[1m]`; every check below judges the model the name resolves to
+  (`factory/models.py`), so `opus` is the model of `review` when `[models] review` is `claude-opus-5-5`, and `sonnet` as the first entry is the
+  node's own model, not an escalation. The families are the ones `factory/models.py` lists (`haiku`, `sonnet`, `opus`, `fable`); a family listed there with no known relative price is priced as the dearest known one (never cheaper), said once in the log, and a newer family is one entry in that table. A name that is neither a Claude id nor a family alias (`gpt-5`, `opusplan`) is refused at
+  load, before any session. Budget: the guard prices the next session of a node from the dearest session of that node in the run so far, times 1.5,
+  capped at `node_budget_usd`; a recorded session on another model is first scaled by the relative price of the models (haiku 1, sonnet 3,
+  opus 5), so an `implement` session is priced at the model it would run on (other nodes as recorded): a new issue's first attempt at the first entry of `[escalation]` (the node's model without
+  a table). An escalated attempt (a later entry) is priced the same way, at the model it would run on, before it starts: when what is left of `total_budget_usd` does not cover it but does cover
+  the same attempt on the list's first model, it runs on the first model (log line `(not escalated: the budget left ...)`, an `escalation_held` event with `reason` `budget`,
+  `state["escalation_held_budget"]` and an "Escalation held back for the budget" report line); when neither is covered it runs as before and `total_budget_usd`
+  is what stops it. Before the run has paid for a session on the escalated model, the escalated attempt of an issue is priced from that issue's own dearest session (at the escalated model's price, with the margin), not from the run's dearest: one dear first issue does not bar every later retry. A whole planned issue still to build is priced no lower than the dearest `implement` session paid as it was paid, so a retry on a
+  dearer model is not left out of the reserve. An escalated opus session does not make the next haiku issue's first attempt look five times dearer; a model
+  that is not priced keeps the recorded cost as it is. With nothing recorded for the node it is the node's cap, as before, and `total_budget_usd` stays the hard
+  cap on what is really charged. The log line says `(escalated: <model>)` for an attempt
+  on a model other than the node's own, an `attempt_escalated` event records it, and the report says how many attempts ran escalated and on which
+  issues (the run metrics' "Models used" lists the model from the session's own result as ever). Effort is not escalated.
+  An attempt is not escalated for a fix issue whose only ground is hidden checks the arbiter judged wrong (the issue the orchestrator made for failing
+  hidden checks and nothing else, each check's latest ruling being `scenario` and not settled: a correction held by the triage until a fix was tried, or refused):
+  it keeps the model of the first attempt, a stronger one would be paid for work on a build that may be right. An issue with any other ground (a review finding, a check ruled `code` singly or by the shared-cause pass,
+  or never judged) escalates as above. An `escalation_held` event (issue, attempt, model, number of checks) records each such attempt, `state["escalation_held"]`
+  keeps it, and the report adds an "Escalation held back" line. The number of attempts and what blocks an issue are unchanged.
+  The same list escalates the hidden-check arbiter's second ask (the one re-ask of a refused correction, hidden-scenarios.md): it runs on the first model of the list dearer than
+  `[models] holdout_arbiter`, when the budget can pay it (else on the arbiter's own model); the first ask never does. A `reask_escalated` event, `state["escalated_reasks"]` and a report line record it.
+- **An independent reading of the PRD for a correction.** `holdout_support` (true): every correction of a hidden check (a rename of its fixtures included) is stored only when one separate session (`holdout_support`, no tools, shown the PRD and the
+  two whole checks as `A`/`B` in a hash-fixed order, never the build's output or the arbiter's reasons) says the corrected one is the right check; otherwise it is refused and the check stands (a short budget or an outage
+  of the session leaves the check disputed for a later round instead). `[models] holdout_support` (haiku, the cheapest), `[effort]` (low), `[node_budget_usd]` (0.5) and `[timeouts_s]` (300) by that name.
+  At most 12 corrections of one arbiter answer are read (`arbitration.MAX_SUPPORT_BATCH`). false: as before. See "Every correction is read against the PRD" in [hidden scenarios](hidden-scenarios.md).
+- **The arbiter of a disputed hidden scenario.** `holdout_arbiter` is a node like the others: `[models] holdout_arbiter`, `[effort] holdout_arbiter` (shipped as the
+  writer's own: it need not differ from it, and its answer is a model's judgement), `[node_budget_usd]` and `[timeouts_s]` by that name when set. It has no fallback
+  unless `[fallback_models]` names one. At most 5 scenarios are arbitrated in a run (a constant, `disputes.MAX_ARBITRATIONS`); see "A disputed scenario is settled by an arbiter" in [hidden scenarios](hidden-scenarios.md).
 - **Models and effort.** `[models]` holds full model IDs (aliases move when a
   new model ships); `[effort]` sets the reasoning effort per node
   (`low`..`max`), falling back to `effort.default`. A profile can set
-  `model_all` and `effort_all`.
+  `model_all` and `effort_all`. `survey` (a change run's one session that reads the project; model, a `node_budget_usd` of 2.0, and the default
+  timeout unless `timeouts_s.survey` says otherwise) is a node like the others.
 - **`session_isolation`** is what each agent session inherits from your own
   Claude Code setup. `project` (default): only settings inside the build repo
   (`--setting-sources project --strict-mcp-config`), so your personal plugins,
@@ -142,7 +211,15 @@ The settings in `config.toml` and how to tune the prompts.
   i.e. it put the marker in its reply and named the file. So `--setting-sources project` does not stop `AGENTS.md`
   from being read: the CLI loads it through a built-in plugin (`cc-plugin-agents-md`, listed in the report next to
   `factory`). An `AGENTS.md` already in a build repository is therefore an instruction source for sessions. The
-  check stays red until the factory stops that (not done: it is outside this check's scope).
+  check stayed red until the factory stopped that.
+  **Since then (19 Dec 2026, Claude Code 2.1.337, $0.0024): all four probes pass.** A `project` session is started with
+  `--settings '{"enabledPlugins": {"cc-plugin-agents-md@builtin": false}}'` (`llm.ISOLATED_OFF`, merged into any settings the
+  factory already passes), so that built-in plugin is not loaded and an `AGENTS.md` of the build repository is not an
+  instruction source; `inherit` and `bare` sessions are started as before. The check's own sandbox also shows the session
+  `plugin-stack/`, which it loads beside `plugin/` (it used to report a "path not found" plugin error for it).
+  With `[sandbox] egress` set the check adds one probe, that the session ran with the list in force, and names every host
+  the list refused as a note: with `egress = ["api.anthropic.com"]` a real session ran and the one refusal was the CLI's
+  own telemetry host.
   `intake` records `claude --version` in `state["cli_version"]` and `factory resume` warns when it has changed.
 - **Factory plugin** (`use_plugin = true`). `plugin/` is a Claude Code plugin
   named `factory`, loaded with `--plugin-dir` into every session so all runs get
@@ -165,6 +242,14 @@ The settings in `config.toml` and how to tune the prompts.
   `--strict-mcp-config` is always passed so only that file counts. None is
   enabled. To add one, copy `mcp/example.json`, put a server under
   `mcpServers`, and add `research = "mcp/research.json"` under `[mcp]`.
+
+- **Keys that `config.toml` does not set.** Each is read with a default when absent; none is dead.
+  - `setup_timeout_s`: seconds a setup command may run in an export (default 600, `factory/export.py`).
+  - `toolbox_install_timeout_s`: seconds a toolbox install may run (default 1800, `factory/toolbox.py`).
+  - `prompts_dir`, `plugin_dir`: set only by a bench variant (`docs/bench.md`) to replace `prompts/` or `plugin/` for one sweep.
+  - `max_criteria`: not an operator setting; a change run sets it from `change_max_criteria` (`change.limits`) to cap its PRD.
+  - `lessons_log` (`docs/lessons-log.md`): the file `factory lessons record` appends to; set in `config.toml`, described in its comments.
+  - `[services.postgres] cpus` (2.0): the container's `--cpus`, beside `memory` and `data`; set in `config.toml`.
 
 ## Tuning
 

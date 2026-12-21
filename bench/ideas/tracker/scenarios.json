@@ -1,0 +1,946 @@
+{
+ "scenarios": [
+  {
+   "id": "TR-1",
+   "title": "task add prints the new id; numbers count per project from 1",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"One\" --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" && {app} task add WEB --title \"Two\" --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" && {app} project add API --name \"Api\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add API --title \"Three\" --on 2025-03-01 --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "WEB-1\nWEB-2\nAPI-1\n"
+   }
+  },
+  {
+   "id": "TR-2",
+   "title": "show prints every field of a new task, dashes for missing values",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"Login page\" --on 2025-03-01 --priority 2 --due 2025-03-10 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} show WEB-1 --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "id: WEB-1\ntitle: Login page\nstate: todo\nassignee: -\npriority: 2\nestimate: -\ndue: 2025-03-10\ncreated: 2025-03-01\nmoved: -\ndone: -\nblocked: -\ndepends: -\nspent: 0\n"
+   }
+  },
+  {
+   "id": "TR-3",
+   "title": "a project key used twice is refused with exit 4",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} project add WEB --name \"Again\" --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 4,
+    "stdout": "",
+    "stderr_contains": [
+     "error: project WEB exists"
+    ]
+   }
+  },
+  {
+   "id": "TR-4",
+   "title": "a task for a missing project is not found (3) and creates no store",
+   "cmd": "{app} task add NOPE --title \"x\" --on 2025-03-01 --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 3,
+    "stdout": "",
+    "stderr_contains": [
+     "error: no project NOPE"
+    ],
+    "files_absent": [
+     "s"
+    ]
+   }
+  },
+  {
+   "id": "TR-5",
+   "title": "option values not in their form are usage errors",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null; {app} task add WEB --title \"x\" --on 2025-02-30 --store \"$HOLDOUT_TMP/s\"; echo \"a=$?\"; {app} task add WEB --title \"x\" --on 2025-03-01 --priority 5 --store \"$HOLDOUT_TMP/s\"; echo \"b=$?\"; {app} task add WEB --title \"x\" --on 2025-03-01 --assignee Ana --store \"$HOLDOUT_TMP/s\"; echo \"c=$?\"; {app} task add WEB --title \" x\" --on 2025-03-01 --store \"$HOLDOUT_TMP/s\"; echo \"d=$?\"; {app} project add web --name \"w\" --store \"$HOLDOUT_TMP/s\"; echo \"e=$?\"; {app} task add WEB --title \"x\" --on 2025-03-01 --estimate -5 --store \"$HOLDOUT_TMP/s\"; echo \"f=$?\"; {app} list --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "a=2\nb=2\nc=2\nd=2\ne=2\nf=2\n"
+   }
+  },
+  {
+   "id": "TR-6",
+   "title": "malformed command lines are usage errors (exit 2)",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null; {app} frobnicate --store \"$HOLDOUT_TMP/s\"; echo \"a=$?\"; {app} list --colour red --store \"$HOLDOUT_TMP/s\"; echo \"b=$?\"; {app} show --store \"$HOLDOUT_TMP/s\"; echo \"c=$?\"; {app} edit WEB-1 --store \"$HOLDOUT_TMP/s\"; echo \"d=$?\"; {app} list --sort colour --store \"$HOLDOUT_TMP/s\"; echo \"e=$?\"; {app} export --format xml --store \"$HOLDOUT_TMP/s\"; echo \"f=$?\"; {app} list; echo \"g=$?\"; {app} list --where --store \"$HOLDOUT_TMP/s\"; echo \"h=$?\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "a=2\nb=2\nc=2\nd=2\ne=2\nf=2\ng=2\nh=2\n"
+   }
+  },
+  {
+   "id": "TR-7",
+   "title": "reading a store that does not exist prints what an empty store gives and creates nothing",
+   "cmd": "{app} list --store \"$HOLDOUT_TMP/s\" && {app} report progress --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" && {app} export --format csv --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "project\ttasks\ttodo\tdoing\treview\tblocked\tdone\tpercent\tspent\toverdue\nid,project,title,state,assignee,priority,estimate,due,created,done,spent,depends\n",
+    "files_absent": [
+     "s"
+    ]
+   }
+  },
+  {
+   "id": "TR-8",
+   "title": "a file that is not a store is a store error (5) and is left as it is",
+   "cmd": "{app} list --store \"$HOLDOUT_TMP/junk\"; echo \"a=$?\"; {app} project add WEB --name W --store \"$HOLDOUT_TMP/junk\"; echo \"b=$?\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "a=5\nb=5\n",
+    "files": {
+     "junk": "not a tracker store\n"
+    }
+   },
+   "files": {
+    "junk": "not a tracker store\n"
+   }
+  },
+  {
+   "id": "TR-9",
+   "title": "a store that cannot be written is a store error (5)",
+   "cmd": "{app} project add WEB --name W --store \"$HOLDOUT_TMP/nodir/s\"",
+   "expect": {
+    "exit_code": 5,
+    "stdout": "",
+    "stderr_contains": [
+     "error: "
+    ]
+   }
+  },
+  {
+   "id": "TR-10",
+   "title": "a usage error is reported before a store error, a store error before not found",
+   "cmd": "{app} list --colour red --store \"$HOLDOUT_TMP/junk\"; echo \"a=$?\"; {app} show WEB-9 --store \"$HOLDOUT_TMP/junk\"; echo \"b=$?\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "a=2\nb=5\n"
+   },
+   "files": {
+    "junk": "not a tracker store\n"
+   }
+  },
+  {
+   "id": "TR-11",
+   "title": "edit changes the fields given and an empty value removes one",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"Login page\" --on 2025-03-01 --assignee ana --estimate 60 --due 2025-03-10 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} edit WEB-1 --title \"Login screen\" --priority 1 --due \"\" --estimate 90 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} edit WEB-1 --assignee \"\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} show WEB-1 --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "id: WEB-1\ntitle: Login screen\nstate: todo\nassignee: -\npriority: 1\nestimate: 90\ndue: -\ncreated: 2025-03-01\nmoved: -\ndone: -\nblocked: -\ndepends: -\nspent: 0\n"
+   }
+  },
+  {
+   "id": "TR-12",
+   "title": "the assignee of a task in doing cannot be removed",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"A\" --on 2025-03-01 --assignee ana --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 doing --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null; {app} edit WEB-1 --assignee \"\" --store \"$HOLDOUT_TMP/s\"; echo \"rc=$?\"; {app} list --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "rc=4\nWEB-1\tdoing\tana\t3\t-\tA\n",
+    "stderr_contains": [
+     "error: WEB-1 needs an assignee"
+    ]
+   }
+  },
+  {
+   "id": "TR-13",
+   "title": "an unknown task is not found (3), whatever the form of its id",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"A\" --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null; {app} show WEB-9 --store \"$HOLDOUT_TMP/s\"; echo \"a=$?\"; {app} show web-1 --store \"$HOLDOUT_TMP/s\"; echo \"b=$?\"; {app} move WEB-7 doing --on 2025-03-01 --store \"$HOLDOUT_TMP/s\"; echo \"c=$?\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "a=3\nb=3\nc=3\n",
+    "stderr_contains": [
+     "error: no task WEB-9",
+     "error: no task web-1"
+    ]
+   }
+  },
+  {
+   "id": "TR-14",
+   "title": "id order is by project key, then by number as a number",
+   "cmd": "{app} import \"$HOLDOUT_TMP/doc.json\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} list --store \"$HOLDOUT_TMP/s\" && {app} list --sort id:desc --store \"$HOLDOUT_TMP/s\" && {app} show WEB-2 --store \"$HOLDOUT_TMP/s\" | grep depends",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "API-3\ttodo\t-\t3\t-\tThree\nWEB-2\ttodo\t-\t3\t-\tTwo\nWEB-10\ttodo\t-\t3\t-\tTen\nWEB-10\ttodo\t-\t3\t-\tTen\nWEB-2\ttodo\t-\t3\t-\tTwo\nAPI-3\ttodo\t-\t3\t-\tThree\ndepends: API-3 WEB-10\n"
+   },
+   "files": {
+    "doc.json": "{\n \"format\": \"tracker/1\",\n \"projects\": [\n  {\n   \"key\": \"WEB\",\n   \"name\": \"Web\",\n   \"next\": 11\n  },\n  {\n   \"key\": \"API\",\n   \"name\": \"Api\",\n   \"next\": 4\n  }\n ],\n \"tasks\": [\n  {\n   \"id\": \"WEB-10\",\n   \"title\": \"Ten\",\n   \"state\": \"todo\",\n   \"assignee\": null,\n   \"priority\": 3,\n   \"estimate\": null,\n   \"due\": null,\n   \"created\": \"2025-03-01\",\n   \"moved\": null,\n   \"done\": null,\n   \"blocked_from\": null,\n   \"reason\": null,\n   \"depends\": []\n  },\n  {\n   \"id\": \"WEB-2\",\n   \"title\": \"Two\",\n   \"state\": \"todo\",\n   \"assignee\": null,\n   \"priority\": 3,\n   \"estimate\": null,\n   \"due\": null,\n   \"created\": \"2025-03-01\",\n   \"moved\": null,\n   \"done\": null,\n   \"blocked_from\": null,\n   \"reason\": null,\n   \"depends\": [\n    \"WEB-10\",\n    \"API-3\"\n   ]\n  },\n  {\n   \"id\": \"API-3\",\n   \"title\": \"Three\",\n   \"state\": \"todo\",\n   \"assignee\": null,\n   \"priority\": 3,\n   \"estimate\": null,\n   \"due\": null,\n   \"created\": \"2025-03-01\",\n   \"moved\": null,\n   \"done\": null,\n   \"blocked_from\": null,\n   \"reason\": null,\n   \"depends\": []\n  }\n ],\n \"entries\": []\n}"
+   }
+  },
+  {
+   "id": "TR-15",
+   "title": "a task goes todo, doing, review, done; show has the dates",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"A\" --on 2025-03-01 --assignee ana --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 doing --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 review --on 2025-03-04 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 done --on 2025-03-05 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} show WEB-1 --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "id: WEB-1\ntitle: A\nstate: done\nassignee: ana\npriority: 3\nestimate: -\ndue: -\ncreated: 2025-03-01\nmoved: 2025-03-05\ndone: 2025-03-05\nblocked: -\ndepends: -\nspent: 0\n"
+   }
+  },
+  {
+   "id": "TR-16",
+   "title": "moves outside the table are refused, the same state included",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"A\" --on 2025-03-01 --assignee ana --store \"$HOLDOUT_TMP/s\" >/dev/null; {app} move WEB-1 review --on 2025-03-02 --store \"$HOLDOUT_TMP/s\"; echo \"a=$?\"; {app} move WEB-1 todo --on 2025-03-02 --store \"$HOLDOUT_TMP/s\"; echo \"b=$?\"; {app} move WEB-1 done --on 2025-03-02 --store \"$HOLDOUT_TMP/s\"; echo \"c=$?\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "a=4\nb=4\nc=4\n",
+    "stderr_contains": [
+     "error: cannot move WEB-1 from todo to review",
+     "error: cannot move WEB-1 from todo to todo",
+     "error: cannot move WEB-1 from todo to done"
+    ]
+   }
+  },
+  {
+   "id": "TR-17",
+   "title": "done is final",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"A\" --on 2025-03-01 --assignee ana --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 doing --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 review --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 done --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null; {app} move WEB-1 doing --on 2025-03-03 --store \"$HOLDOUT_TMP/s\"; echo \"a=$?\"; {app} move WEB-1 blocked --on 2025-03-03 --reason \"late\" --store \"$HOLDOUT_TMP/s\"; echo \"b=$?\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "a=4\nb=4\n",
+    "stderr_contains": [
+     "error: cannot move WEB-1 from done to doing",
+     "error: cannot move WEB-1 from done to blocked"
+    ]
+   }
+  },
+  {
+   "id": "TR-18",
+   "title": "entering doing needs an assignee",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"A\" --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 doing --on 2025-03-02 --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 4,
+    "stdout": "",
+    "stderr_contains": [
+     "error: WEB-1 needs an assignee"
+    ]
+   }
+  },
+  {
+   "id": "TR-19",
+   "title": "a move dated before the task's last change is refused; the same day is fine",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"A\" --on 2025-03-05 --assignee ana --store \"$HOLDOUT_TMP/s\" >/dev/null; {app} move WEB-1 doing --on 2025-03-04 --store \"$HOLDOUT_TMP/s\"; echo \"a=$?\"; {app} move WEB-1 doing --on 2025-03-05 --store \"$HOLDOUT_TMP/s\"; echo \"b=$?\"; {app} move WEB-1 review --on 2025-03-04 --store \"$HOLDOUT_TMP/s\"; echo \"c=$?\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "a=4\nb=0\nc=4\n",
+    "stderr_contains": [
+     "error: date before the last change of WEB-1"
+    ]
+   }
+  },
+  {
+   "id": "TR-20",
+   "title": "blocked needs --reason, which no other state takes; a state that does not exist is a usage error",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"A\" --on 2025-03-01 --assignee ana --store \"$HOLDOUT_TMP/s\" >/dev/null; {app} move WEB-1 blocked --on 2025-03-02 --store \"$HOLDOUT_TMP/s\"; echo \"a=$?\"; {app} move WEB-1 doing --on 2025-03-02 --reason \"x\" --store \"$HOLDOUT_TMP/s\"; echo \"b=$?\"; {app} move WEB-1 started --on 2025-03-02 --store \"$HOLDOUT_TMP/s\"; echo \"c=$?\"; {app} list --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "a=2\nb=2\nc=2\nWEB-1\ttodo\tana\t3\t-\tA\n"
+   }
+  },
+  {
+   "id": "TR-21",
+   "title": "a blocked task keeps its reason and can only go back to the state it came from",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"A\" --on 2025-03-01 --assignee ana --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 doing --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 blocked --on 2025-03-03 --reason \"waiting for keys\" --store \"$HOLDOUT_TMP/s\" >/dev/null; {app} show WEB-1 --store \"$HOLDOUT_TMP/s\" | grep -e state -e blocked -e moved; {app} move WEB-1 todo --on 2025-03-04 --store \"$HOLDOUT_TMP/s\"; echo \"a=$?\"; {app} move WEB-1 review --on 2025-03-04 --store \"$HOLDOUT_TMP/s\"; echo \"b=$?\"; {app} move WEB-1 doing --on 2025-03-04 --store \"$HOLDOUT_TMP/s\"; echo \"c=$?\"; {app} show WEB-1 --store \"$HOLDOUT_TMP/s\" | grep -e state -e blocked",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "state: blocked\nmoved: 2025-03-03\nblocked: waiting for keys (was doing)\na=4\nb=4\nc=0\nstate: doing\nblocked: -\n",
+    "stderr_contains": [
+     "error: cannot move WEB-1 from blocked to todo"
+    ]
+   }
+  },
+  {
+   "id": "TR-22",
+   "title": "the checks of a move come in order: the table, then the date, then the assignee",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"A\" --on 2025-03-05 --store \"$HOLDOUT_TMP/s\" >/dev/null; {app} move WEB-1 review --on 2025-03-01 --store \"$HOLDOUT_TMP/s\"; {app} move WEB-1 doing --on 2025-03-01 --store \"$HOLDOUT_TMP/s\"; {app} move WEB-1 doing --on 2025-03-06 --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 4,
+    "stdout": "",
+    "stderr_contains": [
+     "error: cannot move WEB-1 from todo to review\nerror: date before the last change of WEB-1\nerror: WEB-1 needs an assignee\n"
+    ]
+   }
+  },
+  {
+   "id": "TR-23",
+   "title": "a task whose assignee was removed while blocked cannot go back to doing until it has one",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"A\" --on 2025-03-01 --assignee ana --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 doing --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 blocked --on 2025-03-02 --reason \"parts\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} edit WEB-1 --assignee \"\" --store \"$HOLDOUT_TMP/s\" >/dev/null; {app} move WEB-1 doing --on 2025-03-03 --store \"$HOLDOUT_TMP/s\"; echo \"a=$?\"; {app} edit WEB-1 --assignee bob --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 doing --on 2025-03-03 --store \"$HOLDOUT_TMP/s\"; echo \"b=$?\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "a=4\nb=0\n",
+    "stderr_contains": [
+     "error: WEB-1 needs an assignee"
+    ]
+   }
+  },
+  {
+   "id": "TR-24",
+   "title": "a task cannot be done while a task it depends on is not",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"A\" --on 2025-03-01 --assignee ana --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"B\" --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"C\" --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} depend WEB-1 WEB-2 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 doing --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 review --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null; {app} move WEB-1 done --on 2025-03-03 --store \"$HOLDOUT_TMP/s\"; echo \"rc=$?\"; {app} list --where state:review --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "rc=4\nWEB-1\treview\tana\t3\t-\tA\n",
+    "stderr_contains": [
+     "error: WEB-1 depends on WEB-2, which is not done"
+    ]
+   }
+  },
+  {
+   "id": "TR-25",
+   "title": "the dependency named is the first not done in id order, and done ones do not count",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"A\" --on 2025-03-01 --assignee ana --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"B\" --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"C\" --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} project add API --name \"Api\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add API --title \"X\" --on 2025-03-01 --assignee bob --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} depend WEB-1 WEB-3 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} depend WEB-1 API-1 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 doing --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 review --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null; {app} move WEB-1 done --on 2025-03-02 --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 4,
+    "stdout": "",
+    "stderr_contains": [
+     "error: WEB-1 depends on API-1, which is not done"
+    ]
+   }
+  },
+  {
+   "id": "TR-26",
+   "title": "done is reached once every dependency is done",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"A\" --on 2025-03-01 --assignee ana --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"B\" --on 2025-03-01 --assignee bob --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} depend WEB-1 WEB-2 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-2 doing --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-2 review --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-2 done --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 doing --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 review --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 done --on 2025-03-03 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} list --where state:done --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "WEB-1\tdone\tana\t3\t-\tA\nWEB-2\tdone\tbob\t3\t-\tB\n"
+   }
+  },
+  {
+   "id": "TR-27",
+   "title": "a dependency on itself, a repeated one and removing one that is not there are refused",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"A\" --on 2025-03-01 --assignee ana --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"B\" --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"C\" --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null; {app} depend WEB-1 WEB-1 --store \"$HOLDOUT_TMP/s\"; echo \"a=$?\"; {app} depend WEB-1 WEB-2 --store \"$HOLDOUT_TMP/s\"; echo \"b=$?\"; {app} depend WEB-1 WEB-2 --store \"$HOLDOUT_TMP/s\"; echo \"c=$?\"; {app} undepend WEB-1 WEB-3 --store \"$HOLDOUT_TMP/s\"; echo \"d=$?\"; {app} undepend WEB-1 WEB-2 --store \"$HOLDOUT_TMP/s\"; echo \"e=$?\"; {app} show WEB-1 --store \"$HOLDOUT_TMP/s\" | grep depends",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "a=4\nb=0\nc=4\nd=4\ne=0\ndepends: -\n",
+    "stderr_contains": [
+     "error: WEB-1 cannot depend on itself",
+     "error: WEB-1 already depends on WEB-2",
+     "error: WEB-1 does not depend on WEB-3"
+    ]
+   }
+  },
+  {
+   "id": "TR-28",
+   "title": "a dependency that closes a loop through other tasks is refused",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"A\" --on 2025-03-01 --assignee ana --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"B\" --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"C\" --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} depend WEB-1 WEB-2 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} depend WEB-2 WEB-3 --store \"$HOLDOUT_TMP/s\" >/dev/null; {app} depend WEB-3 WEB-1 --store \"$HOLDOUT_TMP/s\"; echo \"rc=$?\"; {app} show WEB-3 --store \"$HOLDOUT_TMP/s\" | grep depends",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "rc=4\ndepends: -\n",
+    "stderr_contains": [
+     "error: WEB-3 -> WEB-1 makes a cycle"
+    ]
+   }
+  },
+  {
+   "id": "TR-29",
+   "title": "a done task gets no new dependency; dependencies are listed in id order",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"A\" --on 2025-03-01 --assignee ana --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"B\" --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"C\" --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} project add API --name \"Api\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add API --title \"X\" --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} depend WEB-3 WEB-2 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} depend WEB-3 API-1 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 doing --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 review --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 done --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null; {app} depend WEB-1 WEB-2 --store \"$HOLDOUT_TMP/s\"; echo \"rc=$?\"; {app} show WEB-3 --store \"$HOLDOUT_TMP/s\" | grep depends",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "rc=4\ndepends: API-1 WEB-2\n",
+    "stderr_contains": [
+     "error: WEB-1 is done"
+    ]
+   }
+  },
+  {
+   "id": "TR-30",
+   "title": "depend on a missing task is not found, the first argument checked first",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"A\" --on 2025-03-01 --assignee ana --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"B\" --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"C\" --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null; {app} depend WEB-8 WEB-9 --store \"$HOLDOUT_TMP/s\"; echo \"a=$?\"; {app} depend WEB-1 WEB-9 --store \"$HOLDOUT_TMP/s\"; echo \"b=$?\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "a=3\nb=3\n",
+    "stderr_contains": [
+     "error: no task WEB-8\nerror: no task WEB-9\n"
+    ]
+   }
+  },
+  {
+   "id": "TR-31",
+   "title": "time is logged only on a task in doing or review",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"A\" --on 2025-03-01 --assignee ana --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} log WEB-1 --who ana --start 2025-03-03T09:00 --minutes 30 --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 4,
+    "stdout": "",
+    "stderr_contains": [
+     "error: cannot log time on WEB-1 in state todo"
+    ]
+   }
+  },
+  {
+   "id": "TR-32",
+   "title": "entries that touch do not overlap; one that overlaps names the earliest entry it hits, on any task",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"A\" --on 2025-03-01 --assignee ana --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"B\" --on 2025-03-01 --assignee ana --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 doing --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-2 doing --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} log WEB-1 --who ana --start 2025-03-03T09:00 --minutes 60 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} log WEB-2 --who ana --start 2025-03-03T10:00 --minutes 30 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} log WEB-1 --who bob --start 2025-03-03T09:30 --minutes 60 --store \"$HOLDOUT_TMP/s\" >/dev/null; {app} log WEB-2 --who ana --start 2025-03-03T09:59 --minutes 5 --store \"$HOLDOUT_TMP/s\"; echo \"rc=$?\"; {app} show WEB-1 --store \"$HOLDOUT_TMP/s\" | grep -e spent -e log",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "rc=4\nspent: 120\nlog: 2025-03-03T09:00 ana 60\nlog: 2025-03-03T09:30 bob 60\n",
+    "stderr_contains": [
+     "error: ana already has time from 2025-03-03T09:00 to 2025-03-03T10:00"
+    ]
+   }
+  },
+  {
+   "id": "TR-33",
+   "title": "an entry that runs past midnight overlaps the next day's",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"A\" --on 2025-03-01 --assignee ana --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"B\" --on 2025-03-01 --assignee ana --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 doing --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-2 doing --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} log WEB-1 --who ana --start 2025-03-09T23:30 --minutes 60 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} log WEB-2 --who ana --start 2025-03-10T00:15 --minutes 10 --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 4,
+    "stdout": "",
+    "stderr_contains": [
+     "error: ana already has time from 2025-03-09T23:30 to 2025-03-10T00:30"
+    ]
+   }
+  },
+  {
+   "id": "TR-34",
+   "title": "a logged duration outside 1 to 1440 minutes and a time that does not exist are usage errors",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"A\" --on 2025-03-01 --assignee ana --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"B\" --on 2025-03-01 --assignee ana --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 doing --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-2 doing --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null; {app} log WEB-1 --who ana --start 2025-03-03T09:00 --minutes 0 --store \"$HOLDOUT_TMP/s\"; echo \"a=$?\"; {app} log WEB-1 --who ana --start 2025-03-03T09:00 --minutes 1441 --store \"$HOLDOUT_TMP/s\"; echo \"b=$?\"; {app} log WEB-1 --who ana --start 2025-03-03T24:00 --minutes 5 --store \"$HOLDOUT_TMP/s\"; echo \"c=$?\"; {app} log WEB-1 --who ana --start 2025-03-03T09:00 --minutes 1440 --store \"$HOLDOUT_TMP/s\"; echo \"d=$?\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "a=2\nb=2\nc=2\nd=0\n"
+   }
+  },
+  {
+   "id": "TR-35",
+   "title": "and binds tighter than or, not tighter than and",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"Login page\" --on 2025-03-01 --assignee ana --priority 1 --estimate 120 --due 2025-03-10 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"Signup form\" --on 2025-03-01 --assignee bob --due 2025-03-20 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"Fix footer\" --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"LOGIN audit\" --on 2025-03-03 --assignee ana --estimate 30 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 doing --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} log WEB-1 --who ana --start 2025-03-03T09:00 --minutes 90 --store \"$HOLDOUT_TMP/s\" >/dev/null; echo \"== 1\"; {app} list --where 'assignee:bob or assignee:ana and state:doing' --store \"$HOLDOUT_TMP/s\"; echo \"== 2\"; {app} list --where 'not state:todo and assignee:ana' --store \"$HOLDOUT_TMP/s\"; echo \"== 3\"; {app} list --where '(assignee:bob or assignee:ana) and state:todo' --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "== 1\nWEB-1\tdoing\tana\t1\t2025-03-10\tLogin page\nWEB-2\ttodo\tbob\t3\t2025-03-20\tSignup form\n== 2\nWEB-1\tdoing\tana\t1\t2025-03-10\tLogin page\n== 3\nWEB-2\ttodo\tbob\t3\t2025-03-20\tSignup form\nWEB-4\ttodo\tana\t3\t-\tLOGIN audit\n"
+   }
+  },
+  {
+   "id": "TR-36",
+   "title": "a comparison with a missing value is false, so not of it is true",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"Login page\" --on 2025-03-01 --assignee ana --priority 1 --estimate 120 --due 2025-03-10 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"Signup form\" --on 2025-03-01 --assignee bob --due 2025-03-20 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"Fix footer\" --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"LOGIN audit\" --on 2025-03-03 --assignee ana --estimate 30 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 doing --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} log WEB-1 --who ana --start 2025-03-03T09:00 --minutes 90 --store \"$HOLDOUT_TMP/s\" >/dev/null; echo \"== 1\"; {app} list --where 'due<2025-03-15' --store \"$HOLDOUT_TMP/s\"; echo \"== 2\"; {app} list --where 'not due<2025-03-15' --store \"$HOLDOUT_TMP/s\"; echo \"== 3\"; {app} list --where 'due:none' --store \"$HOLDOUT_TMP/s\"; echo \"== 4\"; {app} list --where 'estimate>=30 and estimate<=100' --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "== 1\nWEB-1\tdoing\tana\t1\t2025-03-10\tLogin page\n== 2\nWEB-2\ttodo\tbob\t3\t2025-03-20\tSignup form\nWEB-3\ttodo\t-\t3\t-\tFix footer\nWEB-4\ttodo\tana\t3\t-\tLOGIN audit\n== 3\nWEB-3\ttodo\t-\t3\t-\tFix footer\nWEB-4\ttodo\tana\t3\t-\tLOGIN audit\n== 4\nWEB-4\ttodo\tana\t3\t-\tLOGIN audit\n"
+   }
+  },
+  {
+   "id": "TR-37",
+   "title": "title matches a part of the title, ignoring the case of letters",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"Login page\" --on 2025-03-01 --assignee ana --priority 1 --estimate 120 --due 2025-03-10 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"Signup form\" --on 2025-03-01 --assignee bob --due 2025-03-20 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"Fix footer\" --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"LOGIN audit\" --on 2025-03-03 --assignee ana --estimate 30 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 doing --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} log WEB-1 --who ana --start 2025-03-03T09:00 --minutes 90 --store \"$HOLDOUT_TMP/s\" >/dev/null; echo \"== 1\"; {app} list --where 'title:login' --store \"$HOLDOUT_TMP/s\"; echo \"== 2\"; {app} list --where 'title:FOOT' --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "== 1\nWEB-1\tdoing\tana\t1\t2025-03-10\tLogin page\nWEB-4\ttodo\tana\t3\t-\tLOGIN audit\n== 2\nWEB-3\ttodo\t-\t3\t-\tFix footer\n"
+   }
+  },
+  {
+   "id": "TR-38",
+   "title": "numbers, dates, spent, none and exact text fields",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"Login page\" --on 2025-03-01 --assignee ana --priority 1 --estimate 120 --due 2025-03-10 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"Signup form\" --on 2025-03-01 --assignee bob --due 2025-03-20 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"Fix footer\" --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"LOGIN audit\" --on 2025-03-03 --assignee ana --estimate 30 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 doing --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} log WEB-1 --who ana --start 2025-03-03T09:00 --minutes 90 --store \"$HOLDOUT_TMP/s\" >/dev/null; echo \"== 1\"; {app} list --where 'spent>0' --store \"$HOLDOUT_TMP/s\"; echo \"== 2\"; {app} list --where 'spent:0 and priority:03' --store \"$HOLDOUT_TMP/s\"; echo \"== 3\"; {app} list --where 'assignee:none or estimate:none' --store \"$HOLDOUT_TMP/s\"; echo \"== 4\"; {app} list --where 'created>=2025-03-02 and not id:WEB-4' --store \"$HOLDOUT_TMP/s\"; echo \"== 5\"; {app} list --where 'project:WEB and done:none and priority<=2' --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "== 1\nWEB-1\tdoing\tana\t1\t2025-03-10\tLogin page\n== 2\nWEB-2\ttodo\tbob\t3\t2025-03-20\tSignup form\nWEB-3\ttodo\t-\t3\t-\tFix footer\nWEB-4\ttodo\tana\t3\t-\tLOGIN audit\n== 3\nWEB-2\ttodo\tbob\t3\t2025-03-20\tSignup form\nWEB-3\ttodo\t-\t3\t-\tFix footer\n== 4\nWEB-3\ttodo\t-\t3\t-\tFix footer\n== 5\nWEB-1\tdoing\tana\t1\t2025-03-10\tLogin page\n"
+   }
+  },
+  {
+   "id": "TR-39",
+   "title": "query errors: unknown field, operator, value, bad term",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"Login page\" --on 2025-03-01 --assignee ana --priority 1 --estimate 120 --due 2025-03-10 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"Signup form\" --on 2025-03-01 --assignee bob --due 2025-03-20 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"Fix footer\" --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"LOGIN audit\" --on 2025-03-03 --assignee ana --estimate 30 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 doing --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} log WEB-1 --who ana --start 2025-03-03T09:00 --minutes 90 --store \"$HOLDOUT_TMP/s\" >/dev/null; {app} list --where 'colour:red' --store \"$HOLDOUT_TMP/s\"; echo \"a=$?\"; {app} list --where 'title<x' --store \"$HOLDOUT_TMP/s\"; echo \"b=$?\"; {app} list --where 'state:started' --store \"$HOLDOUT_TMP/s\"; echo \"c=$?\"; {app} list --where 'due:2025-02-30' --store \"$HOLDOUT_TMP/s\"; echo \"d=$?\"; {app} list --where 'todo' --store \"$HOLDOUT_TMP/s\"; echo \"e=$?\"; {app} list --where 'due:' --store \"$HOLDOUT_TMP/s\"; echo \"f=$?\"; {app} list --where 'estimate<none' --store \"$HOLDOUT_TMP/s\"; echo \"g=$?\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "a=2\nb=2\nc=2\nd=2\ne=2\nf=2\ng=2\n",
+    "stderr_contains": [
+     "error: query: unknown field colour\n",
+     "error: query: operator < not allowed for title\n",
+     "error: query: bad value for state: started\n",
+     "error: query: bad value for due: 2025-02-30\n",
+     "error: query: bad term todo\n",
+     "error: query: bad term due:\n",
+     "error: query: bad value for estimate: none\n"
+    ]
+   }
+  },
+  {
+   "id": "TR-40",
+   "title": "query errors: a word where it cannot come, and a query that ends too early",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"Login page\" --on 2025-03-01 --assignee ana --priority 1 --estimate 120 --due 2025-03-10 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"Signup form\" --on 2025-03-01 --assignee bob --due 2025-03-20 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"Fix footer\" --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"LOGIN audit\" --on 2025-03-03 --assignee ana --estimate 30 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 doing --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} log WEB-1 --who ana --start 2025-03-03T09:00 --minutes 90 --store \"$HOLDOUT_TMP/s\" >/dev/null; {app} list --where 'state:todo frog:1' --store \"$HOLDOUT_TMP/s\"; echo \"a=$?\"; {app} list --where 'state:todo and' --store \"$HOLDOUT_TMP/s\"; echo \"b=$?\"; {app} list --where '(state:todo' --store \"$HOLDOUT_TMP/s\"; echo \"c=$?\"; {app} list --where 'state:todo )' --store \"$HOLDOUT_TMP/s\"; echo \"d=$?\"; {app} list --where 'and state:todo' --store \"$HOLDOUT_TMP/s\"; echo \"e=$?\"; {app} list --where 'state:todo not due:none' --store \"$HOLDOUT_TMP/s\"; echo \"f=$?\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "a=2\nb=2\nc=2\nd=2\ne=2\nf=2\n",
+    "stderr_contains": [
+     "error: query: unexpected frog:1\nerror: query: unexpected end\nerror: query: unexpected end\nerror: query: unexpected )\nerror: query: unexpected and\nerror: query: unexpected not\n"
+    ]
+   }
+  },
+  {
+   "id": "TR-41",
+   "title": "sort puts tasks without a value last in both directions, ties in id order",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"Login page\" --on 2025-03-01 --assignee ana --priority 1 --estimate 120 --due 2025-03-10 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"Signup form\" --on 2025-03-01 --assignee bob --due 2025-03-20 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"Fix footer\" --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"LOGIN audit\" --on 2025-03-03 --assignee ana --estimate 30 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 doing --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} log WEB-1 --who ana --start 2025-03-03T09:00 --minutes 90 --store \"$HOLDOUT_TMP/s\" >/dev/null; echo \"== 1\"; {app} list --sort due --store \"$HOLDOUT_TMP/s\"; echo \"== 2\"; {app} list --sort due:desc --store \"$HOLDOUT_TMP/s\"; echo \"== 3\"; {app} list --sort priority:desc --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "== 1\nWEB-1\tdoing\tana\t1\t2025-03-10\tLogin page\nWEB-2\ttodo\tbob\t3\t2025-03-20\tSignup form\nWEB-3\ttodo\t-\t3\t-\tFix footer\nWEB-4\ttodo\tana\t3\t-\tLOGIN audit\n== 2\nWEB-2\ttodo\tbob\t3\t2025-03-20\tSignup form\nWEB-1\tdoing\tana\t1\t2025-03-10\tLogin page\nWEB-3\ttodo\t-\t3\t-\tFix footer\nWEB-4\ttodo\tana\t3\t-\tLOGIN audit\n== 3\nWEB-2\ttodo\tbob\t3\t2025-03-20\tSignup form\nWEB-3\ttodo\t-\t3\t-\tFix footer\nWEB-4\ttodo\tana\t3\t-\tLOGIN audit\nWEB-1\tdoing\tana\t1\t2025-03-10\tLogin page\n"
+   }
+  },
+  {
+   "id": "TR-42",
+   "title": "sort by state follows the workflow, text in byte order, numbers as numbers",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"Login page\" --on 2025-03-01 --assignee ana --priority 1 --estimate 120 --due 2025-03-10 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"Signup form\" --on 2025-03-01 --assignee bob --due 2025-03-20 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"Fix footer\" --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"LOGIN audit\" --on 2025-03-03 --assignee ana --estimate 30 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 doing --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} log WEB-1 --who ana --start 2025-03-03T09:00 --minutes 90 --store \"$HOLDOUT_TMP/s\" >/dev/null; echo \"== 1\"; {app} list --sort state --store \"$HOLDOUT_TMP/s\"; echo \"== 2\"; {app} list --sort title --store \"$HOLDOUT_TMP/s\"; echo \"== 3\"; {app} list --sort spent:desc --store \"$HOLDOUT_TMP/s\"; echo \"== 4\"; {app} list --sort estimate --where assignee:ana --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "== 1\nWEB-2\ttodo\tbob\t3\t2025-03-20\tSignup form\nWEB-3\ttodo\t-\t3\t-\tFix footer\nWEB-4\ttodo\tana\t3\t-\tLOGIN audit\nWEB-1\tdoing\tana\t1\t2025-03-10\tLogin page\n== 2\nWEB-3\ttodo\t-\t3\t-\tFix footer\nWEB-4\ttodo\tana\t3\t-\tLOGIN audit\nWEB-1\tdoing\tana\t1\t2025-03-10\tLogin page\nWEB-2\ttodo\tbob\t3\t2025-03-20\tSignup form\n== 3\nWEB-1\tdoing\tana\t1\t2025-03-10\tLogin page\nWEB-2\ttodo\tbob\t3\t2025-03-20\tSignup form\nWEB-3\ttodo\t-\t3\t-\tFix footer\nWEB-4\ttodo\tana\t3\t-\tLOGIN audit\n== 4\nWEB-4\ttodo\tana\t3\t-\tLOGIN audit\nWEB-1\tdoing\tana\t1\t2025-03-10\tLogin page\n"
+   }
+  },
+  {
+   "id": "TR-43",
+   "title": "workload per person per day of an ISO week, an entry past midnight split between two weeks",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"A\" --on 2025-03-01 --assignee ana --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"B\" --on 2025-03-01 --assignee bob --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 doing --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-2 doing --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} log WEB-1 --who ana --start 2025-03-03T09:00 --minutes 60 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} log WEB-2 --who bob --start 2025-03-05T14:00 --minutes 45 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} log WEB-1 --who ana --start 2025-03-09T23:30 --minutes 60 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} log WEB-1 --who bob --start 2025-03-02T10:00 --minutes 30 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} report workload --week 2025-W10 --store \"$HOLDOUT_TMP/s\" && {app} report workload --week 2025-W11 --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "person\tMon\tTue\tWed\tThu\tFri\tSat\tSun\ttotal\nana\t60\t0\t0\t0\t0\t0\t30\t90\nbob\t0\t0\t45\t0\t0\t0\t0\t45\nTOTAL\t60\t0\t45\t0\t0\t0\t30\t135\nperson\tMon\tTue\tWed\tThu\tFri\tSat\tSun\ttotal\nana\t30\t0\t0\t0\t0\t0\t0\t30\nTOTAL\t30\t0\t0\t0\t0\t0\t0\t30\n"
+   }
+  },
+  {
+   "id": "TR-44",
+   "title": "workload as JSON",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"A\" --on 2025-03-01 --assignee ana --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"B\" --on 2025-03-01 --assignee bob --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 doing --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-2 doing --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} log WEB-1 --who ana --start 2025-03-03T09:00 --minutes 60 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} log WEB-2 --who bob --start 2025-03-05T14:00 --minutes 45 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} log WEB-1 --who ana --start 2025-03-09T23:30 --minutes 60 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} log WEB-1 --who bob --start 2025-03-02T10:00 --minutes 30 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} report workload --week 2025-W10 --format json --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout_json": {
+     "week": "2025-W10",
+     "days": [
+      "2025-03-03",
+      "2025-03-04",
+      "2025-03-05",
+      "2025-03-06",
+      "2025-03-07",
+      "2025-03-08",
+      "2025-03-09"
+     ],
+     "people": [
+      {
+       "person": "ana",
+       "minutes": [
+        60,
+        0,
+        0,
+        0,
+        0,
+        0,
+        30
+       ],
+       "total": 90
+      },
+      {
+       "person": "bob",
+       "minutes": [
+        0,
+        0,
+        45,
+        0,
+        0,
+        0,
+        0
+       ],
+       "total": 45
+      }
+     ],
+     "totals": [
+      60,
+      0,
+      45,
+      0,
+      0,
+      0,
+      30
+     ],
+     "total": 135
+    }
+   }
+  },
+  {
+   "id": "TR-45",
+   "title": "ISO week 1 of 2025 starts on 2024-12-30; week 53 exists only in a long year",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"A\" --on 2024-12-01 --assignee ana --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 doing --on 2024-12-01 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} log WEB-1 --who ana --start 2024-12-30T10:00 --minutes 30 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} log WEB-1 --who ana --start 2025-01-05T10:00 --minutes 15 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} report workload --week 2025-W01 --store \"$HOLDOUT_TMP/s\" && {app} report workload --week 2020-W53 --store \"$HOLDOUT_TMP/s\"; {app} report workload --week 2025-W53 --store \"$HOLDOUT_TMP/s\"; echo \"rc=$?\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "person\tMon\tTue\tWed\tThu\tFri\tSat\tSun\ttotal\nana\t30\t0\t0\t0\t0\t0\t15\t45\nTOTAL\t30\t0\t0\t0\t0\t0\t15\t45\nperson\tMon\tTue\tWed\tThu\tFri\tSat\tSun\ttotal\nTOTAL\t0\t0\t0\t0\t0\t0\t0\t0\nrc=2\n",
+    "stderr_contains": [
+     "error: bad week"
+    ]
+   }
+  },
+  {
+   "id": "TR-46",
+   "title": "progress per project: counts, percent rounded down, spent, overdue before the date only",
+   "cmd": "{app} project add API --name \"Api\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"A\" --on 2025-03-01 --assignee ana --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"B\" --on 2025-03-01 --due 2025-03-10 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"C\" --on 2025-03-01 --due 2025-03-09 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 doing --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} log WEB-1 --who ana --start 2025-03-03T09:00 --minutes 50 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 review --on 2025-03-03 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 done --on 2025-03-04 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} report progress --on 2025-03-10 --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "project\ttasks\ttodo\tdoing\treview\tblocked\tdone\tpercent\tspent\toverdue\nAPI\t0\t0\t0\t0\t0\t0\t0\t0\t0\nWEB\t3\t2\t0\t0\t0\t1\t33\t50\t1\n"
+   }
+  },
+  {
+   "id": "TR-47",
+   "title": "progress as JSON",
+   "cmd": "{app} import \"$HOLDOUT_TMP/doc.json\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} report progress --on 2025-03-11 --format json --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout_json": {
+     "on": "2025-03-11",
+     "projects": [
+      {
+       "project": "MOB",
+       "tasks": 3,
+       "todo": 1,
+       "doing": 0,
+       "review": 1,
+       "blocked": 1,
+       "done": 0,
+       "percent": 0,
+       "spent": 20,
+       "overdue": 1
+      },
+      {
+       "project": "WEB",
+       "tasks": 3,
+       "todo": 0,
+       "doing": 1,
+       "review": 0,
+       "blocked": 0,
+       "done": 2,
+       "percent": 66,
+       "spent": 65,
+       "overdue": 1
+      }
+     ]
+    }
+   },
+   "files": {
+    "doc.json": "{\"format\": \"tracker/1\", \"projects\": [{\"key\": \"MOB\", \"name\": \"Mobile\", \"next\": 4}, {\"key\": \"WEB\", \"name\": \"Web\", \"next\": 4}], \"tasks\": [{\"id\": \"MOB-1\", \"title\": \"Task MOB-1\", \"state\": \"review\", \"assignee\": \"ana\", \"priority\": 3, \"estimate\": null, \"due\": \"2025-03-01\", \"created\": \"2025-03-01\", \"moved\": \"2025-03-02\", \"done\": null, \"blocked_from\": null, \"reason\": null, \"depends\": []}, {\"id\": \"MOB-2\", \"title\": \"Task MOB-2\", \"state\": \"blocked\", \"assignee\": \"bob\", \"priority\": 3, \"estimate\": null, \"due\": \"2025-03-11\", \"created\": \"2025-03-01\", \"moved\": \"2025-03-02\", \"done\": null, \"blocked_from\": \"doing\", \"reason\": \"parts\", \"depends\": []}, {\"id\": \"MOB-3\", \"title\": \"Task MOB-3\", \"state\": \"todo\", \"assignee\": null, \"priority\": 3, \"estimate\": null, \"due\": \"2025-03-11\", \"created\": \"2025-03-01\", \"moved\": null, \"done\": null, \"blocked_from\": null, \"reason\": null, \"depends\": []}, {\"id\": \"WEB-1\", \"title\": \"Task WEB-1\", \"state\": \"done\", \"assignee\": \"ana\", \"priority\": 3, \"estimate\": null, \"due\": \"2025-03-01\", \"created\": \"2025-03-01\", \"moved\": \"2025-03-05\", \"done\": \"2025-03-05\", \"blocked_from\": null, \"reason\": null, \"depends\": []}, {\"id\": \"WEB-2\", \"title\": \"Task WEB-2\", \"state\": \"done\", \"assignee\": \"ana\", \"priority\": 3, \"estimate\": null, \"due\": null, \"created\": \"2025-03-01\", \"moved\": \"2025-03-05\", \"done\": \"2025-03-05\", \"blocked_from\": null, \"reason\": null, \"depends\": []}, {\"id\": \"WEB-3\", \"title\": \"Task WEB-3\", \"state\": \"doing\", \"assignee\": \"bob\", \"priority\": 3, \"estimate\": null, \"due\": \"2025-03-10\", \"created\": \"2025-03-01\", \"moved\": \"2025-03-02\", \"done\": null, \"blocked_from\": null, \"reason\": null, \"depends\": []}], \"entries\": [{\"task\": \"MOB-1\", \"who\": \"ana\", \"start\": \"2025-03-02T09:00\", \"minutes\": 20}, {\"task\": \"WEB-3\", \"who\": \"bob\", \"start\": \"2025-03-02T09:00\", \"minutes\": 25}, {\"task\": \"WEB-1\", \"who\": \"ana\", \"start\": \"2025-03-03T09:00\", \"minutes\": 40}]}"
+   }
+  },
+  {
+   "id": "TR-48",
+   "title": "CSV export: header, id order, quoting only where needed, line feeds, nothing printed",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"Login, page\" --on 2025-03-01 --assignee ana --estimate 120 --due 2025-03-10 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title 'Say \"hi\"' --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} depend WEB-1 WEB-2 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 doing --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} log WEB-1 --who ana --start 2025-03-03T09:00 --minutes 30 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} export --format csv --out \"$HOLDOUT_TMP/out.csv\" --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "",
+    "files": {
+     "out.csv": "id,project,title,state,assignee,priority,estimate,due,created,done,spent,depends\nWEB-1,WEB,\"Login, page\",doing,ana,3,120,2025-03-10,2025-03-01,,30,WEB-2\nWEB-2,WEB,\"Say \"\"hi\"\"\",todo,,3,,,2025-03-02,,0,\n"
+    }
+   }
+  },
+  {
+   "id": "TR-49",
+   "title": "JSON export of what the commands made, in the pinned orders",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"A\" --on 2025-03-01 --assignee ana --priority 2 --estimate 120 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"B\" --on 2025-03-01 --assignee bob --due 2025-03-20 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 doing --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-2 doing --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} log WEB-2 --who bob --start 2025-03-03T09:00 --minutes 30 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} log WEB-1 --who ana --start 2025-03-03T09:00 --minutes 15 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-2 blocked --on 2025-03-04 --reason \"waiting for keys\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} depend WEB-1 WEB-2 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} export --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout_json": {
+     "format": "tracker/1",
+     "projects": [
+      {
+       "key": "WEB",
+       "name": "Web site",
+       "next": 3
+      }
+     ],
+     "tasks": [
+      {
+       "id": "WEB-1",
+       "title": "A",
+       "state": "doing",
+       "assignee": "ana",
+       "priority": 2,
+       "estimate": 120,
+       "due": null,
+       "created": "2025-03-01",
+       "moved": "2025-03-02",
+       "done": null,
+       "blocked_from": null,
+       "reason": null,
+       "depends": [
+        "WEB-2"
+       ]
+      },
+      {
+       "id": "WEB-2",
+       "title": "B",
+       "state": "blocked",
+       "assignee": "bob",
+       "priority": 3,
+       "estimate": null,
+       "due": "2025-03-20",
+       "created": "2025-03-01",
+       "moved": "2025-03-04",
+       "done": null,
+       "blocked_from": "doing",
+       "reason": "waiting for keys",
+       "depends": []
+      }
+     ],
+     "entries": [
+      {
+       "task": "WEB-1",
+       "who": "ana",
+       "start": "2025-03-03T09:00",
+       "minutes": 15
+      },
+      {
+       "task": "WEB-2",
+       "who": "bob",
+       "start": "2025-03-03T09:00",
+       "minutes": 30
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "TR-50",
+   "title": "import then export gives the same JSON value back",
+   "cmd": "{app} import \"$HOLDOUT_TMP/doc.json\" --store \"$HOLDOUT_TMP/s\" >\"$HOLDOUT_TMP/imported.txt\" && {app} export --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout_json": {
+     "format": "tracker/1",
+     "projects": [
+      {
+       "key": "API",
+       "name": "Api, v2",
+       "next": 2
+      },
+      {
+       "key": "WEB",
+       "name": "Web site",
+       "next": 5
+      }
+     ],
+     "tasks": [
+      {
+       "id": "API-1",
+       "title": "Rate limit",
+       "state": "review",
+       "assignee": "bob",
+       "priority": 3,
+       "estimate": 45,
+       "due": null,
+       "created": "2025-03-01",
+       "moved": "2025-03-04",
+       "done": null,
+       "blocked_from": null,
+       "reason": null,
+       "depends": []
+      },
+      {
+       "id": "WEB-1",
+       "title": "Login",
+       "state": "done",
+       "assignee": "ana",
+       "priority": 1,
+       "estimate": null,
+       "due": "2025-03-06",
+       "created": "2025-03-01",
+       "moved": "2025-03-05",
+       "done": "2025-03-05",
+       "blocked_from": null,
+       "reason": null,
+       "depends": []
+      },
+      {
+       "id": "WEB-3",
+       "title": "Signup \"beta\"",
+       "state": "blocked",
+       "assignee": null,
+       "priority": 3,
+       "estimate": null,
+       "due": null,
+       "created": "2025-03-01",
+       "moved": "2025-03-03",
+       "done": null,
+       "blocked_from": "doing",
+       "reason": "needs design",
+       "depends": [
+        "API-1",
+        "WEB-1"
+       ]
+      },
+      {
+       "id": "WEB-4",
+       "title": "Task WEB-4",
+       "state": "todo",
+       "assignee": null,
+       "priority": 3,
+       "estimate": null,
+       "due": null,
+       "created": "2025-03-04",
+       "moved": null,
+       "done": null,
+       "blocked_from": null,
+       "reason": null,
+       "depends": []
+      }
+     ],
+     "entries": [
+      {
+       "task": "WEB-1",
+       "who": "ana",
+       "start": "2025-03-02T09:00",
+       "minutes": 120
+      },
+      {
+       "task": "API-1",
+       "who": "ana",
+       "start": "2025-03-02T11:00",
+       "minutes": 30
+      },
+      {
+       "task": "API-1",
+       "who": "bob",
+       "start": "2025-03-02T11:00",
+       "minutes": 60
+      }
+     ]
+    },
+    "files": {
+     "imported.txt": "imported projects=2 tasks=4 entries=3\n"
+    }
+   },
+   "files": {
+    "doc.json": "{\n  \"format\": \"tracker/1\",\n  \"projects\": [\n    {\n      \"key\": \"API\",\n      \"name\": \"Api, v2\",\n      \"next\": 2\n    },\n    {\n      \"key\": \"WEB\",\n      \"name\": \"Web site\",\n      \"next\": 5\n    }\n  ],\n  \"tasks\": [\n    {\n      \"id\": \"API-1\",\n      \"title\": \"Rate limit\",\n      \"state\": \"review\",\n      \"assignee\": \"bob\",\n      \"priority\": 3,\n      \"estimate\": 45,\n      \"due\": null,\n      \"created\": \"2025-03-01\",\n      \"moved\": \"2025-03-04\",\n      \"done\": null,\n      \"blocked_from\": null,\n      \"reason\": null,\n      \"depends\": []\n    },\n    {\n      \"id\": \"WEB-1\",\n      \"title\": \"Login\",\n      \"state\": \"done\",\n      \"assignee\": \"ana\",\n      \"priority\": 1,\n      \"estimate\": null,\n      \"due\": \"2025-03-06\",\n      \"created\": \"2025-03-01\",\n      \"moved\": \"2025-03-05\",\n      \"done\": \"2025-03-05\",\n      \"blocked_from\": null,\n      \"reason\": null,\n      \"depends\": []\n    },\n    {\n      \"id\": \"WEB-3\",\n      \"title\": \"Signup \\\"beta\\\"\",\n      \"state\": \"blocked\",\n      \"assignee\": null,\n      \"priority\": 3,\n      \"estimate\": null,\n      \"due\": null,\n      \"created\": \"2025-03-01\",\n      \"moved\": \"2025-03-03\",\n      \"done\": null,\n      \"blocked_from\": \"doing\",\n      \"reason\": \"needs design\",\n      \"depends\": [\n        \"API-1\",\n        \"WEB-1\"\n      ]\n    },\n    {\n      \"id\": \"WEB-4\",\n      \"title\": \"Task WEB-4\",\n      \"state\": \"todo\",\n      \"assignee\": null,\n      \"priority\": 3,\n      \"estimate\": null,\n      \"due\": null,\n      \"created\": \"2025-03-04\",\n      \"moved\": null,\n      \"done\": null,\n      \"blocked_from\": null,\n      \"reason\": null,\n      \"depends\": []\n    }\n  ],\n  \"entries\": [\n    {\n      \"task\": \"WEB-1\",\n      \"who\": \"ana\",\n      \"start\": \"2025-03-02T09:00\",\n      \"minutes\": 120\n    },\n    {\n      \"task\": \"API-1\",\n      \"who\": \"ana\",\n      \"start\": \"2025-03-02T11:00\",\n      \"minutes\": 30\n    },\n    {\n      \"task\": \"API-1\",\n      \"who\": \"bob\",\n      \"start\": \"2025-03-02T11:00\",\n      \"minutes\": 60\n    }\n  ]\n}"
+   }
+  },
+  {
+   "id": "TR-51",
+   "title": "after an import, a new task gets the number next says, and the imported data is used by the commands",
+   "cmd": "{app} import \"$HOLDOUT_TMP/doc.json\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"New\" --on 2025-03-06 --store \"$HOLDOUT_TMP/s\" && {app} move WEB-3 doing --on 2025-03-06 --store \"$HOLDOUT_TMP/s\"; echo \"rc=$?\"; {app} log API-1 --who ana --start 2025-03-02T11:15 --minutes 5 --store \"$HOLDOUT_TMP/s\"; echo \"rc=$?\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "WEB-5\nrc=4\nrc=4\n",
+    "stderr_contains": [
+     "error: WEB-3 needs an assignee",
+     "error: ana already has time from 2025-03-02T11:00 to 2025-03-02T11:30"
+    ]
+   },
+   "files": {
+    "doc.json": "{\"format\": \"tracker/1\", \"projects\": [{\"key\": \"API\", \"name\": \"Api, v2\", \"next\": 2}, {\"key\": \"WEB\", \"name\": \"Web site\", \"next\": 5}], \"tasks\": [{\"id\": \"API-1\", \"title\": \"Rate limit\", \"state\": \"review\", \"assignee\": \"bob\", \"priority\": 3, \"estimate\": 45, \"due\": null, \"created\": \"2025-03-01\", \"moved\": \"2025-03-04\", \"done\": null, \"blocked_from\": null, \"reason\": null, \"depends\": []}, {\"id\": \"WEB-1\", \"title\": \"Login\", \"state\": \"done\", \"assignee\": \"ana\", \"priority\": 1, \"estimate\": null, \"due\": \"2025-03-06\", \"created\": \"2025-03-01\", \"moved\": \"2025-03-05\", \"done\": \"2025-03-05\", \"blocked_from\": null, \"reason\": null, \"depends\": []}, {\"id\": \"WEB-3\", \"title\": \"Signup \\\"beta\\\"\", \"state\": \"blocked\", \"assignee\": null, \"priority\": 3, \"estimate\": null, \"due\": null, \"created\": \"2025-03-01\", \"moved\": \"2025-03-03\", \"done\": null, \"blocked_from\": \"doing\", \"reason\": \"needs design\", \"depends\": [\"API-1\", \"WEB-1\"]}, {\"id\": \"WEB-4\", \"title\": \"Task WEB-4\", \"state\": \"todo\", \"assignee\": null, \"priority\": 3, \"estimate\": null, \"due\": null, \"created\": \"2025-03-04\", \"moved\": null, \"done\": null, \"blocked_from\": null, \"reason\": null, \"depends\": []}], \"entries\": [{\"task\": \"WEB-1\", \"who\": \"ana\", \"start\": \"2025-03-02T09:00\", \"minutes\": 120}, {\"task\": \"API-1\", \"who\": \"ana\", \"start\": \"2025-03-02T11:00\", \"minutes\": 30}, {\"task\": \"API-1\", \"who\": \"bob\", \"start\": \"2025-03-02T11:00\", \"minutes\": 60}]}"
+   }
+  },
+  {
+   "id": "TR-52",
+   "title": "import refuses a store that has a project",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} import \"$HOLDOUT_TMP/doc.json\" --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 4,
+    "stdout": "",
+    "stderr_contains": [
+     "error: store is not empty"
+    ]
+   },
+   "files": {
+    "doc.json": "{\"format\": \"tracker/1\", \"projects\": [{\"key\": \"API\", \"name\": \"Api, v2\", \"next\": 2}, {\"key\": \"WEB\", \"name\": \"Web site\", \"next\": 5}], \"tasks\": [{\"id\": \"API-1\", \"title\": \"Rate limit\", \"state\": \"review\", \"assignee\": \"bob\", \"priority\": 3, \"estimate\": 45, \"due\": null, \"created\": \"2025-03-01\", \"moved\": \"2025-03-04\", \"done\": null, \"blocked_from\": null, \"reason\": null, \"depends\": []}, {\"id\": \"WEB-1\", \"title\": \"Login\", \"state\": \"done\", \"assignee\": \"ana\", \"priority\": 1, \"estimate\": null, \"due\": \"2025-03-06\", \"created\": \"2025-03-01\", \"moved\": \"2025-03-05\", \"done\": \"2025-03-05\", \"blocked_from\": null, \"reason\": null, \"depends\": []}, {\"id\": \"WEB-3\", \"title\": \"Signup \\\"beta\\\"\", \"state\": \"blocked\", \"assignee\": null, \"priority\": 3, \"estimate\": null, \"due\": null, \"created\": \"2025-03-01\", \"moved\": \"2025-03-03\", \"done\": null, \"blocked_from\": \"doing\", \"reason\": \"needs design\", \"depends\": [\"API-1\", \"WEB-1\"]}, {\"id\": \"WEB-4\", \"title\": \"Task WEB-4\", \"state\": \"todo\", \"assignee\": null, \"priority\": 3, \"estimate\": null, \"due\": null, \"created\": \"2025-03-04\", \"moved\": null, \"done\": null, \"blocked_from\": null, \"reason\": null, \"depends\": []}], \"entries\": [{\"task\": \"WEB-1\", \"who\": \"ana\", \"start\": \"2025-03-02T09:00\", \"minutes\": 120}, {\"task\": \"API-1\", \"who\": \"ana\", \"start\": \"2025-03-02T11:00\", \"minutes\": 30}, {\"task\": \"API-1\", \"who\": \"bob\", \"start\": \"2025-03-02T11:00\", \"minutes\": 60}]}"
+   }
+  },
+  {
+   "id": "TR-53",
+   "title": "an import with one bad task stores nothing at all",
+   "cmd": "{app} import \"$HOLDOUT_TMP/doc.json\" --store \"$HOLDOUT_TMP/s\"; echo \"rc=$?\"; {app} list --store \"$HOLDOUT_TMP/s\"; {app} report progress --on 2025-03-01 --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "rc=4\nproject\ttasks\ttodo\tdoing\treview\tblocked\tdone\tpercent\tspent\toverdue\n",
+    "stderr_contains": [
+     "error: import: bad task API-1"
+    ],
+    "files_absent": [
+     "s"
+    ]
+   },
+   "files": {
+    "doc.json": "{\"format\": \"tracker/1\", \"projects\": [{\"key\": \"API\", \"name\": \"Api, v2\", \"next\": 2}, {\"key\": \"WEB\", \"name\": \"Web site\", \"next\": 5}], \"tasks\": [{\"id\": \"API-1\", \"title\": \"Rate limit\", \"state\": \"review\", \"assignee\": null, \"priority\": 3, \"estimate\": 45, \"due\": null, \"created\": \"2025-03-01\", \"moved\": \"2025-03-04\", \"done\": null, \"blocked_from\": null, \"reason\": null, \"depends\": []}, {\"id\": \"WEB-1\", \"title\": \"Login\", \"state\": \"done\", \"assignee\": \"ana\", \"priority\": 1, \"estimate\": null, \"due\": \"2025-03-06\", \"created\": \"2025-03-01\", \"moved\": \"2025-03-05\", \"done\": \"2025-03-05\", \"blocked_from\": null, \"reason\": null, \"depends\": []}, {\"id\": \"WEB-3\", \"title\": \"Signup \\\"beta\\\"\", \"state\": \"blocked\", \"assignee\": null, \"priority\": 3, \"estimate\": null, \"due\": null, \"created\": \"2025-03-01\", \"moved\": \"2025-03-03\", \"done\": null, \"blocked_from\": \"doing\", \"reason\": \"needs design\", \"depends\": [\"API-1\", \"WEB-1\"]}, {\"id\": \"WEB-4\", \"title\": \"Task WEB-4\", \"state\": \"todo\", \"assignee\": null, \"priority\": 3, \"estimate\": null, \"due\": null, \"created\": \"2025-03-04\", \"moved\": null, \"done\": null, \"blocked_from\": null, \"reason\": null, \"depends\": []}], \"entries\": [{\"task\": \"WEB-1\", \"who\": \"ana\", \"start\": \"2025-03-02T09:00\", \"minutes\": 120}, {\"task\": \"API-1\", \"who\": \"ana\", \"start\": \"2025-03-02T11:00\", \"minutes\": 30}, {\"task\": \"API-1\", \"who\": \"bob\", \"start\": \"2025-03-02T11:00\", \"minutes\": 60}]}"
+   }
+  },
+  {
+   "id": "TR-54",
+   "title": "import names the first problem of the file",
+   "cmd": "{app} import \"$HOLDOUT_TMP/fmt.json\" --store \"$HOLDOUT_TMP/fmt.json.s\"; echo \"fmt.json=$?\"; {app} import \"$HOLDOUT_TMP/text.json\" --store \"$HOLDOUT_TMP/text.json.s\"; echo \"text.json=$?\"; {app} import \"$HOLDOUT_TMP/dup.json\" --store \"$HOLDOUT_TMP/dup.json.s\"; echo \"dup.json=$?\"; {app} import \"$HOLDOUT_TMP/cycle.json\" --store \"$HOLDOUT_TMP/cycle.json.s\"; echo \"cycle.json=$?\"; {app} import \"$HOLDOUT_TMP/overlap.json\" --store \"$HOLDOUT_TMP/overlap.json.s\"; echo \"overlap.json=$?\"; {app} import \"$HOLDOUT_TMP/late.json\" --store \"$HOLDOUT_TMP/late.json.s\"; echo \"late.json=$?\"; {app} import \"$HOLDOUT_TMP/number.json\" --store \"$HOLDOUT_TMP/number.json.s\"; echo \"number.json=$?\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "fmt.json=4\ntext.json=4\ndup.json=4\ncycle.json=4\noverlap.json=4\nlate.json=4\nnumber.json=4\n",
+    "stderr_contains": [
+     "error: import: not a tracker export\nerror: import: not a tracker export\nerror: import: duplicate task WEB-4\nerror: import: dependencies make a cycle\nerror: import: bad entry 4\nerror: import: bad entry 2\nerror: import: bad task WEB-5\n"
+    ],
+    "files_absent": [
+     "fmt.json.s",
+     "dup.json.s",
+     "cycle.json.s",
+     "late.json.s"
+    ]
+   },
+   "files": {
+    "fmt.json": "{\"format\": \"tracker/2\", \"projects\": [], \"tasks\": [], \"entries\": []}",
+    "dup.json": "{\"format\": \"tracker/1\", \"projects\": [{\"key\": \"API\", \"name\": \"Api, v2\", \"next\": 2}, {\"key\": \"WEB\", \"name\": \"Web site\", \"next\": 5}], \"tasks\": [{\"id\": \"API-1\", \"title\": \"Rate limit\", \"state\": \"review\", \"assignee\": \"bob\", \"priority\": 3, \"estimate\": 45, \"due\": null, \"created\": \"2025-03-01\", \"moved\": \"2025-03-04\", \"done\": null, \"blocked_from\": null, \"reason\": null, \"depends\": []}, {\"id\": \"WEB-1\", \"title\": \"Login\", \"state\": \"done\", \"assignee\": \"ana\", \"priority\": 1, \"estimate\": null, \"due\": \"2025-03-06\", \"created\": \"2025-03-01\", \"moved\": \"2025-03-05\", \"done\": \"2025-03-05\", \"blocked_from\": null, \"reason\": null, \"depends\": []}, {\"id\": \"WEB-3\", \"title\": \"Signup \\\"beta\\\"\", \"state\": \"blocked\", \"assignee\": null, \"priority\": 3, \"estimate\": null, \"due\": null, \"created\": \"2025-03-01\", \"moved\": \"2025-03-03\", \"done\": null, \"blocked_from\": \"doing\", \"reason\": \"needs design\", \"depends\": [\"API-1\", \"WEB-1\"]}, {\"id\": \"WEB-4\", \"title\": \"Task WEB-4\", \"state\": \"todo\", \"assignee\": null, \"priority\": 3, \"estimate\": null, \"due\": null, \"created\": \"2025-03-04\", \"moved\": null, \"done\": null, \"blocked_from\": null, \"reason\": null, \"depends\": []}, {\"id\": \"WEB-4\", \"title\": \"Task WEB-4\", \"state\": \"todo\", \"assignee\": null, \"priority\": 3, \"estimate\": null, \"due\": null, \"created\": \"2025-03-04\", \"moved\": null, \"done\": null, \"blocked_from\": null, \"reason\": null, \"depends\": []}], \"entries\": [{\"task\": \"WEB-1\", \"who\": \"ana\", \"start\": \"2025-03-02T09:00\", \"minutes\": 120}, {\"task\": \"API-1\", \"who\": \"ana\", \"start\": \"2025-03-02T11:00\", \"minutes\": 30}, {\"task\": \"API-1\", \"who\": \"bob\", \"start\": \"2025-03-02T11:00\", \"minutes\": 60}]}",
+    "cycle.json": "{\"format\": \"tracker/1\", \"projects\": [{\"key\": \"API\", \"name\": \"Api, v2\", \"next\": 2}, {\"key\": \"WEB\", \"name\": \"Web site\", \"next\": 5}], \"tasks\": [{\"id\": \"API-1\", \"title\": \"Rate limit\", \"state\": \"review\", \"assignee\": \"bob\", \"priority\": 3, \"estimate\": 45, \"due\": null, \"created\": \"2025-03-01\", \"moved\": \"2025-03-04\", \"done\": null, \"blocked_from\": null, \"reason\": null, \"depends\": [\"WEB-3\"]}, {\"id\": \"WEB-1\", \"title\": \"Login\", \"state\": \"done\", \"assignee\": \"ana\", \"priority\": 1, \"estimate\": null, \"due\": \"2025-03-06\", \"created\": \"2025-03-01\", \"moved\": \"2025-03-05\", \"done\": \"2025-03-05\", \"blocked_from\": null, \"reason\": null, \"depends\": []}, {\"id\": \"WEB-3\", \"title\": \"Signup \\\"beta\\\"\", \"state\": \"blocked\", \"assignee\": null, \"priority\": 3, \"estimate\": null, \"due\": null, \"created\": \"2025-03-01\", \"moved\": \"2025-03-03\", \"done\": null, \"blocked_from\": \"doing\", \"reason\": \"needs design\", \"depends\": [\"API-1\", \"WEB-1\"]}, {\"id\": \"WEB-4\", \"title\": \"Task WEB-4\", \"state\": \"todo\", \"assignee\": null, \"priority\": 3, \"estimate\": null, \"due\": null, \"created\": \"2025-03-04\", \"moved\": null, \"done\": null, \"blocked_from\": null, \"reason\": null, \"depends\": []}], \"entries\": [{\"task\": \"WEB-1\", \"who\": \"ana\", \"start\": \"2025-03-02T09:00\", \"minutes\": 120}, {\"task\": \"API-1\", \"who\": \"ana\", \"start\": \"2025-03-02T11:00\", \"minutes\": 30}, {\"task\": \"API-1\", \"who\": \"bob\", \"start\": \"2025-03-02T11:00\", \"minutes\": 60}]}",
+    "overlap.json": "{\"format\": \"tracker/1\", \"projects\": [{\"key\": \"API\", \"name\": \"Api, v2\", \"next\": 2}, {\"key\": \"WEB\", \"name\": \"Web site\", \"next\": 5}], \"tasks\": [{\"id\": \"API-1\", \"title\": \"Rate limit\", \"state\": \"review\", \"assignee\": \"bob\", \"priority\": 3, \"estimate\": 45, \"due\": null, \"created\": \"2025-03-01\", \"moved\": \"2025-03-04\", \"done\": null, \"blocked_from\": null, \"reason\": null, \"depends\": []}, {\"id\": \"WEB-1\", \"title\": \"Login\", \"state\": \"done\", \"assignee\": \"ana\", \"priority\": 1, \"estimate\": null, \"due\": \"2025-03-06\", \"created\": \"2025-03-01\", \"moved\": \"2025-03-05\", \"done\": \"2025-03-05\", \"blocked_from\": null, \"reason\": null, \"depends\": []}, {\"id\": \"WEB-3\", \"title\": \"Signup \\\"beta\\\"\", \"state\": \"blocked\", \"assignee\": null, \"priority\": 3, \"estimate\": null, \"due\": null, \"created\": \"2025-03-01\", \"moved\": \"2025-03-03\", \"done\": null, \"blocked_from\": \"doing\", \"reason\": \"needs design\", \"depends\": [\"API-1\", \"WEB-1\"]}, {\"id\": \"WEB-4\", \"title\": \"Task WEB-4\", \"state\": \"todo\", \"assignee\": null, \"priority\": 3, \"estimate\": null, \"due\": null, \"created\": \"2025-03-04\", \"moved\": null, \"done\": null, \"blocked_from\": null, \"reason\": null, \"depends\": []}], \"entries\": [{\"task\": \"WEB-1\", \"who\": \"ana\", \"start\": \"2025-03-02T09:00\", \"minutes\": 120}, {\"task\": \"API-1\", \"who\": \"ana\", \"start\": \"2025-03-02T11:00\", \"minutes\": 30}, {\"task\": \"API-1\", \"who\": \"bob\", \"start\": \"2025-03-02T11:00\", \"minutes\": 60}, {\"task\": \"WEB-4\", \"who\": \"ana\", \"start\": \"2025-03-02T10:59\", \"minutes\": 2}]}",
+    "late.json": "{\"format\": \"tracker/1\", \"projects\": [{\"key\": \"API\", \"name\": \"Api, v2\", \"next\": 2}, {\"key\": \"WEB\", \"name\": \"Web site\", \"next\": 5}], \"tasks\": [{\"id\": \"API-1\", \"title\": \"Rate limit\", \"state\": \"review\", \"assignee\": \"bob\", \"priority\": 3, \"estimate\": 45, \"due\": null, \"created\": \"2025-03-01\", \"moved\": \"2025-03-04\", \"done\": null, \"blocked_from\": null, \"reason\": null, \"depends\": []}, {\"id\": \"WEB-1\", \"title\": \"Login\", \"state\": \"done\", \"assignee\": \"ana\", \"priority\": 1, \"estimate\": null, \"due\": \"2025-03-06\", \"created\": \"2025-03-01\", \"moved\": \"2025-03-05\", \"done\": \"2025-03-05\", \"blocked_from\": null, \"reason\": null, \"depends\": []}, {\"id\": \"WEB-3\", \"title\": \"Signup \\\"beta\\\"\", \"state\": \"blocked\", \"assignee\": null, \"priority\": 3, \"estimate\": null, \"due\": null, \"created\": \"2025-03-01\", \"moved\": \"2025-03-03\", \"done\": null, \"blocked_from\": \"doing\", \"reason\": \"needs design\", \"depends\": [\"API-1\", \"WEB-1\"]}, {\"id\": \"WEB-4\", \"title\": \"Task WEB-4\", \"state\": \"todo\", \"assignee\": null, \"priority\": 3, \"estimate\": null, \"due\": null, \"created\": \"2025-03-04\", \"moved\": null, \"done\": null, \"blocked_from\": null, \"reason\": null, \"depends\": []}], \"entries\": [{\"task\": \"WEB-1\", \"who\": \"ana\", \"start\": \"2025-03-02T09:00\", \"minutes\": 120}, {\"task\": \"API-1\", \"who\": \"ana\", \"start\": \"2025-03-02T11:00\", \"minutes\": 0}, {\"task\": \"API-1\", \"who\": \"bob\", \"start\": \"2025-03-02T11:00\", \"minutes\": 60}]}",
+    "number.json": "{\"format\": \"tracker/1\", \"projects\": [{\"key\": \"API\", \"name\": \"Api, v2\", \"next\": 2}, {\"key\": \"WEB\", \"name\": \"Web site\", \"next\": 5}], \"tasks\": [{\"id\": \"API-1\", \"title\": \"Rate limit\", \"state\": \"review\", \"assignee\": \"bob\", \"priority\": 3, \"estimate\": 45, \"due\": null, \"created\": \"2025-03-01\", \"moved\": \"2025-03-04\", \"done\": null, \"blocked_from\": null, \"reason\": null, \"depends\": []}, {\"id\": \"WEB-1\", \"title\": \"Login\", \"state\": \"done\", \"assignee\": \"ana\", \"priority\": 1, \"estimate\": null, \"due\": \"2025-03-06\", \"created\": \"2025-03-01\", \"moved\": \"2025-03-05\", \"done\": \"2025-03-05\", \"blocked_from\": null, \"reason\": null, \"depends\": []}, {\"id\": \"WEB-3\", \"title\": \"Signup \\\"beta\\\"\", \"state\": \"blocked\", \"assignee\": null, \"priority\": 3, \"estimate\": null, \"due\": null, \"created\": \"2025-03-01\", \"moved\": \"2025-03-03\", \"done\": null, \"blocked_from\": \"doing\", \"reason\": \"needs design\", \"depends\": [\"API-1\", \"WEB-1\"]}, {\"id\": \"WEB-5\", \"title\": \"Task WEB-4\", \"state\": \"todo\", \"assignee\": null, \"priority\": 3, \"estimate\": null, \"due\": null, \"created\": \"2025-03-04\", \"moved\": null, \"done\": null, \"blocked_from\": null, \"reason\": null, \"depends\": []}], \"entries\": [{\"task\": \"WEB-1\", \"who\": \"ana\", \"start\": \"2025-03-02T09:00\", \"minutes\": 120}, {\"task\": \"API-1\", \"who\": \"ana\", \"start\": \"2025-03-02T11:00\", \"minutes\": 30}, {\"task\": \"API-1\", \"who\": \"bob\", \"start\": \"2025-03-02T11:00\", \"minutes\": 60}]}",
+    "text.json": "projects: none\n"
+   }
+  },
+  {
+   "id": "TR-55",
+   "title": "import of a file that cannot be read is a usage error",
+   "cmd": "{app} import \"$HOLDOUT_TMP/missing.json\" --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 2,
+    "stdout": "",
+    "stderr_contains": [
+     "missing.json"
+    ],
+    "files_absent": [
+     "s"
+    ]
+   }
+  },
+  {
+   "id": "TR-56",
+   "title": "undo takes back the last change and says which",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"A\" --on 2025-03-01 --assignee ana --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} move WEB-1 doing --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} undo --store \"$HOLDOUT_TMP/s\" && {app} list --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "undone: move WEB-1 doing\nWEB-1\ttodo\tana\t3\t-\tA\n"
+   }
+  },
+  {
+   "id": "TR-57",
+   "title": "undo restores the number counters: the next task gets the undone task's id",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"A\" --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"B\" --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} undo --store \"$HOLDOUT_TMP/s\" && {app} task add WEB --title \"C\" --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" && {app} list --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "undone: task add WEB\nWEB-2\nWEB-1\ttodo\t-\t3\t-\tA\nWEB-2\ttodo\t-\t3\t-\tC\n"
+   }
+  },
+  {
+   "id": "TR-58",
+   "title": "reads and failed commands are not changes",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"A\" --on 2025-03-01 --assignee ana --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} edit WEB-1 --priority 1 --store \"$HOLDOUT_TMP/s\" >/dev/null; {app} move WEB-1 review --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" 2>/dev/null; {app} list --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} show WEB-1 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} export --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} report progress --on 2025-03-02 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} undo --store \"$HOLDOUT_TMP/s\" && {app} list --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "undone: edit WEB-1\nWEB-1\ttodo\tana\t3\t-\tA\n"
+   }
+  },
+  {
+   "id": "TR-59",
+   "title": "only the last 3 changes can be undone",
+   "cmd": "{app} project add WEB --name \"Web site\" --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"A\" --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"B\" --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} task add WEB --title \"C\" --on 2025-03-01 --store \"$HOLDOUT_TMP/s\" >/dev/null && {app} undo --store \"$HOLDOUT_TMP/s\" && {app} undo --store \"$HOLDOUT_TMP/s\" && {app} undo --store \"$HOLDOUT_TMP/s\"; {app} undo --store \"$HOLDOUT_TMP/s\"; echo \"rc=$?\"; {app} export --format csv --store \"$HOLDOUT_TMP/s\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "undone: task add WEB\nundone: task add WEB\nundone: task add WEB\nrc=4\nid,project,title,state,assignee,priority,estimate,due,created,done,spent,depends\n",
+    "stderr_contains": [
+     "error: nothing to undo"
+    ]
+   }
+  },
+  {
+   "id": "TR-60",
+   "title": "undo with nothing to take back creates no store; undo of an import empties it",
+   "cmd": "{app} undo --store \"$HOLDOUT_TMP/s\"; echo \"rc=$?\"; test -e \"$HOLDOUT_TMP/s\" && echo created; {app} import \"$HOLDOUT_TMP/doc.json\" --store \"$HOLDOUT_TMP/t\" >/dev/null && {app} undo --store \"$HOLDOUT_TMP/t\" | cut -c1-14 && {app} list --store \"$HOLDOUT_TMP/t\"",
+   "expect": {
+    "exit_code": 0,
+    "stdout": "rc=4\nundone: import\n",
+    "stderr_contains": [
+     "error: nothing to undo"
+    ]
+   },
+   "files": {
+    "doc.json": "{\"format\": \"tracker/1\", \"projects\": [{\"key\": \"WEB\", \"name\": \"Web\", \"next\": 11}, {\"key\": \"API\", \"name\": \"Api\", \"next\": 4}], \"tasks\": [{\"id\": \"WEB-10\", \"title\": \"Ten\", \"state\": \"todo\", \"assignee\": null, \"priority\": 3, \"estimate\": null, \"due\": null, \"created\": \"2025-03-01\", \"moved\": null, \"done\": null, \"blocked_from\": null, \"reason\": null, \"depends\": []}, {\"id\": \"WEB-2\", \"title\": \"Two\", \"state\": \"todo\", \"assignee\": null, \"priority\": 3, \"estimate\": null, \"due\": null, \"created\": \"2025-03-01\", \"moved\": null, \"done\": null, \"blocked_from\": null, \"reason\": null, \"depends\": [\"WEB-10\", \"API-3\"]}, {\"id\": \"API-3\", \"title\": \"Three\", \"state\": \"todo\", \"assignee\": null, \"priority\": 3, \"estimate\": null, \"due\": null, \"created\": \"2025-03-01\", \"moved\": null, \"done\": null, \"blocked_from\": null, \"reason\": null, \"depends\": []}], \"entries\": []}"
+   }
+  }
+ ]
+}

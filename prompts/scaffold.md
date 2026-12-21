@@ -6,7 +6,8 @@ test harness — no features yet:$stack_guide
 1. Create the directory layout, package/manifest files, and install dev
    dependencies locally (the checks do not use them: see `setup_cmd` below).
 2. Add ONE real smoke test (e.g. the package imports / the CLI prints help) and
-   make it pass.
+   make it pass. It asserts only what the scaffold itself guarantees (the package imports, the entry point exists),
+   never a behaviour that an issue will define (what `main()` returns, what a command prints, an exit code).
 3. Write `.factory/contract.json`:
    ```json
    {

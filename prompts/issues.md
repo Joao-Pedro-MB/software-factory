@@ -8,7 +8,7 @@ its own — not a horizontal layer like "write the data model".
 Order them so each builds on the previous ones; the first should be the
 thinnest possible end-to-end path. Every PRD acceptance criterion must be
 covered by some issue, and each issue says which: `covers` lists the criterion
-ids (`US-<story>.<n>`, exactly as `docs/PRD.md` numbers them) the issue delivers.
+ids (`US-<story>.<n>`, exactly as `docs/PRD.md` numbers them) the issue delivers, at most $max_covers criteria in `covers` for one issue.
 The orchestrator checks this. A criterion that no issue (other than a deferred
 one) lists, or an id the PRD does not have, fails this step and you are asked
 again. Criteria that `docs/PRD.md` lists under "Out of scope" are not claimed.

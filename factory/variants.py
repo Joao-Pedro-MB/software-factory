@@ -9,8 +9,10 @@ snippet must not be able to weaken a guarantee, or to put the owner's scenarios 
 
     models, effort, fallback_models, node_budget_usd, timeouts_s    tables, merged key by key into the config's own
     max_node_retries, max_infra_retries, infra_backoff_s, max_plan_revisions, max_issues, max_attempts_per_issue,
-    max_implement_runs, max_review_rounds, test_timeout_s           whole numbers
+    max_implement_runs, max_review_rounds, max_prd_amendments, test_timeout_s   whole numbers
     use_plugin                                                      true or false
+    budget_stop                                                     "first" or "whole" (what a budget that cannot pay all the
+                                                                    work after a review does: `config.toml`)
     experiments                                                     a table of the flags `experiments.FLAGS` names (true or
                                                                     false), merged key by key into the config's own
     session_isolation                                               "project" or "bare" (never "inherit": it would load
@@ -19,7 +21,7 @@ snippet must not be able to weaken a guarantee, or to put the owner's scenarios 
                                                                     the factory's own directory or absolute
 
 Everything else is refused, and the sweep does not start: `sandbox` (G1, G3, G5), `holdout_dir`, `use_holdouts`,
-`max_holdout_scenarios`, `holdout_scenario_timeout_s` (G4, and the grading of every variant must be the same),
+`max_holdout_scenarios`, `holdout_batch_criteria`, `max_holdout_total`, `holdout_scenario_timeout_s` (G4, and the grading of every variant must be the same),
 `bench_dir`, `bench_max_spend_usd`, `builds_dir`, `total_budget_usd` (G6: one per-trial budget for the whole sweep, so that
 the spend ceiling is ideas x trials x variants x that budget; a per-node cap in `node_budget_usd` is still clamped to what
 is left of it), `supply_chain`, `mcp`, `gates` (a trial never stops for an operator: the bench forces every gate to `auto`), `retro` (a trial never runs a retro). A key that is not on the list at all is refused as unknown.
@@ -49,14 +51,16 @@ MAX_FILE = 64 * 1024
 MAX_FILES, MAX_BYTES = 2000, 16 << 20
 TABLES = {"models": str, "effort": str, "fallback_models": list, "node_budget_usd": float, "timeouts_s": int}
 COUNTS = ("max_node_retries", "max_infra_retries", "infra_backoff_s", "max_plan_revisions", "max_issues",
-          "max_attempts_per_issue", "max_implement_runs", "max_review_rounds", "test_timeout_s")
+          "max_attempts_per_issue", "max_implement_runs", "max_review_rounds", "max_prd_amendments", "test_timeout_s")
 DIRS = ("prompts_dir", "plugin_dir")
-KEYS = (*TABLES, *COUNTS, "use_plugin", "session_isolation", "experiments", *DIRS)
+KEYS = (*TABLES, *COUNTS, "use_plugin", "budget_stop", "session_isolation", "experiments", *DIRS)
 PROTECTED = {
     "sandbox": "the sandbox is G1, G3 and G5",
     "holdout_dir": "the holdout store is secret from builds (G4)",
     "use_holdouts": "holdouts are part of the factory's own verdict (G4)",
     "max_holdout_scenarios": "holdouts are part of the factory's own verdict (G4)",
+    "holdout_batch_criteria": "holdouts are part of the factory's own verdict (G4)",
+    "max_holdout_total": "holdouts are part of the factory's own verdict (G4)",
     "holdout_scenario_timeout_s": "every variant is graded the same way",
     "bench_dir": "the bench directory is secret and is where the variant itself lives",
     "bench_max_spend_usd": "the limit is the owner's, set by --max-spend or the config",
@@ -70,8 +74,14 @@ PROTECTED = {
     "mcp": "an MCP server is outside the factory's own checks",
     "gates": "a bench trial runs unattended: a gate may not stop it",
     "retro": "a bench trial never runs a retro, and a variant may not turn one on behind the owner's back",
-    "change": "a bench trial builds a new idea; the settings of an existing-project run (what is pushed, where) are the operator's",
-    "tracker": "the trackers and the token variables they name are the operator's: a variant may not point a run at another host",
+    "change_max_issues": "the size of a change run is the owner's choice, and a bench variant builds products, not changes",
+    "change_max_criteria": "the size of a change run is the owner's choice, and a bench variant builds products, not changes",
+    "change_max_plan_revisions": "how often a change plan is sent back is the owner's choice, and a bench variant builds products, not changes",
+    "change_budget_usd": "the budget of a change run is the owner's; a bench trial has the one budget of the sweep (G6)",
+    "prevent_sleep": "whether this machine may sleep under a run is the owner's and the machine's: it is no part of what a variant compares",
+    "infra_wait_s": "how long a dead network is waited out is the owner's choice and the machine's, not something a variant compares (a wait is hours)",
+    "login_wait": "whether a run waits out the lapse of the stored login is about this machine's login, not about what is built",
+    "usage_limit_wait_s": "how long the owner's account is waited for is the owner's choice and the machine's, not something a variant compares (its numbers go to 10000, a wait is hours)",
 }
 
 
@@ -191,6 +201,10 @@ def load(cfg: dict, name: str) -> dict:
         if not isinstance(raw["use_plugin"], bool):
             raise VariantError(f"variant {name}: use_plugin must be true or false")
         overlay["use_plugin"] = raw["use_plugin"]
+    if "budget_stop" in raw:
+        if raw["budget_stop"] not in ("first", "whole"):
+            raise VariantError(f"variant {name}: budget_stop must be \"first\" or \"whole\"")
+        overlay["budget_stop"] = raw["budget_stop"]
     if "session_isolation" in raw:
         if raw["session_isolation"] not in ("project", "bare"):
             raise VariantError(f"variant {name}: session_isolation must be \"project\" or \"bare\"")

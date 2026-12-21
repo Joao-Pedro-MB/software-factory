@@ -9,8 +9,7 @@ The front page is the [README](../README.md). The manual is split by topic into 
 | [pipeline.md](pipeline.md) | The graph node by node, the loop bounds, outages, budgets, why a run can go unattended, issue dependencies, criterion coverage and the traceability table |
 | [sandbox.md](sandbox.md) | The bubblewrap sandbox, exports of git trees, the guarantees G1 to G6 and what they do not close |
 | [hidden-scenarios.md](hidden-scenarios.md) | Hidden acceptance scenarios: who writes them, where they are kept and when they run |
-| [usage.md](usage.md) | Every command, the plan and ship gates, notifications, complete or partial, the plugin skills |
-| [existing-projects.md](existing-projects.md) | `factory change`: implementing a tracker issue (GitHub, GitLab, Jira) in an existing repository, the project's own checks as the gate, the delivery branch and the draft request, tokens and trust, limits |
+| [usage.md](usage.md) | Every command, the plan and ship gates, notifications, complete or partial, the plugin skills and the operator plugin |
 | [reports-and-lessons.md](reports-and-lessons.md) | The factory report, run metrics, the event log, `factory stats`, the retro and lessons |
 | [bench.md](bench.md) | `factory bench run`, variants, resuming a sweep and `factory bench report` |
 | [stacks.md](stacks.md) | Stacks, staged gates, the toolbox, the red check, frozen tests and the mutation check |
@@ -26,7 +25,7 @@ The front page is the [README](../README.md). The manual is split by topic into 
 ## Decisions
 
 - [adr/](adr): architecture decision records. `0001-plain-python-graph-runner-not-langgraph.md` explains why the
-  graph runner is about 100 lines of plain Python and when to revisit that.
+  graph runner is plain Python (about 100 lines when decided, `factory/graph.py` has about 290 now) and when to revisit that.
 
 ## Design records
 
@@ -52,7 +51,6 @@ the manual: when a record and the manual disagree, the manual and the code are r
 | `2026-12-06-review5-services-fixes.md` | Fixes after the fifth review of the services |
 | `2026-12-06-review6-frozen-and-postgres-fixes.md` | Fixes after the sixth review: frozen tests and the stacks' Postgres |
 | `2026-12-06-review6-seams-fixes.md` | Fixes after the sixth review: defaults, seams, the data area, the bench |
-| `2026-12-06-issues-in-existing-projects.md` | `factory change`: a run on a clone of an existing project, from a tracker issue to a draft request |
 
 [superpowers/notes/](superpowers/notes) holds working notes. `2026-12-05-stack-prompts-notes.md` is a hand-off note about
 wiring `prompts/stack/`, the design reviewer and the data skill into the orchestrator. No run reads it.

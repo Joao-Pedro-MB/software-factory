@@ -1,0 +1,8 @@
+# Lint preflight for the factory's own code (a development tool only: the orchestrator stays standard-library Python and
+# nothing here is needed to run it). Run `ruff check factory tests/run_parallel.py`; tests/test_lint.py does the same.
+# Pyflakes (F) finds unused names and undefined names; bugbear (B) is kept for the rules that find real bugs, not style.
+# Line length is not checked (E501 is not selected) and nothing is formatted: the code uses long lines on purpose.
+target-version = "py311"
+
+[lint]
+select = ["F", "B"]

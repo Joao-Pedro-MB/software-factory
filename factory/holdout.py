@@ -9,7 +9,6 @@ import json
 import os
 import re
 import signal
-import stat
 import subprocess
 import resource
 import tempfile
@@ -202,6 +201,7 @@ def shell_problems(data: dict) -> str:
 
 
 CAP = 1_000_000
+PROBE_TEXT = 3000   # characters of stdout, and of stderr, a probe shows
 
 
 def _clip(x: object) -> str:
@@ -231,6 +231,7 @@ class _Capped:
     def __init__(self) -> None:
         self.keep, self.size = [], 0
         self.dec = codecs.getincrementaldecoder("utf-8")("backslashreplace")
+        self.done = False
 
     def __call__(self, chunk: bytes) -> None:
         if self.size < CAP:
@@ -239,6 +240,13 @@ class _Capped:
             self.size += len(t)
 
     def text(self) -> str:
+        """What was kept. The decoder is flushed (a multibyte sequence cut off at the end of the stream is shown as escapes, not lost
+        or left pending); once, so a second call gives the same text."""
+        if not self.done:
+            self.done = True
+            t = self.dec.decode(b"", final=True)[:max(CAP - self.size, 0)]
+            self.keep.append(t)
+            self.size += len(t)
         return "".join(self.keep)
 
 
@@ -253,24 +261,25 @@ def _exec(cmd: str | list[str], stdin: str, cwd: Path, env: dict, timeout: int) 
                             preexec_fn=sb.preexec(_limits) if isinstance(cmd, list) else _limits)
     out, err = _Capped(), _Capped()
     streams = [proc.stdout, proc.stderr]
+    rest: list = []   # copies of the pipes, closed on every path (an interrupt or a failing kill included)
     try:
         try:
             procio.pump(proc, streams, [out, err], data, timeout, grace=0)   # until the command itself has exited
             timed_out = False
         except subprocess.TimeoutExpired:
             timed_out = True
-    finally:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)  # also reaps anything the command left running
-        except ProcessLookupError:
+        finally:
+            try:
+                for f in streams:   # `kill_group` closes the pipes; what is in them stays readable through the copies
+                    rest.append(os.fdopen(os.dup(f.fileno()), "rb", buffering=0) if f is not None else None)
+            finally:
+                procio.kill_group(proc)   # also reaps anything the command left running; quiet when the group is gone, and it does not wait for ever
+        try:   # what is still in the pipes; a daemonised grandchild outside the group could hold them open
+            procio.pump(proc, rest, [out, err], None, procio.EXIT_GRACE)
+        except subprocess.TimeoutExpired:
             pass
-        proc.wait()
-    try:   # what is still in the pipes; a daemonised grandchild outside the group could hold them open
-        procio.pump(proc, streams, [out, err], None, procio.EXIT_GRACE)
-    except subprocess.TimeoutExpired:
-        pass
     finally:
-        for f in streams:
+        for f in rest:
             if f is not None:
                 f.close()
     return proc.returncode, out.text(), err.text(), timed_out
@@ -283,7 +292,7 @@ def _same(a: object, b: object) -> bool:
     if isinstance(a, dict):
         return a.keys() == b.keys() and all(_same(v, b[k]) for k, v in a.items())  # type: ignore[union-attr]
     if isinstance(a, list):
-        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b))  # type: ignore[arg-type]
+        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b, strict=True))  # type: ignore[arg-type]
     return a == b
 
 
@@ -347,10 +356,24 @@ def _why_it_died(code: int, err: str) -> str:
     elif number:
         name = signal.Signals(number).name if number in set(int(x) for x in signal.Signals) else f"signal {number}"
         notes.append(f"ended by signal {number} ({name})" if code < 0 else f"status {code} is what a shell reports for signal {number} ({name}): the program was ended by it, or exited with that status")
+    if memory := sb.memory_note(err):   # the sandbox's memory ceiling, not a signal the program chose: say what to fix
+        notes.insert(0, memory)
     tail = " ".join(err.split())[-200:]
     if tail:
         notes.append(f"stderr ends: {tail!r}")
     return f" ({'; '.join(notes)})" if notes else ""
+
+
+class Why(str):
+    """The reason a scenario failed, and whether it says nothing about the program: `inconclusive` is true for a scenario that timed out, that
+    could not be started, that a service's fault ended, or whose command was not found or not executable (status 126 or 127). Such a failure is
+    not an assertion that ran and was false (`change.discriminate` does not take it as 'failed on the base')."""
+    inconclusive = False
+
+    def __new__(cls, text: str, inconclusive: bool = False):
+        self = super().__new__(cls, text)
+        self.inconclusive = bool(text) and inconclusive
+        return self
 
 
 def _run_one(ws: Path, sc: dict, timeout: int, sandbox: Policy | None = None, path_first: Path | None = None,
@@ -369,14 +392,26 @@ def _run_one(ws: Path, sc: dict, timeout: int, sandbox: Policy | None = None, pa
                 env = sb.env(sandbox, env)
             else:
                 env = _host_env(env, path_first, stack_env)
-            code, out, err, timed_out = _exec(cmd, sc["stdin"], ws, env, timeout)
+            for attempt in range(1, len(sb.WRAPPER_PAUSES) + 2):   # a wrapper that could not start the command is tried again: it never ran (`sb.wrapper_failed`)
+                code, out, err, timed_out = _exec(cmd, sc["stdin"], ws, env, timeout)
+                if not sandbox or timed_out or not sb.wrapper_failed(code, err, out, cmd):
+                    if sandbox and not timed_out:
+                        sb.wrapper_unknown("scenario", code, err, out)
+                    break
+                if not sb.wrapper_try("scenario", attempt, code, err):   # the wrapper's text is in the operator's note and nowhere else
+                    raise sb.EnvironmentFailed(f"the sandbox wrapper could not start a scenario's command ({attempt} tries; exit status {code}): "
+                                               "no scenario result is trusted, nothing is judged")
+                if sandbox:
+                    cmd = sb.retry_argv(cmd, attempt, code, err)   # a scope that cannot be made any more: the next try runs under prlimit, or the run stops
         broken = getattr(before, "settle", None)   # a service's: what the scenario did to its database is its own failure
         if broken is not None and (fault := broken()):
-            return services.fault_in(f"{services.FAULT_MARK}{fault}", "scenario")
+            return Why(services.fault_in(f"{services.FAULT_MARK}{fault}", "scenario"), True)
         if timed_out:
-            return f"timed out after {timeout}s"
+            return Why(f"timed out after {timeout}s", True)
+        if sc.get("probe"):   # an arbiter's probe (`nodes.run_probes`): nothing is expected, what it printed and returned is the answer
+            return Why(f"exit code {code}\n--- stdout ---\n{out[:PROBE_TEXT]}\n--- stderr ---\n{err[:PROBE_TEXT]}")
         why = _check(sc["expect"], code, out, err, tmp)
-        return why + _why_it_died(code, err) if why.startswith("exit_code:") else why
+        return Why(why + _why_it_died(code, err) if why.startswith("exit_code:") else why, code in (126, 127))
 
 
 def run_scenarios(directory: Path, scenarios: list[dict], timeout: int, sandbox: Policy | None = None, path_first: Path | None = None,
@@ -393,11 +428,11 @@ def run_scenarios(directory: Path, scenarios: list[dict], timeout: int, sandbox:
     for sc in scenarios:
         try:
             why = _run_one(directory, sc, timeout, sandbox, path_first, stack_env, before)
-        except RunStopped:
+        except (RunStopped, sb.EnvironmentFailed):   # not a scenario's failure: the run of scenarios has no result (a pass, a failure and an inconclusive one all say something about the build)
             raise
         except Exception as e:  # a scenario that cannot even start is a failure, not a crash
-            why = f"could not run: {type(e).__name__}: {e}"
-        out.append({"id": sc["id"], "title": sc["title"], "ok": not why, "why": why})
+            why = Why(f"could not run: {type(e).__name__}: {e}", True)
+        out.append({"id": sc["id"], "title": sc["title"], "ok": not why, "why": str(why), "inconclusive": bool(getattr(why, "inconclusive", False))})
     return out
 
 
@@ -412,7 +447,7 @@ def store_for(cfg: dict, ws: Path) -> Path:
 
 def save(store: Path, data: dict) -> None:
     store.mkdir(parents=True, exist_ok=True)
-    (store / FILE).write_text(json.dumps(data, indent=2))   # the orchestrator's own store, outside every sandbox
+    safefs.atomic_write(store / FILE, json.dumps(data, indent=2))   # the orchestrator's own store, outside every sandbox; a kill leaves the old store or the new one
 
 
 def load(store: Path | None) -> dict | None:

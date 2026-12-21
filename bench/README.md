@@ -53,6 +53,7 @@ prints the table as CSV; `--out DIR` writes `report.md` and `report.csv`. It onl
     bin/factory bench run --ideas ledger --trials 1 --profile cheap --max-spend 6        # one idea, one trial
     bin/factory bench run --ideas wordcount,ledger,ingest-retry,sessions,inventory --profile cheap --max-spend 30   # one pass
     bin/factory bench run --ideas ledger,ingest-retry --trials 3 --profile cheap --stack python --max-spend 30      # chosen ideas, 3 trials, one stack
+    bin/factory bench run --ideas tracker --trials 1 --profile medium-cheap --max-spend 10                        # the medium-size idea
     bin/factory bench report <sweep>                                                      # what it says (reads only)
 
 (`orders-pg` is in a default pass when `[services.postgres]` is configured, `docker` answers and the pinned image is here: all three shipped stacks list `services = ["postgres"]`; without Docker or the image `bench run` refuses it with the command to run: see Services below.) A **matrix of stacks** is one sweep per stack (`--stack python`, then `--stack go`),
@@ -95,15 +96,19 @@ made before that is not comparable with one made after for those two ideas.
 
 Each row of `results.jsonl` also records, from the trial's own state (an old row lacks them and is still valid): `stack`, `services`,
 `factory_commit` (`+dirty` when tracked files differ from it), `coverage`, `mutation` (the mutation check's score), `partial_reasons` as
-short codes (`holdout_fail`, `holdout_skipped`, `blocked`, `open`, `deferred`, `unclaimed`, `spec_conflict`, `dependency`, `review_cap`,
+short codes (`holdout_fail`, `holdout_skipped`, `blocked`, `open`, `deferred`, `unclaimed`, `spec_conflict`, `dependency`, `review_cap`, `review_budget`,
 `other`: never the sentence), the outcome counts of `red_checks` and `frozen_checks`, `gate_s`, `holdout_s`, `session_s`, `sessions` and
 `denials`. The plain report shows them under "What the builds recorded".
 
 ## The regression ideas
 
-`wordcount` is a smoke test. The other five are data-intensive: each brief pins its subcommands, flags, exit codes and the exact
+`wordcount` is a smoke test. The other five are small and data-intensive: each brief pins its subcommands, flags, exit codes and the exact
 standard output and error formats the scenarios check (and nothing about how to design the program), so the same brief builds in
-Python, Go or Kotlin, and each has 14 to 18 scenarios written from the brief alone.
+Python, Go or Kotlin, and each has 14 to 18 scenarios written from the brief alone. `tracker` is the one medium-size idea, written the
+same way at about three times the size (a brief of about 17,000 characters, 60 scenarios, a reference of about 800 lines), to see whether
+the factory delivers a product of about 8 issues `complete`: build it with the `medium-cheap` profile (`config.toml`: Haiku on every node
+at low effort, $10, at most 8 issues). The cheap profile's 3 issues are too few for it, and a sweep without `--ideas` builds it too,
+under whatever profile is named. What a trial of it costs has not been measured.
 
 | id | default stack | what it tests |
 |---|---|---|
@@ -112,6 +117,7 @@ Python, Go or Kotlin, and each has 14 to 18 scenarios written from the brief alo
 | `ingest-retry` | python | ingestion with retries: transient (exit 75) and permanent failures, exponential backoff, a commit per page, resume after a failure, the first copy of an id wins, malformed lines, a count of retries kept across runs; the source is a script the scenario writes, which logs every call |
 | `sessions` | go | deduplication with a deterministic winner among differing copies, out-of-order and late events, order independence (A then B = B then A = A and B concatenated), the gap boundary (exactly 30 minutes), offsets near midnight, the rejects file, nearest-rank percentiles, 60,000 events in descending order |
 | `inventory` | kotlin | stock levels as of an instant, the order of movements at one instant, negative-stock crossings, transfer matching (unmatched, mismatched, same warehouse), export, 50,000 movements |
+| `tracker` | python | medium size: projects and tasks in one store file, a workflow whose moves have rules (an assignee, every dependency done, dates that do not go back), dependencies with cycles refused through other tasks, time entries that may not overlap (touching ones may) and run past midnight, a query language with precedence and precise errors, sorting with missing values last both ways, a workload report per ISO week (week 1 of 2025 starts in 2024) and a progress report, CSV and JSON export, an import that round-trips and is all or nothing, an undo of the last 3 changes that restores the id counters |
 | `orders-pg` | go, with `services = ["postgres"]` | Postgres: a schema migrated from a previous version with data, a versioned upsert (late corrections, replays), UTC days on a server whose zone is Asia/Kolkata, two imports at the same time on overlapping files (OP-5 and OP-5b: a correct build passes them every time, a build with a lost update fails one or both, which one is the race's to say: they grade a wrong build noisily and a correct one stably), the connection from the environment |
 
 **`{app}`.** A scenario's `cmd` names the program under test as `{app}`, for example
@@ -160,7 +166,7 @@ memory" is in the briefs and not graded.
 **Proving the scenarios.** `bench/reference/<id>/ref.py` is a small reference program (standard library only) written from
 each brief, and `bench/check_reference.py` runs every scenario of an idea against it with the holdout runner itself:
 
-    python3 bench/check_reference.py                   # ledger, sessions, inventory, ingest-retry: every scenario must pass
+    python3 bench/check_reference.py                   # ledger, sessions, inventory, ingest-retry, tracker: every scenario must pass
     python3 bench/check_reference.py --breaks          # and for each seeded break (REF_BREAK=<name>), at least one must fail
     python3 bench/check_reference.py --ideas orders-pg --pg-image IMAGE --breaks
 
@@ -192,10 +198,21 @@ Nothing in this table comes from a run of `bench run`.)
 
 Without `orders-pg` a pass is about 3.8 h and about $5.1. The ceiling `bench run` prints is an upper bound it
 enforces: ideas x the profile's `total_budget_usd` ($4 at the cheap profile, so $24 for 6 ideas, $20 for 5); the figures above are
-estimates of what a pass will actually cost. **A sweep's `partial` outcomes depend on the profile's round cap** (`max_review_rounds`): the cheap profile allows 2
-review rounds (it had 1, and the three real builds of `orders-pg` on go, python and kotlin all ended `partial` with "the review ended at its round cap with a blocker
+estimates of what a pass will actually cost. **A sweep's `partial` outcomes depend on the profile's round cap** (`max_review_rounds`): the cheap profile allows 4
+review rounds (it had 2 until 2026-12-17 and 1 before that, and the three real builds of `orders-pg` on go, python and kotlin all ended `partial` with "the review ended at its round cap with a blocker
 or major finding": with one round a finding can never become an issue that is fixed); sweeps made before this change are not comparable on `partial`, and
 two sweeps are compared with the same profile. Comparing two
 versions needs at least 4 trials per idea per version for the success-rate rule to be able to fire at all (0 of 4 against 4 of 4; 5 or more to see less than
 that): about 40 h and $51 per version pair at 4. In practice: one quick pass (1 trial) on every change, which can only say that a build got worse
 by 0.1 of its scenarios and is not decisive, and 4 or more trials on the ideas the quick pass flags.
+
+## Ticket cases
+
+    bench/changes/<name>/repo/          the starting repository as a plain tree (no .git)
+    bench/changes/<name>/tickets/       the tickets, Markdown files in name order, run as a `factory change --queue`
+    bench/changes/<name>/checkers/*.py  graders: each takes the path of a checkout of the delivered branch and prints a last JSON line {"keep": [p, t], "new": [p, t]}
+    bench/changes/<name>/bench.toml     optional: stack, test_cmd, budget_usd, checker_timeout_s
+
+    bin/factory bench run --changes py-notes,go-kv --trials 1 --max-spend 60
+
+On the starting repository every `keep` must pass and no checker's `new` may pass whole, or the case is refused when it is loaded. See `docs/bench.md`.

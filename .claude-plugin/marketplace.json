@@ -1,6 +1,6 @@
 {
   "name": "software-factory",
-  "description": "Private Claude Code plugin of the software factory: method skills and read-only review subagents",
+  "description": "Private Claude Code plugins of the software factory: method skills and review subagents for its sessions, a stack plugin, and operator skills to drive the factory",
   "owner": {
     "name": "software-factory"
   },
@@ -9,6 +9,16 @@
       "name": "factory",
       "source": "./plugin",
       "description": "Method skills (tdd, diagnose, verify, untrusted-sources) and read-only review subagents (spec-checker, bug-hunter, shortcut-hunter)"
+    },
+    {
+      "name": "factory-stack",
+      "source": "./plugin-stack",
+      "description": "The design-reviewer subagent and the data-intensive skill a build with a stack loads beside the method plugin"
+    },
+    {
+      "name": "factory-ops",
+      "source": "./plugin-ops",
+      "description": "Operator skills for a person or an agent: start a product build, make a change in a repository, read a run, resume and answer gates, measure with the bench"
     }
   ]
 }

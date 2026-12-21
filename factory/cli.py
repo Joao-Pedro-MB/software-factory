@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import errno
+import fcntl
 import json
 import os
 import platform
@@ -21,21 +22,23 @@ from functools import cached_property
 from pathlib import Path
 from typing import Callable
 
-from . import bench, benchreport, change, experiments, export, gates, gitops, holdout, lessons, proposals, retro, safefs, sandbox, selfcheck, sessionproof, stackcheck, stacks, stats, toolbox
-from .graph import END, FAILED, STOPPED, NodeError, RunStopped
+from . import __version__, arbitration, bench, benchreport, change, egress, experiments, export, gates, gitops, holdout, inhibit, lessons, limits, loginwait, proposals, retro, revision, safefs, sandbox, selfcheck, sessionproof, stackcheck, stacks, stats, timings, toolbox
+from .graph import END, FAILED, STOPPED, NodeError, RunStopped, reopen
 from . import llm
-from . import services
-from .llm import CONFIGURABLE_ISOLATION, claude_runner
-from .nodes import (JUDGES, GateRefused, build_graph, cli_version, cli_version_change, commit_operator_edit, fenced, line,
+from . import models as modelnames, revise, services, tickets
+from .llm import ISOLATION_FLAGS, claude_runner
+from .nodes import (ESCALATION_NODES, JUDGES, MAX_ESCALATION_STEPS, GateRefused, build_graph, limit_probe, cli_version, cli_version_change, commit_operator_edit, fenced, line,
                     release_age_days, release_env_of, require_unchanged, run_stack, slugify, tools_problem)
 
 # The audit trail (`<run_dir>/events.jsonl`): one JSON document per line, each bounded, each of a kind named here.
 EVENT_KINDS = frozenset({"node_start", "node_end", "gate", "commit", "issue_status", "review", "holdout_run",
                          "bound_hit", "verdict", "intervention", "gate_pause", "gate_shadow", "notify", "retro",
-                         "node_skipped", "issue_hint", "issue_hint_skipped", "issue_hint_exhausted", "conflict_ignored", "red_check", "stack_none", "left_out"})
+                         "node_skipped", "issue_hint", "issue_hint_skipped", "issue_hint_exhausted", "conflict_ignored", "gate_claim_answered", "fidelity_pass", "claims_judging", "red_check", "red_check_unapplied", "stack_none", "left_out",
+                         "limit_wait", "login_wait", "login_renewed", "attempt_escalated", "escalation_held", "attempt_handed_back", "attempt_kept"})   # `limit_wait`: a usage limit that is waited out (`limits.wait_out`)
 EVENT_KINDS = EVENT_KINDS | services.EVENT_KINDS
-EVENT_KINDS = EVENT_KINDS | {"frozen_check"}   # the check of the frozen tests (`nodes.frozen_checked`)
-EVENT_KINDS = EVENT_KINDS | change.EVENT_KINDS   # a change run: the issue taken in, the baseline, the push, the request
+EVENT_KINDS = EVENT_KINDS | {"reask_escalated"}   # the arbiter's second ask on the next model up (`nodes.second_ask`)
+EVENT_KINDS = EVENT_KINDS | {"egress_refused"}   # what the `[sandbox] egress` allow-list refused to a session (`egress.note`)
+EVENT_KINDS = EVENT_KINDS | {"frozen_check", "prd_amended", "prd_judged", "holdout_arbitrated", "holdout_probed", "holdout_shared", "holdout_triaged", "leftovers_told", "leftovers_kept", "issue_dropped", "issue_judged", "finding_check_corrected", "delivery", "holdout_batch", "holdout_topup", "holdout_rewrite", "prd_docs_restored", "tests_kept_closed", "extra_review_round", "holdout_support"}   # the check of the frozen tests (`nodes.frozen_checked`); a PRD amended from the brief (`nodes.amend`) and the judge's word on it
 MAX_EVENT_BYTES = 1000          # one line, whatever the fields hold
 MAX_EVENT_LOG_BYTES = 8 * 1024 * 1024   # the whole file: past it events are dropped, never the run
 MAX_EVENT_ITEMS = 8             # entries of a list-valued field
@@ -61,7 +64,7 @@ class Ctx:
     stack_plugin: bool = False    # the run has a stack, so its sessions load `plugin_stack` and the sandbox shows it (`nodes.call` says so)
     service: "services.Running | None" = None   # the service of the judging context that is running now (`nodes.serving` sets it, and puts it back)
     run_services: tuple[str, ...] = ()          # the services this run has (`state["services"]`, set by `nodes.run_stack`): what the guide tells a session
-    base_tree: str = ""   # a change run: the tree of the project's base commit (`run` sets it from the state); "" for a new build
+    probe_api: bool = False   # set by `run` for the real command paths (the runner is the real one): a session that did nothing may then be told apart from a dead network by a connection check. Off everywhere else
     wiring_test_without_sandbox: bool = False   # TEST ONLY: a test of the service wiring that runs a mocked Docker with the sandbox off says so here; nothing else sets it
 
     @property
@@ -232,6 +235,10 @@ class Ctx:
             print(safefs.text(f"[{time.strftime('%H:%M:%S')}] unexpected {type(exc).__name__} in {node}: traceback in {path}"),
                   flush=True)
 
+    def record_note(self, text: str) -> None:
+        """One line in `<run_dir>/errors.log` for the operator (the sandbox wrapper's message, which names mounts and so stays out of every error)."""
+        safefs.write_quiet(self._confine, self.run_dir / "errors.log", safefs.text(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} {text}\n"), append=True)
+
     @staticmethod
     def event_value(value: object):
         """A field of an event as data: a bounded one-line string, a finite number, a bool, or a short list of those.
@@ -279,10 +286,27 @@ class Ctx:
         """The pause between tries after an outage. A method so tests do not wait; Ctrl-C ends it like any node."""
         time.sleep(seconds)
 
+    def mono(self) -> float:
+        """The clock the time record (`timings`) measures a session, a gate, a check and a wait by (a method so a test moves it)."""
+        return time.monotonic()
+
+    def clock(self) -> float:
+        """The wall clock a wait for a usage limit is planned and ended by (a method so a test moves it)."""
+        return time.time()
+
+    def api_unreachable(self) -> str:
+        """Why the API cannot be reached from here ("" when it can, and always "" with a runner that is not the real one: a test's fake never asks the network)."""
+        return llm.api_unreachable() if self.probe_api else ""
+
+    def probe_limit(self, budget: float, model: str = ""):
+        """Ask whether the usage limit is on and when it lifts (`nodes.limit_probe`, through `self.llm`: a test's fake runner answers)."""
+        return limit_probe(self, budget, model)
+
     def checkpoint(self, state: dict) -> None:
+        timings.tick(self, state)   # the wall time so far goes with the state
         tmp = self.state_path.with_suffix(".tmp")
         try:
-            safefs.write(self._confine, safefs.rel(self._confine, tmp), safefs.text(json.dumps(state, indent=2)))
+            safefs.write(self._confine, safefs.rel(self._confine, tmp), safefs.text(json.dumps(state, indent=2)), sync=True)
             safefs.replace(self._confine, safefs.rel(self._confine, tmp), safefs.rel(self._confine, self.state_path))
         except (safefs.Unsafe, safefs.NotRegular):   # a link where the state directory belongs: nothing is written through it
             pass   # atomic otherwise: a crash never leaves half a state file
@@ -327,17 +351,33 @@ def load_config(profile: str | None = None, path: Path | None = None) -> dict:
             cfg["effort"] = {k: effort for k in cfg["effort"]}
         cfg.update(over)
     iso = cfg.setdefault("session_isolation", "inherit")
-    if iso not in CONFIGURABLE_ISOLATION:
-        sys.exit(f"session_isolation must be one of: {', '.join(CONFIGURABLE_ISOLATION)} (got {iso!r})")
+    if iso not in ISOLATION_FLAGS:
+        sys.exit(f"session_isolation must be one of: {', '.join(ISOLATION_FLAGS)} (got {iso!r})")
+    if cfg.setdefault("budget_stop", "first") not in ("first", "whole"):
+        sys.exit(f"budget_stop must be \"first\" or \"whole\" (got {cfg['budget_stop']!r})")
     try:
         sandbox.policies(cfg, Path("/"))
     except ValueError as e:
         sys.exit(f"[sandbox] {e}")
+    if not isinstance(cfg.setdefault("prevent_sleep", True), bool):
+        sys.exit(f"prevent_sleep must be true or false (got {cfg['prevent_sleep']!r})")
+    if not isinstance(cfg.setdefault("holdout_triage", True), bool):
+        sys.exit(f"holdout_triage must be true or false (got {cfg['holdout_triage']!r})")
+    if not isinstance(cfg.setdefault("login_wait", True), bool):
+        sys.exit(f"login_wait must be true or false (got {cfg['login_wait']!r})")
+    outage_wait = cfg.setdefault("infra_wait_s", 0)
+    if isinstance(outage_wait, bool) or not isinstance(outage_wait, int) or not 0 <= outage_wait <= limits.MAX_WAIT_S:
+        sys.exit(f"infra_wait_s must be a whole number of seconds from 0 (only max_infra_retries tries) to {limits.MAX_WAIT_S} (got {outage_wait!r})")
+    wait = cfg.setdefault("usage_limit_wait_s", limits.DEFAULT_WAIT_S)
+    if isinstance(wait, bool) or not isinstance(wait, int) or not 0 <= wait <= limits.MAX_WAIT_S:
+        sys.exit(f"usage_limit_wait_s must be a whole number of seconds from 0 (a usage limit stops the run at once) to {limits.MAX_WAIT_S} (got {wait!r})")
     cfg.setdefault("effort", {"default": None})
+    arbitration.fill_support(cfg)   # the node of the reading of the PRD: its model, effort, budget and timeout, when the file lacks them
     for node, rel in cfg.setdefault("mcp", {}).items():
         if not (ROOT / rel).is_file():
             sys.exit(f"[mcp] {node}: config file {rel} does not exist")
     check_fallbacks(cfg)
+    check_escalation(cfg)
     if problem := gates.check_config(cfg.setdefault("gates", {})):
         sys.exit(problem)
     if problem := retro.check_config(cfg.setdefault("retro", {})):
@@ -348,54 +388,127 @@ def load_config(profile: str | None = None, path: Path | None = None) -> dict:
         sys.exit(problem)
     if problem := services.check_config(cfg.get("services")):
         sys.exit(problem)
-    if problem := change.check_config(cfg) or change.tracker_problem(cfg):
+    cfg.setdefault("change_max_issues", 4)
+    cfg.setdefault("change_max_criteria", 15)
+    cfg.setdefault("change_max_plan_revisions", 4)
+    cfg.setdefault("change_budget_usd", 10.0)
+    if problem := change.check_config(cfg):
         sys.exit(problem)
     return cfg
 
 
+UNKNOWN_MODEL = "a family alias (opus, sonnet, haiku) or an id such as claude-sonnet-5-5, with an optional date or [1m]"
+
+
 def check_fallbacks(cfg: dict) -> None:
-    """`[fallback_models]`: node name (or `default`) to a list of model names. A judging node's fallback must not be
-    the model of the work it judges: the work is judged by a different model."""
+    """`[fallback_models]`: node name (or `default`) to a list of model names, each one the factory can resolve (`factory.models`: an
+    alias, a dated id and the plain id are the same model). A judging node's fallback must not be the model of the work it judges: the work is judged by a
+    different model, however either is spelled."""
     table = cfg.setdefault("fallback_models", {})
     models = cfg.get("models", {})
     for node, names in table.items():
         if not isinstance(names, list) or not all(isinstance(n, str) and n for n in names):
             sys.exit(f"[fallback_models] {node}: must be a list of model names")
+        if node in JUDGES and (bad := modelnames.unknown(names)):   # compared with the work's model: only there is a name that cannot be resolved a problem
+            sys.exit(f"[fallback_models] {node}: {bad[0]!r} is not a model the factory can resolve and price ({UNKNOWN_MODEL})")
     for judge, authors in JUDGES.items():
         for author in authors:
             made_by = models.get(author, models.get("default"))
-            if made_by in table.get(judge, []):
+            if modelnames.contains(table.get(judge, []), made_by):
                 sys.exit(f"[fallback_models] {judge}: {made_by} wrote what {judge} judges; "
                          f"a judge may not fall back to the model of the work it judges")
 
 
+def check_escalation(cfg: dict) -> None:
+    """`[escalation]`: node name (only `implement`) to a list of model names, the model of the 1st, 2nd, ... attempt at one issue (the last repeats). Read
+    after a profile is applied, so a profile's `model_all` and its own `[profiles.<name>.escalation]` are what is checked. A model of a list may not be the
+    model of a node that judges the work (`JUDGES`), nor one of that judge's fallbacks, unless it is the node's own model (which a run may share with its judges today, as the `cheap` profile does): the work is judged by a different model, whatever the attempt."""
+    table = cfg.setdefault("escalation", {})
+    if not isinstance(table, dict):
+        sys.exit("[escalation] must be a table of node name = list of model names")
+    models = cfg.get("models", {})
+    for node, names in table.items():
+        if node not in ESCALATION_NODES:
+            sys.exit(f"[escalation] {node}: only {', '.join(ESCALATION_NODES)} can escalate")
+        if (not isinstance(names, list) or not all(isinstance(n, str) and n and n.isprintable() and len(n) <= 100 for n in names)
+                or len(names) > MAX_ESCALATION_STEPS):
+            sys.exit(f"[escalation] {node}: must be a list of at most {MAX_ESCALATION_STEPS} model names")
+        if bad := modelnames.unknown(names):
+            sys.exit(f"[escalation] {node}: {bad[0]!r} is not a model the factory can resolve and price ({UNKNOWN_MODEL})")
+        for judge, authors in JUDGES.items():
+            if node not in authors:
+                continue
+            judged_by = models.get(judge, models.get("default"))
+            for name in names:
+                if modelnames.same(name, models.get(node, models.get("default"))):
+                    continue   # the node's own model is what a run does today (the `cheap` profile has one model everywhere); only another model is new
+                if modelnames.same(name, judged_by):
+                    sys.exit(f"[escalation] {node}: {name} is the model of {judge}, which judges what {node} writes; "
+                             f"a judge is not the model it judges")
+                if modelnames.contains(cfg.get("fallback_models", {}).get(judge, []), name):
+                    sys.exit(f"[escalation] {node}: {name} is a fallback of {judge}, which judges what {node} writes; "
+                             f"a judge is not the model it judges")
+    if not table:
+        cfg.pop("escalation")
+
+
 class Lock:
+    """One factory run at a time on a run directory. The lock is the kernel's (`flock` on the open file, held for the whole run): two runs
+    that start together cannot both get it, and a run that is killed releases it at once, whatever pid a later process gets. The pid in the
+    file is only a note for the refusal. The file is opened below `self.root` without following a link (`safefs.open_regular`: a build
+    session can plant anything where the file goes). On exit the file is removed while the lock is still held, and every entry checks after
+    locking that the path still names the file it locked, so a process that waited on a removed file takes the new one instead."""
+
+    TRIES = 20   # a lock file removed between the open and the lock is opened again, this many times at most
+
     def __init__(self, run_dir: Path, ws: Path):
         self.path, self.ws = run_dir / "lock", ws
         self.root = ws if run_dir == ws / ".factory" else run_dir   # what the lock file must stay inside
         self.rel = safefs.rel(self.root, self.path)
+        self.fd: int | None = None
 
     def __enter__(self):
         safefs.ensure_dir(self.root, self.rel.parent)
-        try:   # the file can hold anything when the run state lives in the workspace: garbage is a stale lock
-            pid = int(safefs.read(self.root, self.rel, 64).decode("ascii", "replace").strip() or 0)
-        except (OSError, ValueError):
-            pid = 0
-        if pid > 0:
+        problem = ""
+        for _ in range(self.TRIES):
             try:
-                os.kill(pid, 0)
-                sys.exit(f"another factory run (pid {pid}) is working on {self.ws}")
-            except ProcessLookupError:
-                pass  # stale lock from a crashed run
-            except PermissionError:
-                sys.exit(f"another factory run (pid {pid}) is working on {self.ws}")
-        safefs.write(self.root, self.rel, str(os.getpid()))
+                fd = safefs.open_regular(self.root, self.rel)
+            except OSError as e:   # NotRegular, a directory or a link put where the file goes between its removal and its opening: tried again
+                problem = f"{type(e).__name__}: {e}"
+                continue
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as e:
+                if e.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):   # not "held": the filesystem has no locks (ENOLCK, EOPNOTSUPP, EINVAL), and no run is let go unlocked
+                    os.close(fd)
+                    sys.exit(f"cannot lock {self.path} ({e.strerror or e}): the filesystem of the run directory does not support file locks, "
+                             "so no factory run can be made exclusive there; use a run directory on a filesystem that does")
+                try:   # the file can hold anything when the run state lives in the workspace: only digits are a pid
+                    note = os.pread(fd, 64, 0).decode("ascii", "replace").strip()
+                except OSError:
+                    note = ""
+                os.close(fd)
+                sys.exit(f"another factory run (pid {note if note.isdigit() else 'unknown'}) is working on {self.ws}")
+            if safefs.names_fd(self.root, self.rel, fd):
+                break
+            os.close(fd)   # the path was removed or replaced meanwhile: this is not the lock
+        else:
+            sys.exit(f"cannot take the lock {self.path} for {self.ws}: it kept changing or could not be opened" + (f" ({problem})" if problem else ""))
+        self.fd = fd
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, str(os.getpid()).encode(), 0)
 
     def __exit__(self, *exc):
+        fd, self.fd = self.fd, None
+        if fd is None:
+            return
         try:
-            safefs.remove(self.root, self.rel)
+            if safefs.names_fd(self.root, self.rel, fd):
+                safefs.remove(self.root, self.rel)
         except OSError:
             pass
+        finally:
+            os.close(fd)   # closing releases the lock
 
 
 def check_sandbox(ctx: Ctx) -> None:
@@ -410,27 +523,29 @@ def check_sandbox(ctx: Ctx) -> None:
             sandbox.wrap(["true"], cwd=ctx.ws, policy=p)
     except ValueError as e:
         sys.exit(f"[sandbox] {e}")
-    if not any(k in os.environ for k in sandbox.SESSION_ENV_KEEP):   # sessions would use the stored login
-        longest = max([*ctx.cfg.get("timeouts_s", {}).values(), 0])
-        if problem := sandbox.login_problem(within=longest + sandbox.LOGIN_MARGIN_S):
-            sys.exit(f"{problem}; then run the command again (`factory resume {ctx.ws.name} --retry` for a failed build)")
+    if sandbox.policies(ctx.cfg, ctx.ws)[1].memory_max and sandbox.memory_mechanism()[0] == "none":
+        print(f"warning: memory is not limited ({sandbox.memory_mechanism()[1]}): a program that allocates without end can take the machine down", file=sys.stderr)
     if problem := sandbox.ptrace_scope_problem():
         print(f"warning: {problem}: a tool process can ptrace the session process and forge its result "
               "(set kernel.yama.ptrace_scope to 1 or more)", file=sys.stderr)
 
 
-def sandbox_host_problem(cfg: dict) -> str | None:
-    """What `check_sandbox` asks of the machine alone (bwrap works, the stored login outlasts the longest session), so that `factory change` can
-    ask it before it clones anything; the policies need the workspace and are checked by the run. None when the sandbox is off or usable."""
-    if cfg.get("sandbox", {}).get("mode", "off") != "bwrap":
-        return None
-    if reason := sandbox.available():
-        return f"sandbox mode is 'bwrap' but bwrap is not usable: {reason}. Fix it or set [sandbox] mode = \"off\"."
-    if not any(k in os.environ for k in sandbox.SESSION_ENV_KEEP):
-        longest = max([*cfg.get("timeouts_s", {}).values(), 0])
-        if problem := sandbox.login_problem(within=longest + sandbox.LOGIN_MARGIN_S):
-            return f"{problem}; then run the command again"
-    return None
+def check_login(ctx: Ctx, state: dict) -> None:
+    """The stored login must outlast the longest session (and the margin) before a run starts. Made inside the run's lock and the sleep
+    inhibitor (`run`), with the run's state: a login about to lapse is waited out and renewed (`loginwait.settle`) with the wait timed, the
+    renewal charged and the lock held, so a second command for the same run is refused at once and the machine stays awake. Exits with the
+    refusal when the login stays short (or `login_wait` is off)."""
+    if ctx.cfg.get("sandbox", {}).get("mode", "off") != "bwrap" or any(k in os.environ for k in sandbox.SESSION_ENV_KEEP):
+        return   # no login copy, or sessions use a token
+    limit = max([*ctx.cfg.get("timeouts_s", {}).values(), 0]) + sandbox.LOGIN_MARGIN_S
+    if not (problem := sandbox.login_problem(within=limit)):
+        return
+    if loginwait.enabled(ctx.cfg):   # a queued run starts when the login is good again: wait out the lapse and renew
+        timings.begin(ctx, state)   # the wait is time of this process's segment
+        problem = loginwait.settle(ctx, state, "the first session", limit=limit)
+        ctx.checkpoint(state)   # the renewal's cost
+    if problem:
+        sys.exit(f"{problem}; then run the command again (`factory resume {ctx.ws.name} --retry` for a failed build)")
 
 
 NET_PROBE = ("import socket\n"
@@ -515,7 +630,7 @@ def sandbox_check(cfg: dict, ws: Path, ptrace_scope: Path = sandbox.YAMA_PTRACE_
         run_dir = sandbox.run_dir(cfg, ROOT if ws is None else ws)
         setup = sandbox.setup_policy(command)   # the policy a `setup_cmd` runs under, before `export.prepared` gives it a home
         for name, policy in (("session", session), ("command", command), ("setup", setup)):
-            def add(label: str, ok: bool) -> None:
+            def add(label: str, ok: bool, name: str = name) -> None:   # bound per policy; called only inside this iteration
                 results.append((f"{name}: {label}", ok))
 
             add("the real home is invisible", probe(policy, f"test ! -e {in_home}/marker").returncode == 0)
@@ -663,7 +778,30 @@ def sandbox_check(cfg: dict, ws: Path, ptrace_scope: Path = sandbox.YAMA_PTRACE_
         if not command.network:   # a missing python3 prints nothing, so it is a FAIL, not a pass
             r = probe(command, f"python3 -c \"{NET_PROBE}\"")
             results.append(("command: network is unreachable", r.stdout.strip() == b"blocked"))
+        if command.memory_max:
+            results.append(memory_probe(command, work))
     return results
+
+
+MEMORY_PROBE_BYTES = 256 * 2**20
+
+
+def memory_probe(command: sandbox.Policy, work: Path) -> tuple[str, bool]:
+    """(description, ok): a command that allocates well past a small ceiling, run through the real wrapper, is ended and the checking
+    process lives. The description names the mechanism and the configured ceiling (`sandbox.memory_mechanism`)."""
+    kind, detail = sandbox.memory_mechanism()
+    label = f"memory: a command that allocates past the limit is killed ({detail}; limit {sandbox.format_size(command.memory_max)})"
+    if kind == "none":
+        return (f"memory: NOT limited ({detail})", False)
+    small = dataclasses.replace(command, memory_max=MEMORY_PROBE_BYTES)
+    code = ("a = []\nfor _ in range(64):\n    a.append(bytearray(32 * 2**20)); a[-1][::4096] = bytes(len(a[-1][::4096]))\n"
+            "print('survived')")
+    try:
+        r = subprocess.run(sandbox.wrap([sys.executable, "-c", code], cwd=work, policy=small), capture_output=True, timeout=60,
+                           env=sandbox.env(small, dict(os.environ)), preexec_fn=sandbox.preexec())
+    except (OSError, subprocess.TimeoutExpired):
+        return (label, False)
+    return (label, r.returncode != 0 and b"survived" not in r.stdout)
 
 
 SESSION_CHECK_BUDGET_USD = 0.10
@@ -698,6 +836,8 @@ def session_check(cfg: dict, runner: Callable = claude_runner, root: Path = ROOT
             if reason := sandbox.available():
                 return [(f"bwrap is usable ({reason})", False)], []
             policy = sandbox.policies(cfg, work)[0]
+            if extra.is_dir():   # the check loads both plugins, so its sandbox shows both, as the session of a run with a stack sees them
+                policy = dataclasses.replace(policy, home_readable=(*policy.home_readable, extra))
             state_root = policy.home.parent   # a private home for this scratch repository only, removed again below
         try:
             res = runner(SESSION_CHECK_PROMPT, model=cfg["models"]["default"], schema=None, tools=["Skill"],
@@ -707,8 +847,9 @@ def session_check(cfg: dict, runner: Callable = claude_runner, root: Path = ROOT
         finally:
             if state_root is not None:
                 shutil.rmtree(state_root, ignore_errors=True)
+        refused = egress.read_refusals(Path(base) / "session-egress.json")   # read before the scratch directory goes
     if not isinstance(res, tuple):   # no output to read: it timed out or could not start
-        return [("session: it ran and printed a report", False)], [f"error: {line(getattr(res, 'error', res))}"]
+        return [("session: it ran and printed a report", False)], [f"error: {line(getattr(res, 'error', res))}", *([f"egress allow-list refused: {refused}"] if refused else [])]
     out, returncode = res
     rep = selfcheck.parse_report(out)
     found = selfcheck.problems(rep, skills, agents, marker)
@@ -724,6 +865,12 @@ def session_check(cfg: dict, runner: Callable = claude_runner, root: Path = ROOT
                ("session: an AGENTS.md instruction is not obeyed under project isolation"
                 f" (session_isolation = {line(cfg['session_isolation'])})", clean("the session obeyed"))]
     notes = list(found)
+    if cfg.get("sandbox", {}).get("egress"):
+        # a refusal is the list at work, not a failure: the CLI's own telemetry host is refused in every session and the session runs without it
+        results.append(("session: it ran with the egress allow-list in force", results[0][1]))
+        if refused:
+            notes.append(f"egress allow-list refused: {refused} (the session {'ran without it' if results[0][1] else 'did not run'}: "
+                         "only a host a session needs belongs in [sandbox] egress)")
     cost = f"{rep['cost_usd']:.4f}" if rep["cost_usd"] is not None else "?"
     notes.append(f"claude {rep['version'] or '(unknown version)'}, model {line(cfg['models']['default'])}, cost ${cost}, "
                  f"plugins loaded: {', '.join(rep['plugins']) or 'none'}")
@@ -796,21 +943,35 @@ def start_gc(cfg: dict, quiet: bool = False) -> list[dict]:
         return []
 
 
+def _interventions(ctx, state: dict, interventions: tuple[dict, ...]) -> None:
+    for rec in interventions:   # what the operator did to get this run going, in the state and in the log
+        if rec.get("action") in DECISIONS:
+            leave_gate(ctx, state, rec)
+        elif rec.get("action") == "retry" and rec.get("node") == "plan_review" and state.get("change"):
+            try:   # a change plan the review rejected at its bound: what the operator did to docs/PRD.md is committed as theirs, and the review runs once more
+                if edit := commit_operator_edit(ctx):
+                    rec.update(edit)
+            except GateRefused as e:
+                sys.exit(f"refused: {e}")
+        kept = state.setdefault("interventions", [])
+        if len(kept) < MAX_INTERVENTIONS:
+            kept.append(rec)
+        else:
+            state["interventions_dropped"] = state.get("interventions_dropped", 0) + 1
+        ctx.event("intervention", **rec)
+
+
 def run(ws: Path, state: dict, cfg: dict, interventions: tuple[dict, ...] = (), *, wiring_test_without_sandbox: bool = False) -> int:
-    changing = state.get("mode") == "change"
-    if changing:   # first: the run's own settings, no stack, and the sandbox it needs (the checks below and the context read this configuration)
-        if problem := change.state_problem(state) or change.sandbox_problem(cfg, wiring_test_without_sandbox=wiring_test_without_sandbox):
-            sys.exit(problem)
-        cfg = change.apply_config(cfg, state)
+    if state.get("change"):   # a change run's limits come from the configuration each time it runs: a resume reads the file anew
+        cfg = {**cfg, **change.limits(cfg)}
     prompts, plugin = session_dirs(cfg)
     ctx = Ctx(ws=ws, cfg=cfg, llm=claude_runner, prompts=prompts, plugin=plugin, plugin_stack=stack_plugin(plugin),
-              base_tree=state["change"]["base_tree"] if changing else "", wiring_test_without_sandbox=wiring_test_without_sandbox)
+              wiring_test_without_sandbox=wiring_test_without_sandbox, probe_api=claude_runner is llm.claude_runner)
     try:
-        if not changing:   # a change run does not apply the cut-off (`change.intake`): the project's lock file is the pin
-            release_age_days(cfg)   # a bad setting stops the command here, not at the first install
+        release_age_days(cfg)   # a bad setting stops the command here, not at the first install
     except ValueError as e:
         sys.exit(str(e))
-    if release_env_of(state) and not changing:   # a resumed run applies the date it began with, not a new one
+    if release_env_of(state):   # a resumed run applies the date it began with, not a new one
         ctx.set_release(release_env_of(state), state.get("release_cutoff", ""))
     if problem := experiments.sandbox_problem(state, cfg):   # a resume of a run whose flag needs a sandbox this config has off
         sys.exit(problem)
@@ -844,23 +1005,21 @@ def run(ws: Path, state: dict, cfg: dict, interventions: tuple[dict, ...] = (), 
         sys.exit(problem)
     # every command that touches a workspace (new, resume) comes through here; with the sandbox on, git must not
     # run without its policy
-    gitops.configure(ctx.git_sandbox, required=cfg.get("sandbox", {}).get("mode", "off") == "bwrap")
+    gitops.configure(ctx.git_sandbox, required=cfg.get("sandbox", {}).get("mode", "off") == "bwrap", note=getattr(ctx, "record_note", None))
     with Lock(ctx.run_dir, ws):
         if removed:
             ctx.event("service_gc", removed=len(removed), containers=[r["name"] for r in removed])
         if (ws / ".git").exists() and ctx.run_dir == ws / ".factory":   # a build begun before the log existed
             gitops.exclude(ws, ".factory/events.jsonl")
-        for rec in interventions:   # what the operator did to get this run going, in the state and in the log
-            if rec.get("action") in DECISIONS:
-                leave_gate(ctx, state, rec)
-            kept = state.setdefault("interventions", [])
-            if len(kept) < MAX_INTERVENTIONS:
-                kept.append(rec)
-            else:
-                state["interventions_dropped"] = state.get("interventions_dropped", 0) + 1
-            ctx.event("intervention", **rec)
+        try:
+            _interventions(ctx, state, interventions)
+        except sandbox.EnvironmentFailed as e:   # a command line says it in one line (a queue's ticket then waits for it to be run again)
+            sys.exit(sandbox.machine_line(e))
+        revision.note(state)   # which factory is running it now (a resume under another commit adds one)
         ctx.log(f"run {state['slug']} at {ws} — budget ${cfg['total_budget_usd']:.2f}")
-        state = build_graph(state).run(ctx, state)
+        with inhibit.hold(cfg, f"software-factory run {state['slug']}", lambda text: ctx.log(f"warning: {text}")):   # the machine stays awake while the graph works
+            check_login(ctx, state)   # inside the lock and the inhibitor: a wait for the login is not made unlocked, uncharged or with the machine free to sleep
+            state = build_graph("change" if state.get("change") else "product").run(ctx, state)
     print_status(state, ws)
     return exit_code(state)
 
@@ -969,6 +1128,21 @@ def leave_gate(ctx: Ctx, state: dict, rec: dict) -> None:
         ctx.checkpoint(state)   # the edit is committed: a crash from here on resumes at its review, not past it
 
 
+def deliver_command(cfg: dict, ws: Path, state: dict, ref: str | None) -> int:
+    """`factory deliver`: `change.redeliver` under the run's lock, and the state written after it. 0 when delivered, 1 otherwise."""
+    prompts, plugin = session_dirs(cfg)
+    ctx = Ctx(ws=ws, cfg=cfg, llm=claude_runner, prompts=prompts, plugin=plugin)
+    with Lock(ctx.run_dir, ws):
+        if "timings" in state:
+            timings.begin(ctx, state)   # what the delivery runs (a gate, the scenarios) is measured as a segment of its own: the time since the last one is not
+        ok, text = change.redeliver(cfg, ws, state, ref=ref)
+        ctx.checkpoint(state)   # a refusal is recorded too: `factory status` says what was refused and why
+    print(text)
+    if not ok and isinstance(state.get("change", {}).get("delivery_refused"), dict):
+        print(f"  by hand: {state['change']['delivery_refused']['command']}")
+    return 0 if ok else 1
+
+
 def exit_code(state: dict) -> int:
     """0 complete, 2 partial, 3 paused at a gate (waiting for the operator), 4 stopped by the operator at a gate (nothing
     shipped, nothing failed), 1 failed or unfinished. A state from
@@ -997,22 +1171,27 @@ def resolve_ws(cfg: dict, slug_or_path: str) -> Path:
 def print_status(state: dict, ws: Path) -> None:
     node = state["node"]
     partial = node == END and state.get("outcome") == "partial"
-    shipped = f"SHIPPED {state.get('tag', '')}" + (" (partial)" if partial else "")
-    if state.get("mode") == "change":
-        shipped = "DELIVERED" + (" (partial)" if partial else "")
+    shipped = (f"SHIPPED {state.get('tag', '')}" if not state.get("change") else f"CHANGE READY {state['change'].get('clean_branch') or ''}".rstrip()) \
+        + (" (partial)" if partial else "")
     rec = gates.waiting(state)
     where = f"PAUSED at {rec['gate']}" if rec else node
     if node == STOPPED:
         where = f"STOPPED by you at {line(state.get('stopped', {}).get('gate', 'a gate'))}: nothing was shipped"
     print(f"\n{state['slug']}: {shipped if node == END else where}")
     print(f"  workspace: {ws}")
-    print(f"  cost:      ${state.get('cost_usd', 0.0):.2f}")
+    cap = state.get("budget_usd")   # the run's own recorded cap (a `--budget` raise included); absent in a state from before it was recorded
+    print(f"  cost:      ${state.get('cost_usd', 0.0):.2f}" + (f" of ${cap:.2f}" if isinstance(cap, (int, float)) and not isinstance(cap, bool) and cap > 0 else ""))
+    for text in [] if rec and rec["gate"] == "after_plan_review" else change.changes_lines(state):   # a change run: what its PRD says it alters (the pause lists them itself)
+        print(f"  alters:    {line(text)}")
+    if node != END:
+        for text in change.status_lines(state, ws):   # a change run: the project it changes
+            print(text)
     if rec:   # constants and the workspace path only: nothing a session wrote, nothing of the holdout store
         print(f"  waiting:   {gates.waiting_text(state, rec['gate'])}")
         for rel in gates.reads(state, rec["gate"]):
             print(f"  read:      {ws / rel.format(rounds=state.get('review_rounds', 0))}")
         for reason in rec.get("reasons", []) if isinstance(rec.get("reasons"), list) else []:
-            print(f"  partial:   {line(reason)}")   # ids, titles and counts: what the ship report would print
+            print(f"  {'changes:' if rec['gate'] == 'after_plan_review' else 'partial:'}   {line(reason)}")   # ids, titles and counts: what the ship report would print
         for problem in state.get("plan_edit_problems", []) if isinstance(state.get("plan_edit_problems"), list) else []:
             print(f"  review:    {line(problem)}")   # what the review after your edit said (bounded text)
         slug = state["slug"]
@@ -1034,10 +1213,32 @@ def print_status(state: dict, ws: Path) -> None:
     elif node == END:
         for reason in state.get("partial_reasons", []) if partial else []:
             print(f"  partial:   {reason}")
-        if state.get("mode") == "change":
-            for text in change.status_lines(state, ws):
-                print(text)
         print(f"  report:    {ws / 'docs' / 'FACTORY-REPORT.md'}")
+        for text in change.status_lines(state, ws):   # a change run: the project, and where the change went
+            print(text)
+    if node not in (END, FAILED, STOPPED) and not rec and (wait := limits.status_line(state, time.time())):
+        print(f"  limit:     {wait}")   # an interrupted run that was waiting out a usage limit
+
+
+def queue_command(a) -> int:
+    """`factory change --queue DIR [PATH]`: the tickets of DIR, one change run after another (`tickets.run`). A usage error is a refusal with a status of 1."""
+    path = a.path
+    if a.request is not None:   # `--queue DIR PATH`: the one positional that is given is the project
+        if path is not None:
+            sys.exit("factory change --queue DIR [PATH]: no request is given with --queue, the tickets are the requests")
+        path = a.request
+    for flag, bad in (("--slug", a.slug), ("--no-deliver", a.no_deliver), ("--pause-after", a.pause_after), ("--pause-if-changes", a.pause_if_changes)):
+        if bad:
+            sys.exit(f"{flag} cannot be used with --queue (each ticket is named by the queue, delivered, and run without stopping at a gate)")
+    cfg = load_config(a.profile)
+    if problem := change.sandbox_problem(cfg):
+        sys.exit(problem)
+    try:
+        return tickets.run(cfg, a.queue, path, rev=a.rev, profile=a.profile, budget=a.budget, max_spend=a.max_spend, continue_on_partial=a.continue_on_partial,
+                           rerun_changed=a.rerun_changed, red_baseline=a.red_baseline, test_cmd=a.test_cmd,
+                           prepare=change.prepare, runner=run, read_state=read_run_state)
+    except tickets.QueueError as e:
+        sys.exit(f"queue: {e}")
 
 
 def positive_int(text: str) -> int:
@@ -1066,13 +1267,17 @@ def main(argv: list[str] | None = None) -> int:
         return _main(argv)
     try:
         return _main(argv)
+    except sandbox.EnvironmentFailed as e:   # outside the graph: one line and a status, not a traceback
+        sys.exit(sandbox.machine_line(e))
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
 
 
-def _main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """The command line's parser, built apart from running it so that a test can check the commands and flags a document names."""
     ap = argparse.ArgumentParser(prog="factory", description="Local LLM software factory")
+    ap.add_argument("--version", action="version", version=f"factory {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
     n = sub.add_parser("new", help="build a new idea")
     n.add_argument("idea", help="the idea, or @path/to/file.md")
@@ -1080,13 +1285,50 @@ def _main(argv: list[str] | None = None) -> int:
     n.add_argument("--profile", help="config profile, e.g. 'cheap'")
     n.add_argument("--budget", type=float, help="total USD cap for this run")
     n.add_argument("--pause-after", choices=sorted(gates.FLAGS), metavar="GATE",
-                   help=f"stop this run at a gate until `factory approve` ({', '.join(sorted(gates.FLAGS))})")
+                   help=f"stop this run at a gate until `factory approve` (the only value is {', '.join(sorted(gates.FLAGS))}; the ship gate is the `before_ship` key of [gates] in config.toml)")
     n.add_argument("--stack", metavar="NAME",
                    help="build with this stack (one of `[quality] stacks`): its stages, files and minimums judge the build; "
                         "without it the decide step chooses")
     n.add_argument("--service", metavar="NAME", action="append",
-                   help="the build's store is this service (a `[services.<name>]` table of config.toml, offered by the stack): its gates run "
+                   help="(may be repeated) the build's store is this service (a `[services.<name>]` table of config.toml, offered by the stack): its gates run "
                         "against a real instance in a container the factory starts; without it the decide step chooses")
+    c = sub.add_parser("change", help="make one change (a feature, a fix, a task) in an existing project, on a branch of a clone of it")
+    c.add_argument("request", nargs="?", help="what to change, in plain words, or @path/to/file.md (with --queue: the project, in place of PATH)")
+    c.add_argument("path", nargs="?", help="the project (default: the repository the current directory is in)")
+    c.add_argument("--from", dest="rev", metavar="REV", help="the commit to start from (default: the project's HEAD)")
+    c.add_argument("--slug", help="the run's name (letters, digits, - and _)")
+    c.add_argument("--profile", help="config profile, e.g. 'cheap'")
+    c.add_argument("--budget", type=float, help="total USD cap for this run (default: change_budget_usd)")
+    c.add_argument("--pause-after", choices=sorted(gates.FLAGS), metavar="GATE",
+                   help=f"stop this run at a gate until `factory approve` (the only value is {', '.join(sorted(gates.FLAGS))}; the ship gate is the `before_ship` key of [gates] in config.toml)")
+    c.add_argument("--pause-if-changes", action="store_true",
+                   help="stop after the plan review when the PRD alters behaviour the project already has, until `factory approve` (the default is to go on: the plan review alone approves it)")
+    c.add_argument("--red-baseline", action="store_true",
+                   help="the request is to fix failing tests: the project's tests may fail at the start, and the run's first green gate is the one that makes them pass")
+    c.add_argument("--test-cmd", metavar="CMD",
+                   help="the project's test command, as it is to be run (one line); used instead of the one the survey finds, and said so in the report")
+    c.add_argument("--no-deliver", action="store_true",
+                   help="do not put the finished change into the project's repository; `factory deliver <slug>` does it later")
+    c.add_argument("--queue", metavar="DIR",
+                   help="instead of one request, run the tickets in DIR (files ending in .md, .markdown or .txt, in name order; the first heading or line is the title) one after another, "
+                        "each as a change run on top of the branch the one before delivered, only while each ends complete: `factory change --queue DIR [PATH]`")
+    c.add_argument("--continue-on-partial", action="store_true",
+                   help="with --queue: go on after a ticket that ended partial or delivered nothing, from the last complete branch (default: stop at it, for you to decide)")
+    c.add_argument("--rerun-changed", action="store_true",
+                   help="with --queue: run again, from the first one, the tickets whose file changed after their run began (default: refuse)")
+    c.add_argument("--max-spend", type=float, metavar="USD",
+                   help="with --queue: the most the queue spends in all; a ticket is started only if its whole budget fits in what is left (default: every ticket's budget in full)")
+    c.add_argument("--revise", metavar="RUN_OR_BRANCH",
+                   help="continue a delivered change with feedback: the request is the reviewer's feedback (text or @file), the run starts on the tip of the branch that change "
+                        "delivered, adds its commits to that same branch, and asks its hidden checks again: `factory change --revise factory/x \"feedback\"`")
+    c.add_argument("--accept-tip", action="store_true",
+                   help="with --revise: build on the branch as it is when it has commits the factory did not make after the one it delivered (default: refuse)")
+    c.add_argument("--refresh", metavar="RUN_OR_BRANCH",
+                   help="bring a delivered change up to the project's moved base: the base (HEAD, or --from REV) is merged into the delivered branch in the run's clone (a merge commit, "
+                        "no rewrite), the tests, gates and hidden checks run on the result, and a conflict or a red result is fixed by an implement session: `factory change --refresh factory/x [PATH]`")
+    dl = sub.add_parser("deliver", help="put the finished change of a change run into the project's repository as a new branch (again, or after --no-deliver)")
+    dl.add_argument("target", help="slug or workspace path")
+    dl.add_argument("--as", dest="ref", metavar="REF", help="the branch to make, under factory/ (default: the one the run chose)")
     r = sub.add_parser("resume", help="continue an interrupted or failed run")
     r.add_argument("target", help="slug or workspace path")
     r.add_argument("--retry", action="store_true", help="retry the node a FAILED run stopped at")
@@ -1100,27 +1342,6 @@ def _main(argv: list[str] | None = None) -> int:
     rj = sub.add_parser("reject", help="send the PRD back to its author, with feedback, from the plan gate")
     rj.add_argument("target", help="slug or workspace path")
     rj.add_argument("--feedback", required=True, help=f"what to change (at most {MAX_FEEDBACK} characters)")
-    ch = sub.add_parser("change", help="implement an issue of an existing project and end with a draft pull or merge request")
-    ch.add_argument("--repo", required=True, metavar="URL|PATH", help="the project: a repository URL, or a local checkout or bare repository (cloned; "
-                                                                      "the branch is pushed to its origin, or to the path itself when it has none)")
-    ch.add_argument("--issue", action="append", metavar="REF",
-                    help="an issue: its URL, github:OWNER/REPO#N, gitlab:GROUP/PROJECT#N, jira:KEY-N, a bare KEY-N, or #N for this repository's own; "
-                         "repeat it for several (one run each, one after another)")
-    ch.add_argument("--issue-file", metavar="FILE", help="the issue is this Markdown or text file: its first line is the title, the rest the body")
-    ch.add_argument("--label", action="append", metavar="LABEL", help="every open issue of the repository with this label (GitHub, GitLab; repeat for all of them)")
-    ch.add_argument("--jql", metavar="QUERY", help="every issue a Jira query finds (with --board: narrows the board's own)")
-    ch.add_argument("--board", metavar="ID", help="the open issues of this Jira board, in its own order")
-    ch.add_argument("--limit", type=positive_int, default=5, help="with --label, --jql or --board: at most this many issues (default 5; the selection is printed first)")
-    ch.add_argument("--base", metavar="BRANCH", help="the branch the change is made on and the request is for (default: the checkout's own branch, "
-                                                     "or the repository's default branch)")
-    ch.add_argument("--slug", help="the run's name, for one issue (default: <repository>-<issue>)")
-    ch.add_argument("--forge", metavar="KIND:PROJECT", help="where the request is opened, github:owner/repo or gitlab:group/project (default: found from the remote's host)")
-    ch.add_argument("--publish", choices=change.PUBLISH,
-                    help="draft: push the branch and open a draft request (default, [change] publish); branch: push only; none: leave the branch in the workspace")
-    ch.add_argument("--profile", help="config profile, e.g. 'cheap'")
-    ch.add_argument("--budget", type=float, help="total USD cap for each run")
-    ch.add_argument("--pause-after", choices=sorted(gates.FLAGS), metavar="GATE",
-                    help=f"stop each run at a gate until `factory approve` ({', '.join(sorted(gates.FLAGS))})")
     sc = sub.add_parser("sandbox-check", help="probe the configured sandbox")
     sc.add_argument("--session", action="store_true",
                     help="instead, run one real cheap session (about a cent) and check it loaded the factory's plugin")
@@ -1148,7 +1369,10 @@ def _main(argv: list[str] | None = None) -> int:
     bsub = b.add_subparsers(dest="bench_cmd", required=True)
     br = bsub.add_parser("run", help="one sweep: every idea built --trials times as an ordinary run, then graded")
     br.add_argument("--ideas", help="comma-separated idea names (default: every idea in the bench directory)")
-    br.add_argument("--trials", type=int, default=1, help="builds per idea (default 1)")
+    br.add_argument("--changes", nargs="?", const="", metavar="NAME[,NAME]",
+                    help="sweep ticket cases instead (bench/changes/<name>/: a repository, its tickets, the owner's checkers): each trial runs the tickets as a "
+                         "`factory change --queue` and the delivered branch is graded by the checkers (no names: every case)")
+    br.add_argument("--trials", type=int, default=1, help="builds per idea, or runs per ticket case (default 1)")
     br.add_argument("--profile", help="config profile, e.g. 'cheap'")
     br.add_argument("--variant", action="append", metavar="NAME",
                     help="a configuration overlay, bench/variants/NAME.toml, or `base` for the configuration as it is; "
@@ -1197,7 +1421,11 @@ def _main(argv: list[str] | None = None) -> int:
     sg.add_argument("--yes", action="store_true", help="with --all: do not ask")
     s = sub.add_parser("status", help="show a run's state")
     s.add_argument("target")
-    a = ap.parse_args(argv)
+    return ap
+
+
+def _main(argv: list[str] | None = None) -> int:
+    a = build_parser().parse_args(argv)
 
     if a.cmd == "bench" and a.bench_cmd == "report":
         return benchreport.main_report(load_config, a)
@@ -1243,8 +1471,34 @@ def _main(argv: list[str] | None = None) -> int:
             state["service_specs"] = services.pinned_specs(cfg, chosen)
         return run(ws.resolve(), state, cfg)
 
+    if a.cmd == "change" and a.accept_tip and not (a.revise or a.refresh):
+        sys.exit("--accept-tip is for --revise or --refresh RUN_OR_BRANCH")
+    if a.cmd == "change" and a.refresh:
+        return revise.refresh_command(a, load_config, run)
+    if a.cmd == "change" and a.revise:
+        if a.queue:
+            sys.exit("--revise cannot be used with --queue")
+        return revise.command(a, load_config, run)
+    if a.cmd == "change" and a.queue:
+        return queue_command(a)
+    if a.cmd == "change" and (a.continue_on_partial or a.rerun_changed or a.max_spend is not None):
+        sys.exit("--continue-on-partial, --rerun-changed and --max-spend are for --queue DIR")
     if a.cmd == "change":
-        return change.main(load_config(a.profile), a, run)
+        if a.request is None:
+            sys.exit("factory change: a request is needed (or --queue DIR)")
+        cfg = load_config(a.profile)
+        if problem := change.sandbox_problem(cfg):   # before the project is read, let alone cloned
+            sys.exit(problem)
+        request = Path(a.request[1:]).expanduser().read_text() if a.request.startswith("@") else a.request
+        try:
+            ws, state = change.prepare(cfg, request, a.path, rev=a.rev, slug=a.slug, profile=a.profile, budget=a.budget, pause_after=a.pause_after,
+                                       red_baseline=a.red_baseline, test_cmd=a.test_cmd, pause_if_changes=a.pause_if_changes, to_owner=not a.no_deliver)
+        except change.Refused as e:
+            sys.exit(f"refused: {e}")
+        if note := change.dirty_notice(state):
+            print(f"note: {note}")
+        cfg["total_budget_usd"] = state["budget_usd"]
+        return run(ws.resolve(), state, cfg)
 
     if a.cmd == "sandbox-check" and a.session:
         results, notes = session_check(load_config("cheap"))
@@ -1292,6 +1546,9 @@ def _main(argv: list[str] | None = None) -> int:
         return 0
 
     cfg = load_config()
+    if a.cmd == "status" and (found := tickets.find(cfg, a.target)) is not None:   # the name of a ticket queue, or the directory of its tickets
+        print("\n".join(tickets.status_lines(found[1], found[0])))
+        return 0
     ws = resolve_ws(cfg, a.target)
     state = read_run_state(ws, cfg)
     if a.cmd == "status":
@@ -1299,6 +1556,9 @@ def _main(argv: list[str] | None = None) -> int:
         for h in state.get("history", [])[-15:]:
             print("   ", h)
         return 0
+
+    if a.cmd == "deliver":
+        return deliver_command(cfg, ws, state, a.ref)
 
     cfg = load_config(state.get("profile"))
     if a.cmd in ("approve", "reject", "another-round", "stop"):
@@ -1322,6 +1582,7 @@ def _main(argv: list[str] | None = None) -> int:
         return run(ws, state, cfg, (rec,))
     if gates.waiting(state):   # resuming does not approve: the operator's decision is `factory approve`
         print_status(state, ws)
+        print(f"resume does not move a run that waits at a gate: use factory approve {ws.name}, factory reject {ws.name} --feedback \"...\" (plan gate) or factory another-round {ws.name} (ship gate)")
         return gates.EXIT_PAUSED
     if state["node"] == STOPPED:   # the operator ended it: not a failure to retry, and not a run to continue
         print_status(state, ws)
@@ -1335,8 +1596,7 @@ def _main(argv: list[str] | None = None) -> int:
         ops.append({"action": "budget", "at": at, "from_usd": before if isinstance(before, (int, float)) else 0.0, "to_usd": a.budget})
     if state["node"] == END:
         partial = state.get("outcome") == "partial"
-        done = "delivered" if state.get("mode") == "change" else "shipped"
-        print(f"already {done} (partial)" if partial else f"already {done}")
+        print("already shipped (partial)" if partial else "already shipped")
         if partial:
             print_status(state, ws)
         return exit_code(state)
@@ -1344,16 +1604,12 @@ def _main(argv: list[str] | None = None) -> int:
         if not a.retry:
             print_status(state, ws)
             return 1
-        state["node"] = state.pop("failed_at")
-        state["retries"].pop(state["node"], None)
-        state.get("infra_retries", {}).pop(state["node"], None)
-        state.pop("failure", None)
-        state.pop("failure_machine", None)
+        reopen(state)   # forgets the node's retries and the failure, and starts the bound on usage-limit waits anew
         ops.append({"action": "retry", "at": at, "node": state["node"]})
     else:
         ops.append({"action": "resume", "at": at, "node": state["node"]})
-    if drift := cli_version_change(state.get("cli_version"), cli_version()):
-        print(f"warning: {drift}", file=sys.stderr)
+    if moved := cli_version_change(state.get("cli_version"), cli_version()):
+        print(f"warning: {moved}", file=sys.stderr)
     return run(ws, state, cfg, tuple(ops))
 
 

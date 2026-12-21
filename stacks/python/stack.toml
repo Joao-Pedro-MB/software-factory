@@ -12,6 +12,9 @@ services = ["postgres"]
 # a .pth file or sitecustomize.py runs code at every interpreter start). The stack's own files (ruff.toml, mypy.ini, pytest.ini,
 # .coveragerc and .importlinter at the root) are pinned by the stack-files check, so the pattern names them only below a directory.
 setup_outputs = [".venv/"]
+# What the stack's own tools write in the workspace (the scaffold and every implement session run them, and the orchestrator commits the workspace): the
+# build's .gitignore gets these lines once the stack is chosen. tests/test_leftovers.py checks them against what the gate's tools write.
+gitignore = ["/.coverage", "/.coverage.*", "/htmlcov/", "/coverage.xml", "/.pytest_cache/", "/.mypy_cache/", "/.ruff_cache/", "/.import_linter_cache/", "/.hypothesis/", "/*.egg-info/"]
 forbidden_paths = '(^|/)(\.ruff\.toml|\.mypy\.ini|setup\.cfg|tox\.ini|importlinter\.ini|pyrightconfig\.json|sitecustomize\.py|usercustomize\.py)$|/(ruff\.toml|mypy\.ini|pytest\.ini|\.coveragerc|\.importlinter)$|\.pth$'
 # Dependency manifests: neither a test nor an implementation for the red check.
 neutral_paths = '^(pyproject\.toml|uv\.lock)$'

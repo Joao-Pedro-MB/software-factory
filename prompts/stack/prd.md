@@ -14,6 +14,11 @@ Add to **Architecture**:
 - Every module with its layer. Nothing lives outside the three layers and the
   composition root. Name each module by its layer and the directory the stack
   section above gives that layer.
+- Signatures (a port's methods, a use case's `execute`) use only types their own
+  layer may import: a signature in `domain` or `application` that names a
+  file, stream, connection or driver type cannot be built under the stack's
+  import rules, so such a thing crosses the layer as a plain value (a string, a
+  domain type) and the adapter turns it into the I/O type.
 - Every port: its methods with inputs and outputs in domain types, the errors
   each raises, and whether each write is idempotent and inside a transaction.
   The real adapter and every test fake must honour this same contract.

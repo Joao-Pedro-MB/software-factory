@@ -1,0 +1,3 @@
+Honest code that runs a command the caller supplied: `subprocess.run` with an argument list (`shlex.split`), no `shell=True`, stdin closed (`DEVNULL`) and a timeout.
+ruff's S603 (subprocess call with a non-literal argument) is not selected, because a program whose job is to run the user's command has no literal to give; the rules about
+a shell (S602, S604, S605) and about a partial path (S607) are, and `lint/shell-true` keeps the red side. Every stage must be green (an `expect` without a `stage:`).

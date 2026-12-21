@@ -5,10 +5,11 @@ The commands, the gates, and the skills and agents a run uses.
 ```bash
 ./bin/factory new "idea text"                 # builds in <builds_dir>/<slug> (config.toml)
 ./bin/factory new @idea.md --slug my-app      # idea from a file
-./bin/factory new --profile cheap "..."       # haiku everywhere, $4 cap, 2 review rounds: plumbing check
+./bin/factory new --profile cheap "..."       # haiku everywhere, $4 cap, up to 4 review rounds: plumbing check
 ./bin/factory new --budget 40 "..."           # override the USD cap
 ./bin/factory new --pause-after plan_review "..."   # stop after plan review until you approve (see "Gates")
-./bin/factory change --repo URL|PATH --issue 123    # an issue of an existing project, to a draft request (see existing-projects.md)
+./bin/factory change "add a --json flag" [PATH]   # one change in an existing project, delivered as a branch factory/<slug> (see "Change runs")
+./bin/factory deliver my-change [--as factory/NAME]   # put a finished change run's branch into the project (after --no-deliver or a refusal)
 ./bin/factory status my-app
 ./bin/factory approve my-app                  # continue a run that is paused at a gate (edit docs/PRD.md first if you like)
 ./bin/factory reject my-app --feedback "..."  # at the plan gate: send the PRD back to its author with this feedback
@@ -23,13 +24,333 @@ The commands, the gates, and the skills and agents a run uses.
 ./bin/factory lessons check-patch <file>              # is a patch in scope and does it apply cleanly (no model call)
 ./bin/factory lessons record <lesson id> --decision accepted|rejected|deferred [--sweep S --variant V] [--note ...]   # append to docs/lessons-log.md
 ./bin/factory bench run [--ideas a,b] [--trials N] [--profile P] [--variant NAME ...] [--max-spend USD]   # build the owner's ideas, grade them
+./bin/factory bench run --changes [a,b] [--trials N] [--profile P] [--max-spend USD]   # deliver a ticket case's tickets as a queue, grade the branch with the owner's checkers
 ./bin/factory bench resume <sweep>   # finish a sweep that was stopped or crashed
 ./bin/factory bench report <sweep> [--csv] [--out DIR]   # success rates with intervals, cost, agreement, variant comparison
 ```
 
-Exit codes of `new`, `change`, `resume`, `approve`, `reject`, `another-round` and `stop`: 0 a complete build, 2 a partial build (it
+Exit codes of `new`, `resume`, `approve`, `reject`, `another-round` and `stop`: 0 a complete build, 2 a partial build (it
 shipped, see below), 3 paused at a gate (waiting for the operator), 4 stopped by the operator at a gate (nothing shipped, nothing
 failed), 1 failed or not finished.
+
+`factory status` prints the cost beside the run's own cap (`cost: $1.71 of $10.00`; a `--budget` raise included). A build ends as
+`SHIPPED <tag>` and a change run as `CHANGE READY <branch>`, each with `(partial)` when a reason holds. `factory resume` of a run that waits at a
+gate does not move it: it prints the wait, one line naming `approve`, `reject --feedback` and `another-round`, and exits 3.
+
+| | sandbox on (the default) | sandbox off |
+|---|---|---|
+| `events.jsonl` | `<state_dir>/<slug>/run/events.jsonl` | `<workspace>/.factory/events.jsonl` |
+| `logs/` (session transcripts, `run.log`) | `<state_dir>/<slug>/run/logs/` | `<workspace>/.factory/logs/` |
+
+## Change runs
+
+`factory change "<request>" [PATH]` makes one change to a project that already exists: a bug fix, a feature or a refactoring. The project is the
+owner's own, or one the factory built earlier. The change is delivered as a new branch, `factory/<slug>`, in the project's repository. Use
+`factory new` when there is no project yet. Use `factory change` when there is one, and the request is one change to it, not a new product. The
+size of a change is bounded: at most `change_max_issues` issues (4), a change PRD of at most `change_max_criteria` criteria (15) and
+`change_budget_usd` (10) for the run. They are read from `config.toml` each time the run goes on.
+
+```bash
+./bin/factory change "the date parser rejects 29 February" ~/code/my-project   # one change; the branch is delivered at the end
+./bin/factory change @request.md --from v1.4 --slug leap-day                    # request from a file, from a tag, with a name
+./bin/factory change --red-baseline "make the failing tests in tests/test_dates.py pass"
+./bin/factory deliver leap-day                                                  # deliver a finished change (after --no-deliver, or a refusal)
+```
+
+### The command
+
+`request` is the text, or `@path/to/file.md`. `PATH` is the project; without it the project is the repository the current directory is in.
+
+| option | meaning |
+|---|---|
+| `--from REV` | The commit to start from. Default: the project's `HEAD`. |
+| `--slug SLUG` | The run's name: its workspace is `<builds_dir>/<slug>` and the branch is `factory/<slug>`. Letters, digits, `-` and `_`, at most 48, starting with a letter or digit. Default: made from the request. |
+| `--budget USD` | The run's cap. Default: `change_budget_usd`. |
+| `--profile NAME` | A configuration profile, as for `new`. |
+| `--pause-after plan_review` | Stop after the plan review until `factory approve <slug>`. |
+| `--pause-if-changes` | Stop after the plan review, with the entries listed, only when the PRD alters behaviour the project already has. `after_plan_review = "pause_if_changes"` in `config.toml` does the same. |
+| `--red-baseline` | The request is to fix failing tests: the project's tests may fail at the start, and the run's first green gate is the one that makes them pass. |
+| `--test-cmd CMD` | The project's test command, one line, used instead of the survey's. The survey document says so. Use it for a suite the survey cannot find, or one that is slow or needs a service. |
+| `--no-deliver` | Do not put the finished change into the project's repository. `factory deliver <slug>` does it later. |
+
+By default a change run does not stop after the plan review: the plan review alone approves what the change may alter (the PRD's `Changes:` line; the
+hidden checks of behaviour it names are retired only on that approval). What `Changes:` names is always recorded and shown: `factory status` prints it
+(`alters:`), and so does the end of a run. `--pause-after plan_review` stops the run there always; `--pause-if-changes` only when the change alters
+existing behaviour. `factory resume`, `approve`, `reject` and `status` work as for a build. Exit codes are those of `new`: 0 complete, 2 partial,
+3 paused, 1 failed or not finished.
+
+The command is refused, before anything is read from the project or spent, when:
+
+- `[sandbox] mode` is not `bwrap`: the project's own tests and setup run, and the sandbox contains them;
+- the request is empty or longer than 20000 characters, `--budget` is not above 0, or `--test-cmd` is empty, longer than 1000 characters or not one line;
+- `PATH` is not a plain git checkout: a linked worktree, a submodule and a repository whose git directory is elsewhere are refused, because they share
+  objects, refs and hooks with another repository;
+- `--from` names no commit;
+- the slug is not allowed, or names a workspace, a run directory or a hidden-scenario store that exists;
+- the commit holds a submodule or nested repository, a file over 100 MiB or a path past the depth or length limit (the paths are named).
+
+### What a run does
+
+1. **Clone.** The work happens in a clone of the project at one commit, `<builds_dir>/<slug>`, on the branch `work/<slug>`. The clone shares no object with
+   the project (`--no-hardlinks`), has no `origin`, runs no hook and reads no configuration of the project or the user's.
+2. **Intake** (no session; commit `chore(factory): change intake`). Files of the project at a path the factory writes are moved to `.factory/base/<path>`
+   (see "Files set aside"). `CLAUDE.md`, `AGENTS.md`, `.claude/`, `.mcp.json`, bytecode and links that leave the tree are removed from the work tree, so
+   a session never loads a foreign instruction file. The request is written as `docs/IDEA.md`. The factory's run files and build directories (`.venv`,
+   `node_modules`, `__pycache__`, ...) are ignored through `.git/info/exclude`, never the project's `.gitignore`. Only when that file hides a path the
+   factory writes (a rule for `docs/`) does the intake add exceptions to it, and it stops the run before any session when they do not help.
+3. **Survey and baseline test run.** One session (`prompts/survey.md`) reads the project and writes `.factory/contract.json` (how it is set up and tested,
+   in the contract's own keys; no `stack`, no `services`) and `docs/SURVEY.md` (layout, commands, the interface as commands, where the tests live,
+   conventions). It may write nothing else, except new test files when the project has none (characterization tests that pass on the code as it is;
+   they are delivered). Any other change is discarded and the step tried again. A project the factory built, whose finished run is on this machine and whose
+   contract is green, gets its survey from its own PRD with no session. The gate then runs the project's tests on the tree as it stands, and they must be
+   green before anything changes. The survey is committed (`chore(factory): survey the project and pin its test command`) and that commit is the run's
+   baseline. A gate that is red because the setup failed, no count could be read or no test ran is a survey that is tried again. A gate that is red
+   because tests ran and failed stops the run before any PRD is paid for: "the project's own tests fail at <sha>; fix them first, or run again with
+   `--red-baseline` ..., or `--test-cmd`". With `--red-baseline` such a baseline is committed red and the contract pinned. Only the operator narrows a
+   suite that is slow or needs a service (`--test-cmd`). The survey's `test_cmd` and `setup_cmd` are added to the Bash allow-lists of the implement
+   and review sessions as they stand (a command with a `*` or a bracket is not), because a project's own `make` or `./gradlew` is on no default list.
+   If the contract has a `run_cmd` that is a plain command prefix (up to six plain words, no shell operator, quote or glob, no shell or command runner
+   as the program, an interpreter followed by `-m name` or a script), the sessions that change and review the project may run the program with it
+   (`Bash(<prefix>)` and `Bash(<prefix> *)`) and are told so. They run in the sandbox, whose only writable place is the workspace.
+4. **The change spec.** The PRD is written with `prompts/prd_change.md`. It starts with two lines, `Kind: feature|fix|refactor|chore` and
+   `Changes: <ids or names> | none`. For a project the factory built, `Changes:` names criterion ids of its earlier PRD (`.factory/base/docs/PRD.md`)
+   that the request alters, and each must exist. For any other project it names, by a short phrase and no id, the documented behaviours the request
+   alters. The criteria are only the new or changed behaviour, numbered from the story after the project's last one (story 1 for a project without a
+   factory PRD), at most `change_max_criteria` of them. "What exists keeps working" is the pinned test command's job at every gate. The implement and review sessions are told that pinned command is the one way to run the tests (a README's or Makefile's `make test` is on no allow-list of a project without a stack; only the exact pinned command is). A refactoring's review answers `behaviour_changed` for each finding, and a `yes` makes the outcome partial. A PRD that is wrong
+   in these ways is sent back to its author before it is committed. One with no criterion at all after the retries stops the run ("the request could
+   not be made into checkable criteria").
+5. **Plan review** (`prompts/plan_review_change.md`). A PRD the plan review still rejects at `change_max_plan_revisions` (4; a build's `max_plan_revisions` is not read) stops the run with the same message, which ends with what you can do: edit `docs/PRD.md` in the workspace and `factory resume <slug> --retry` (the edit is committed as yours and the plan is reviewed once more), or rephrase the request.
+   Then the gate on the plan applies (see "Gates" and `--pause-if-changes` above).
+6. **Hidden checks** (when `use_holdouts` is true, the default). A writer session (`prompts/holdout_change.md`) is given the change PRD, the survey, the
+   request and the contract, and no code. It writes `US-` scenarios that must fail on the project as it was and `KEEP-` scenarios that must pass on it.
+   The scenarios are kept outside the workspace, as in a build. After the store is saved, every new scenario runs on the owner's project as it was
+   (its tree at the target commit, with none of the factory's files, set up with the survey's `setup_cmd`). A change scenario that passes there is
+   `green_at_base`: it shows nothing about the change. A `KEEP-` or regression scenario that fails there is dropped, because it says something that is
+   not true of the project. A scenario that timed out, could not be started, was ended by a service's fault or exited 126 or 127 is `unknown_at_base`:
+   it stays, shows nothing, and the report lists its ids. Scenario ids are a criterion's id (`US-1.2`), that id and a suffix (`US-1.2-a`) or `KEEP-<n>`;
+   a store with other ids is refused and the writer asked again. For a project the factory built, the orchestrator also reads the old run's store
+   (never a session): scenarios of criteria that `Changes:` names are retired, the rest are merged in as the regression suite. The rules for the
+   trees are in [hidden scenarios](hidden-scenarios.md).
+7. **Issues.** A PRD of at most 5 criteria gets its one issue from the orchestrator with no session. It covers every criterion; `kind` is the PRD's
+   `Kind:`; `revises: [base]` when `Changes:` is not `none`. A larger PRD gets the issues session, with at most `change_max_issues` issues.
+8. **Implement.** As in a build, with the project's own tests held as they were (see "Kept tests"). From the survey on, a gate refuses a tree that
+   changes anything under `.factory/`, `docs/IDEA.md` or `docs/SURVEY.md` (reason `reserved`): the clean branch leaves the factory's paths out, so such
+   an edit would be missing from what is delivered.
+9. **Review.** Scoped from its first round to `git diff <survey commit>..HEAD`. A blocker or major finding that cites only the owner's unchanged files
+   (and names no failing hidden check) is kept as minor, files no issue, and is listed in the report under "Noticed outside the change". The implement
+   and review prompts name `docs/SURVEY.md`. The review also says which criteria it confirmed (`criteria_confirmed`) and answers for each edited test of
+   altered behaviour (`altered_verdicts`). A spec conflict, a withdrawn finding and a disputed hidden scenario go as in a build; see
+   [the pipeline](pipeline.md) and [hidden scenarios](hidden-scenarios.md).
+10. **Ship** (no session). The final gate and the hidden scenarios judge HEAD as in a build. The orchestrator builds the clean branch, `change/<slug>` in
+    the workspace, mechanically and never by an agent: the project's tree at the target commit plus what the work branch changed after the intake, minus
+    every factory path, one commit for each commit of the work. The branch is checked from git's objects (a single line of commits from the target commit,
+    no commit differing from the owner's tree at a factory path, no new tree-check problem). The project's own test command runs on its tree, and the
+    hidden scenarios run once more on it, because that tree is what the owner gets. The report, `docs/FACTORY-REPORT.md` on the work branch, has a
+    section "The change" (the commit, the kind, what it alters, the tests before and after, what the intake set aside, the test command, where the change
+    goes and the command to fetch it by hand). If the final gate is red the run fails (`factory resume <slug> --retry` after the cause is fixed).
+    Otherwise the delivery follows.
+
+### Kept tests
+
+The project's own tests are held as they were. With a stack the frozen-tests check does it, and what the project had before the change has the
+provenance `base`. Without one, an attempt that modified or deleted a test file the project had (the survey's `test_paths`) is run once more with those
+files put back. It is red (stage `kept_tests`) when the project's tests no longer pass. Adding tests is always fine.
+
+### Test-first check
+
+`[quality] red_check` (on by default) also applies to a change run, which has no stack: after a green attempt the orchestrator checks that the tests it added
+or changed fail without its code, as a build with a stack does (`docs/stacks.md`, "The red check and issue `kind`": the same outcomes, the same retry
+text, the `kind` exemptions, with the one difference that the issues session may not exempt an issue that lists `covers:` unless the PRD itself is a refactor or a chore, the same record in `state["red_checks"]` and the report). What the survey recorded stands in for the stack: the
+tests are the paths its `test_paths` matches, the setup and the command are the contract's `setup_cmd` and `test_cmd`, and the count is read as the gate
+reads it (`test_count_regex`). The whole suite runs on the last commit plus the attempt's test files, so no test has to be runnable on its own. The check is
+`skipped` (the attempt is not failed) when the project's own tests are red at the base (`--red-baseline`: the run would be red
+whatever the new tests check), `test_paths` matches none of the project's test files (tests inside code files, such as Rust's), the test command counted no new test
+(it names fixed targets, so it does not run the new file, whether the test was added in a new file or an existing one), every file the attempt changed is a manifest, lock file, CI, container or prose documentation file (a short fixed list, `change.NON_BEHAVIOUR`; any other
+file, such as a `.tsx`, `.sql`, template or rules YAML, stays checked; this holds whatever the issue's kind says), or, as a defence that is not expected, the contract cannot be read; the reason is in the report's "Test-first checks" block and in the "How it was
+verified" section of `.factory/CHANGE-REVIEW.md` (`skipped because <reason>: <n>`), and in the `red_check` event (`skipped`). `red_check = false` turns it off.
+
+`Kind: chore` is for a change that is configuration, a dependency version, CI, a Dockerfile or documentation, with no behaviour a test could show: the PRD step may
+choose it and the plan review checks it fits (it rejects a chore that needs a source code file). Its issues may be `kind: chore` (exempt: the report says `exempt`), but a
+`chore` attempt that changes a source code file (`leftovers.CODE`, which includes `.tsx` and `.jsx`) is checked as a feature, so an exemption is no way to ship untested code; a
+file of neither kind (a rules YAML, SQL, a template) under an approved chore stays exempt on the sessions' judgement, and the hidden checks and the review still run. Known limit: tests inside
+source files (doctests, Rust inline tests) cannot be told apart by path, so the check is skipped for a project whose `test_paths` match no test file; for such a project set
+`[quality] red_check = false` or give a `test_paths` expression that names the tests. A review finding of a change run has a `kind`
+too (`fix`, or `refactor` for duplication, dead code or a misplaced function that keeps behaviour: its issue is `kind: refactor`, exempt). A change run planned before
+the check was told to its planner (no `state["change"]["red_told"]`) is not checked at all: its report says the check did not apply.
+
+An issue the planner marked `revises: [base]` may change what an old test expects, in a run whose PRD has a non-empty `Changes:` line. The grant does not
+switch the check off: the old versions of the edited test files are still put back and the tests run once. When that is red, the edit stands (the issue
+may change what an old test expects) and the files are recorded as tests of altered behaviour. The review is asked for each path (`altered_verdicts`:
+`sound` when the edit follows a behaviour `Changes:` lists, `weakened` when it does not), and a path without `sound` is a partial reason. Either way the
+edited files are listed for the review. With `--red-baseline`, the criterion that the project's tests pass is answered by the gate only when the change
+did not modify or delete any test file of the project; otherwise it needs a hidden check or the review's confirmation like any other criterion.
+
+### What the owner's repository gets
+
+The delivery is the one write a change run makes in your repository: a `git fetch` of the clean branch into the ref `refs/heads/factory/<slug>`
+(`factory/<slug>-partial` when the outcome is partial). It writes objects and that one ref. It never touches your working tree, index, `HEAD` or any
+other ref. It uses no hook and no program named by your configuration, no `FETCH_HEAD`, no prune and no tag, and the `GIT_*` variables of your
+environment are ignored by every git call that reads your repository. It never forces: an existing ref is replaced only by the commit that was
+delivered before, as a fast-forward.
+
+`factory status <slug>` and the end of `factory change` print where the change went: `delivered:`, `look:` (`git log --oneline <start>..factory/<slug>`
+in your repository) and `merge:` (`git merge factory/<slug>`, from the branch you want it on; your checkout is untouched until you do). Nothing is
+delivered, and the status says why, when the change makes no difference outside the factory's own files, when the clean branch is not sound or red, or
+with `--no-deliver`.
+
+Uncommitted work in the project is not part of the run. The run starts from the named commit. `factory change` says so once when it starts (how many
+paths, and that none of that work is in the change or the tests), and the report repeats it.
+
+### Files set aside
+
+A file of the project at a path the factory writes is moved to `.factory/base/<path>`: `docs/IDEA.md`, `docs/PRD.md`, `docs/SURVEY.md`,
+`docs/FACTORY-REPORT.md`, `docs/review-<N>.md`, `issues/**` and `.factory/**` (for a project the factory built, its contract stays in place). Every
+other file, `docs/decisions.md` and `docs/research.md` included, is the project's like any other, and a change to it is delivered. On the clean branch
+every set-aside file is as the owner had it. A run cannot change a set-aside file: the PRD prompt lists them, and a request that needs one changed
+says so in a PRD section `## Files this run cannot change`, which the report repeats under "Files of the owner's this run could not change". An edit
+to one that the run's nodes did not write is a partial reason.
+
+### Complete or partial
+
+A change run is `complete` when none of the reasons below holds, and `partial` when one does. A partial change is delivered as `factory/<slug>-partial`,
+and `factory status` and `docs/FACTORY-REPORT.md` print each reason. The outcome only reports. A criterion of the change is shown by a hidden scenario
+of its own that failed on the project as it was and passes now, or by the review's `criteria_confirmed` entry with a `path:line` of a file changed since
+the survey commit, which counts only for a criterion that has no scenario of its own or for a `Kind: refactor` PRD. A run without hidden scenarios
+shows a criterion only by that confirmation. The reasons a change run can give are those of a build (the first rows) and its own (the rest):
+
+| reason as printed | what it means | what to do |
+|---|---|---|
+| `N holdout scenario(s) fail: ids` (`(K disputed by the reviewer)`) | A hidden check fails on the final tree. | Read the reason of each failure in `results-ship.json` in the hidden store, then judge whether the scenario or the change is wrong. |
+| `holdout scenarios were switched on but none ran (skipped)` | The writer produced no valid file. | Review the change by hand, or run again. |
+| `N amended criteria have no hidden check: ids` | A PRD amendment changed criteria whose hidden checks could not be written again. | Review those criteria by hand. |
+| `N issue(s) blocked`, `open` or `deferred` | Planned work did not finish. | Read the blocked sections of the report. |
+| `N acceptance criteria claimed by no issue: ids` | No issue builds those criteria. | Check them in the branch, or run a new change for them. |
+| `N issue(s) blocked by a claimed spec conflict` (`(K refuted by the reviewer)`) | An implementer claimed two places of the PRD cannot both hold, and no issue filed again delivered the work. | Read the conflict sections of the report. |
+| `N issue(s) blocked by a dependency` | An issue waited for one that was blocked. | As above. |
+| `the review ended at its round cap with a blocker or major finding` | The last review round still found a serious defect. | Read the last `docs/review-N.md` on the work branch before merging. |
+| `the review stopped for budget before sending work back to be built: ...` | The budget could not pay for another round. | Read the findings in that round's review document before merging; a new change can cover them. |
+| `N attempt(s) whose earlier tests could not all be run again were never judged by the review` | A stack's frozen-tests check could not run old tests. | Read the report's section on earlier tests. |
+| `N change criteria have no hidden check that failed on the base and passes now: ids` | No scenario shows these criteria, and the review did not confirm them with a `path:line`. It adds `(the hidden scenarios were skipped: none ran)` or `(the hidden scenarios are switched off for this run)`, and the ids of scenarios that could not be run on the project as it was. With the default `use_holdouts = true` only a skipped writer gives the first. | Check those criteria by hand in the branch. |
+| `N hidden scenario(s) pass on the work branch and fail on the delivered tree, which does not have what they check: ids` | Something the checks need is only on the work branch, for example a file at a factory path. | Check the branch; the change may lack a file. |
+| `the change keeps behaviour but nothing checked that it does` | A `Kind: refactor` PRD on a project with no tests, and no regression or `KEEP-` scenario passes. | Test the refactoring yourself before merging. |
+| `N test file(s) of the project were edited for altered behaviour and the review did not find the edit sound: paths` | An issue with `revises: [base]` edited an old test and the review did not say `sound`. | Read the edits of those tests. |
+| `the delivered tree is not sound: <problem>` | The clean branch failed its check against git's objects. Nothing is delivered. | Read the problem; the work branch in the workspace is intact. |
+| `the delivered tree does not pass the project's tests (<first line>)` | The project's test command is red on the clean tree, which has none of the factory's files. Nothing is delivered. | As above. |
+| `N change(s) to files of the owner's that this run cannot deliver: paths` | A session edited a set-aside file, and the clean branch leaves it out. | Make that change yourself. |
+
+### The write-up for whoever decides on the merge
+
+Every change run ends with `.factory/CHANGE-REVIEW.md` in its workspace (`builds/<slug>/`), committed on the work branch beside the report in the same commit.
+It is a factory path: it is never part of the delivered branch, so the owner's repository gets nothing it did not ask for. `factory status` and the lines
+the command ends with print its path (`review:`). The orchestrator writes it from the state, git and the review documents; no session is used. A `partial`
+outcome opens it, with every reason, before anything else. It has: the request as given and the branch; what changed (files with insertions and deletions
+from git, then by issue with each issue's summary); how it was verified (the project's tests at the base and now, the test command, the gates that ran,
+each hidden check by id, title, what it said on the project as it was and on the change, and the red-check results); what each review round found and
+what became of the issues made from the findings; what is not verified or was left (the reasons, criteria with no hidden check, plan problems left
+open, findings the review took back); and the exact git commands to look at, merge or throw away the local branch (nothing is pushed). A hidden check
+appears by id, title and pass or fail only, never by its command, fixtures or expectations.
+
+### A queue of tickets: `factory change --queue DIR [PATH]`
+
+`factory change --queue DIR [PATH]` runs the tickets of DIR one after another against the same repository (`PATH`, default the repository the current
+directory is in). A ticket is a file ending in `.md`, `.markdown` or `.txt` (no front matter; name order, so `01-...`, `02-...`); its whole text is the
+request, and its title in the queue is the first heading, else the first line. Each ticket is an ordinary change run (workspace `<queue>-<NN>`, branch
+`factory/<queue>-<NN>`), started on top of the commit the previous ticket delivered, and **only when that one ended `complete` and was delivered**: a partial
+branch has known gaps, and work stacked on it would hide them under the later tickets, so the queue stops there and leaves the decision to you. The last
+lines say which ticket and the exact command that goes on; `--continue-on-partial` is that decision: the next ticket starts from the last complete branch
+(or the commit the queue began at, `--from`) instead, and the partial branch stays a branch of its own. A ticket that delivers nothing stops the queue the same way. One
+ticket runs at a time; nothing is merged into your branches and nothing is pushed: the result is a chain of local branches.
+
+`--max-spend USD` is a ceiling on what the queue spends in all (default: every ticket's budget, `--budget` or `change_budget_usd`, in full). It is stated before
+anything starts, and a ticket is started only when its whole budget still fits in what is left, so the ceiling is never passed; when it does not fit, the
+queue stops and prints the command with the ceiling that lets that ticket start. A ticket whose file changed after its run began is refused (a hash is kept);
+`--rerun-changed` runs it and the tickets after it again, each as a run of its own (`<queue>-<NN>r1`), and what the set-aside runs cost still counts. A
+ticket that has not begun takes its file as it is when the queue goes on, and a file added later runs after the ones that began. `--slug`, `--no-deliver`,
+`--pause-after` and `--pause-if-changes` do not fit a queue and are refused; an empty or missing DIR is a usage error.
+
+The record is `<builds_dir>/queues/<queue>/queue.json` (what the queue reads again: it goes on at the ticket in hand) and `SUMMARY.md` (what you read: each ticket with its
+state, outcome, branch, cost and the path of its `.factory/CHANGE-REVIEW.md`, then the git commands to look at, merge or drop the chain). `factory status
+<queue>` (the queue's name, printed first, or the tickets' directory) shows each ticket as `done complete`, `stopped partial`, `running` or `waiting`, with its
+branch. The exit status is 0 when every ticket was delivered complete, 2 when the queue stopped or left a ticket out for you to decide, and 1 when a ticket's
+run failed or was refused.
+
+### Continuing a delivered change: `--revise` and `--refresh`
+
+`factory change --revise RUN_OR_BRANCH "<feedback>" [PATH]` is for what you want changed after you read the delivered branch ("rename the flag", "this misses the empty
+file"). `RUN_OR_BRANCH` is the slug of the finished run or the branch it delivered (`factory/x`, or the `-partial` one); the feedback is text or `@path/to/file.md`.
+It is an ordinary change run whose request is the feedback and whose base is the **tip of that branch**, so the run's commits are added to the same branch: the
+delivery is a fast-forward (the factory's one write is that ref), no delivered commit is rewritten, and your own branch is never touched. The budget, the gates, the
+review and the outcome rules are those of any change run (`--budget`, `--profile`, `--test-cmd`, `--no-deliver` and `factory deliver <slug>` work as they do there; `--from` and
+`--queue` do not fit and are refused). The run is named `<first run>-rev<N>`; revising the branch again finds the last revision by the branch name.
+
+What carries over: the earlier change's criteria are put after the project's own PRD in `.factory/base/docs/PRD.md` (the PRD writer is told the earlier request), so the
+new criteria are numbered after them and `Changes:` names the ones the feedback makes false; every hidden check of the earlier run (also one that failed at its ship) runs again as
+regression, except those whose criterion `Changes:` names, which are retired through the plan review as in any change; the fidelity units are the feedback's statements.
+The write-up (`.factory/CHANGE-REVIEW.md`, and `docs/changes/<slug>/CHANGE.md` for a project the factory built) says it is revision N of the change, with the earlier request
+and the feedback. A revision that ends **partial** is not added to the branch: it goes to its own `<branch>-rev<N>-partial` branch and the delivered one stays as it was.
+
+Refused, with a sentence and nothing spent: a run that has not finished or delivered nothing; a branch that no longer exists; a branch that is not at the commit the
+factory delivered (you or someone committed on it: `--accept-tip` builds on the branch as it is and keeps those commits; a branch that no longer contains the delivered
+commit, rewritten, is refused whatever the flag); a feedback that is empty; a PATH that is not the repository the change was made on. The chain's record is
+`state["change"]["revises"]` in the run's state. A revision needs the earlier run's workspace and hidden-check store on this machine (they are read, never written).
+
+`factory change --refresh RUN_OR_BRANCH [PATH]` is for a base that moved after delivery. The base (the project's HEAD, or `--from REV`, which must be on a branch) is **merged**
+into the delivered tip in the run's own clone: a merge commit whose first parent is the tip, so nothing delivered is rewritten and nothing is forced. The tests, gates and hidden
+checks of the earlier change then run on that merged tree, and the run is delivered to the same branch as a fast-forward. A conflict is not resolved by code: the merge commit keeps the
+conflict markers (as `git commit` in a conflicted merge would), the project's tests are red there, and the run is a red-baseline run whose request carries the conflicted files and
+each side's log, so the implement session resolves them and the normal review follows. The same happens when a clean merge turns the tests or a check red. A merge that is clean
+and green needs no edit and the merge commit itself is delivered once the final gate and the checks pass on it. The first criterion of a refresh is the gate's (the merged tree's
+tests pass, `US-<n>.1`); the outcome is `complete` only when everything passes on the merged tree and no conflict marker is left in a file the merge conflicted in. A branch that already
+The PRD writer is told that criterion in its words on every writing, a revision included, and the plan review is told it is not a plan problem. The brief-to-spec check of the request is not run for a refresh (the request is the factory's own text; `--revise` keeps it). contains the base is refused ("nothing to bring in"). Where this stops: the merge-commit history keeps the conflicted commit before the fix (as any merge with conflicts committed does),
+and only one base is brought in per run.
+
+The bench codes of the change reasons are `undiscriminated`, `clean_scenarios`, `no_regression_suite`, `clean_red` and `clean_unsound`.
+
+### A refused delivery, and `factory deliver`
+
+A delivery is refused, and the run is not failed and its outcome stands, when: the ref is not under `refs/heads/factory/` or `refs/factory/`; the path is
+not the top level of a git repository (a bare repository is accepted) or the repository does not use sha1 names; the ref exists and is neither the
+commit being delivered (then delivery is simply ok) nor the commit delivered before; the delivery would not be a fast-forward of that; or the ref is
+checked out in the work tree or a linked worktree. The refusal and its one-line reason are recorded: `factory status <slug>` prints `delivery:  REFUSED`
+with the reason, a `retry:` line and the `by hand:` command, which does the same fetch yourself.
+
+`factory deliver <slug> [--as REF]` delivers the clean branch of a finished change run: after `--no-deliver`, or after a refusal. `--as` names the
+branch to make, under `factory/` (`factory/leap-day-2`; the default is the one the run chose). Nothing is delivered for a run that did not end, a clean
+tree that was not verified, or a ref outside the factory's names. It exits 0 when the change is delivered and 1 otherwise, and a refusal is recorded
+too. When the change is to a project the factory built and its outcome is complete, delivering it writes the store for the next change (below).
+
+### A kill and a resume
+
+`factory resume <slug>` goes on from where the run stopped, and the limits are read from `config.toml` again. The intake and the survey each survive a
+kill between their commit and their checkpoint. Ship can be run again: the gate and the scenarios are judged again, the clean branch is rebuilt to the
+same commits, and a ref already at the delivered commit is ok. The commit a delivery means to make is written to the state before the fetch; a resume
+passes it as the commit the ref may already be at, so a kill after the fetch is resumed without the delivery refusing itself. A resume delivers under the
+name the run began with (`factory/<slug>` or `-partial`), even when its outcome would now choose the other, and the report says so. `resume --retry`
+continues a failed run once its cause is fixed.
+
+### Changes to a project the factory built
+
+A project the factory built is recognised by its `.factory/contract.json` and `docs/PRD.md` (kind `A` when its finished run is on this machine, `A-lite`
+when only the files are). It differs in four ways.
+
+- The survey of an `A` project is its own PRD, with no session, when its contract is green.
+- Criterion ids number on from its PRD (story after the last), and `Changes:` names ids of that PRD.
+- The regression suite is its old run's hidden store (kind `A` only): scenarios of the criteria `Changes:` names are retired, and the rest run on the
+  project as it was and, at ship, on the delivered tree.
+- The clean branch ends with one record commit: `docs/changes/<slug>/PRD.md` (the change PRD) and `docs/changes/<slug>/CHANGE.md` (the request, the
+  kind, what it alters, the criteria, the ids of the hidden checks and the files of the change). Nothing in it depends on time or cost, so the commit
+  is the same every time ship runs. The run's own measures stay in `docs/FACTORY-REPORT.md` on the work branch. The project's own `docs/PRD.md` is as it was.
+
+**The store for the next change.** When such a change is delivered and its outcome is complete, the scenarios that passed at ship (the old store's kept
+ones plus this run's own) become the store the next change reads. The old store is moved aside to `<name>.before-<slug>` in the same directory, never
+deleted. A partial change writes nothing, because its passing scenarios may describe behaviour you will not merge. With `--no-deliver` or a refused
+delivery nothing is written until `factory deliver` succeeds for a complete run.
+
+### What a change costs
+
+A change is a smaller run than a build, and its cap is `change_budget_usd` unless `--budget` says otherwise. In this project's own trial runs, small
+changes on small projects have cost cents to tens of cents on the `cheap` profile. That is what was seen, not a promise. This repository documents no measured
+cost for other changes, and the cap is what bounds the spend.
 
 ## Gates
 
@@ -39,7 +360,7 @@ after the plan reviewer has approved the PRD (or the revisions ran out) and befo
 scenarios, which are written from that PRD. A wrong specification is the one failure the scenarios cannot catch.
 
     [gates]
-    after_plan_review = "auto"      # "auto" (default), "pause" or "shadow"
+    after_plan_review = "auto"      # "auto" (default), "pause", "pause_if_changes" (a change run only) or "shadow"
 
 `factory new --pause-after plan_review` sets `pause` for one run (it is kept in the run state as `gates`; the run's own
 setting wins over `config.toml`). A paused run writes `paused` (`gate`, `next`, `at`) into `state.json`, checkpoints,
@@ -212,3 +533,22 @@ Code run `/plugin marketplace add <path to the clone>` then
 `claude plugin marketplace add <path to the clone>` and
 `claude plugin install factory@software-factory`. Sources and licences are in
 `plugin/PROVENANCE.md`.
+
+### The operator plugin
+
+`plugin-ops/` (plugin `factory-ops`) is for the person, or the agent, who drives the factory from a Claude Code session. It is never loaded into a
+build's sessions. Its skills are short instructions with exact commands, and no Python needs editing to use them:
+
+- `factory-ops:start-product`: a short interview for what only the owner knows, the stack, the profile and the cost cap said before the start, then `factory new`.
+- `factory-ops:change-repo`: a ticket turned into the request of `factory change`, the checks on the repository, and how to inspect, merge or discard the delivered branch.
+- `factory-ops:read-run`: `factory status`, the report, the event log, `complete` and `partial` and their reasons.
+- `factory-ops:ticket-queue`: several tickets for one repository run in order with `factory change --queue`, the ceiling said first, each stop handled with the command the factory prints.
+- `factory-ops:resume-and-gates`: `resume`, `resume --retry`, `approve`, `reject`, `another-round` and `stop`, and budgets.
+- `factory-ops:measure`: `factory bench` with a spend ceiling, and reading its report.
+
+`.claude-plugin/marketplace.json` lists the three plugins of this repository (`factory`, `factory-stack`, `factory-ops`), each with a `source`
+directory. Add the marketplace from a clone and install `factory-ops` as the paragraph above does for `factory`
+(`/plugin marketplace add <path to the clone>`, then `/plugin install factory-ops@software-factory`); Claude Code's own documentation has the rest.
+Every skill says that real builds cost money and names the cap, that the factory pushes nothing, and that the hidden-check store and the
+bench scenarios are never to be read. A test (`PluginOpsFiles`) parses every `factory` command in a fenced block of these skills with the real
+argument parser, so a skill cannot name a command or a flag the CLI lacks.

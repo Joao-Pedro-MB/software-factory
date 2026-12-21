@@ -29,7 +29,7 @@ import time
 # only), the modes it accepts, what the operator can choose there, what to read
 GATES = {
     "after_plan_review": {"edge": ("plan_review", "scaffold"), "flag": "plan_review",
-                          "modes": ("auto", "pause", "shadow"), "choices": ("approve", "reject"),
+                          "modes": ("auto", "pause", "pause_if_changes", "shadow"), "choices": ("approve", "reject"),
                           "waiting": "the plan passed plan review and waits for you",
                           "reject_to": "prd",
                           "read": ("docs/PRD.md", "docs/decisions.md", "docs/research.md")},
@@ -104,7 +104,10 @@ def notify(ctx, event: str, state: dict) -> None:
                 os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
                 proc.kill()
-            proc.wait()
+            try:   # reaped within a bound: a child that cannot be killed must not stall the run
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
     except FileNotFoundError:
         reason = "not found"
     except Exception as e:   # a permission error, a bad executable, anything: named by its type only
@@ -136,7 +139,7 @@ def evaluate(ctx, state: dict, node: str, nxt: str) -> dict | None:
         how = mode(ctx.cfg, state, name)
         if how == "pause":
             return {"gate": name, "reasons": reasons(ctx, state, name)}
-        if how == "pause_if_partial" and (found := reasons(ctx, state, name)):
+        if how in ("pause_if_partial", "pause_if_changes") and (found := reasons(ctx, state, name)):
             return {"gate": name, "reasons": found}
     return None
 
@@ -150,16 +153,22 @@ def shadow(ctx, state: dict, node: str, nxt: str) -> dict | None:
         if g["edge"] != (node, nxt) or mode(ctx.cfg, state, name) != "shadow":
             continue
         found = reasons(ctx, state, name)
-        return {"gate": name, "would_pause": bool(found) if name == "before_ship" else True, "reasons": found}
+        return {"gate": name, "would_pause": bool(found) if name == "before_ship" or (name == "after_plan_review" and state.get("change")) else True,
+                "reasons": found}
     return None
 
 
 def reasons(ctx, state: dict, gate: str) -> list[str]:
     """Why the gate's next step would be partial; empty for a gate with no such notion. When they cannot be worked out,
     that is itself a reason: a gate set to ask the operator never lets the run through for want of an answer."""
+    from . import change, nodes   # the graph imports this module, and the nodes import the graph
+    if gate == "after_plan_review":   # only a change run has reasons here: the behaviour its plan changes
+        try:
+            return [str(r)[:300] for r in change.plan_change_reasons(state)][:MAX_REASONS]
+        except Exception:
+            return ["the behaviour this plan changes could not be worked out"] if state.get("change") else []
     if gate != "before_ship":
         return []
-    from . import nodes   # the graph imports this module, and the nodes import the graph
     try:
         return [str(r)[:300] for r in nodes.reasons_before_ship(ctx, state)][:MAX_REASONS]
     except Exception:
@@ -184,10 +193,9 @@ def waiting_text(state: dict, gate: str) -> str:
 
 
 def reads(state: dict, gate: str) -> tuple[str, ...]:
-    """What the operator should read at the gate: not the research notes of a run that made none. A change run (an existing project and
-    an issue) has no decisions or research notes: the plan gate shows the specification, the issue and the project's conventions."""
-    if state.get("mode") == "change" and gate == "after_plan_review":
-        return ("docs/PRD.md", "docs/IDEA.md", ".factory/project.md")
+    """What the operator should read at the gate: not the research notes of a run that made none."""
+    if state.get("change") and gate == "after_plan_review":   # a change run has no research and no decisions: it has the survey
+        return ("docs/PRD.md", "docs/SURVEY.md")
     return tuple(r for r in GATES[gate]["read"] if not (r == "docs/research.md" and _skipped(state, "skip_research")))
 
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import errno
 import os
+import secrets
 import stat
 from pathlib import Path
 
@@ -430,10 +431,21 @@ def ensure_dir(root: Path, r: str | bytes | os.PathLike) -> None:
     os.close(_walk_to(root, _parts(r), create=True))
 
 
-def write(root: Path, r: str | bytes | os.PathLike, data: str | bytes, *, append: bool = False) -> None:
+def _sync_dir(fd: int) -> None:
+    """fsync a directory descriptor so a rename in it survives a power loss. Best effort: a filesystem that cannot
+    fsync a directory (EINVAL, ENOTSUP, EBADF ...) must not fail the run."""
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+
+
+def write(root: Path, r: str | bytes | os.PathLike, data: str | bytes, *, append: bool = False, sync: bool = False) -> None:
     """Write a regular file below `root`. Missing parents are created; a parent that is a symlink or a file is
     Unsafe and nothing happens. An existing entry that is not a regular file (link, FIFO, directory) is removed,
-    not followed or opened. The file is opened without following links and without blocking."""
+    not followed or opened. The file is opened without following links and without blocking. With `sync` the data
+    is flushed and fsync'ed before the file is closed (for a temporary file that is about to be `replace`d, so a
+    power loss cannot leave the renamed file empty)."""
     parts = _parts(r)
     if not parts:
         raise NotRegular("not a regular file")
@@ -457,6 +469,49 @@ def write(root: Path, r: str | bytes | os.PathLike, data: str | bytes, *, append
         if not append:
             f.truncate(0)
         f.write(raw)
+        if sync:
+            f.flush()
+            os.fsync(f.fileno())
+
+
+def open_regular(root: Path, r: str | bytes | os.PathLike) -> int:
+    """An open read-write descriptor on the regular file `root/r`, made if missing, for whoever keeps the descriptor
+    for a while (a `flock`). Like `write`, no component is followed (the last one is opened with `O_NOFOLLOW`,
+    the parents with `_walk_to`), an existing entry that is not a regular file is removed first, and a descriptor
+    that is not on a regular file is closed and refused. The file is not truncated. The caller closes the fd."""
+    parts = _parts(r)
+    if not parts:
+        raise NotRegular("not a regular file")
+    pfd = _walk_to(root, parts[:-1], create=True)
+    try:
+        name = parts[-1]
+        try:
+            st = os.stat(name, dir_fd=pfd, follow_symlinks=False)
+        except FileNotFoundError:
+            st = None
+        if st is not None and not stat.S_ISREG(st.st_mode):
+            _remove_at(pfd, name)
+        fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o644, dir_fd=pfd)
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise NotRegular("not a regular file") from None
+        raise
+    finally:
+        os.close(pfd)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise NotRegular("not a regular file")
+    return fd
+
+
+def names_fd(root: Path, r: str | bytes | os.PathLike, fd: int) -> bool:
+    """Whether `root/r` (no link followed) is, right now, the very file `fd` is open on (same device and inode)."""
+    try:
+        st = lstat(root, r)
+    except (Unsafe, OSError):
+        return False
+    me = os.fstat(fd)
+    return st is not None and (st.st_dev, st.st_ino) == (me.st_dev, me.st_ino)
 
 
 def write_quiet(root: Path, path: Path, data: str, *, append: bool = False) -> None:
@@ -469,12 +524,58 @@ def write_quiet(root: Path, path: Path, data: str, *, append: bool = False) -> N
 
 def replace(root: Path, src: str | bytes | os.PathLike, dst: str | bytes | os.PathLike) -> None:
     """Atomically rename `root/src` over `root/dst`, both in the same directory, no link followed in the directory
-    path. Unsafe when the directory is reached through a link."""
+    path, then fsync the directory (best effort) so the rename itself survives a power loss. Unsafe when the
+    directory is reached through a link."""
     sp, dp = _parts(src), _parts(dst)
     if not sp or not dp or sp[:-1] != dp[:-1]:
         raise Unsafe(errno.EPERM, "both paths must be in one directory")
     pfd = _walk_to(root, sp[:-1])
     try:
         os.rename(sp[-1], dp[-1], src_dir_fd=pfd, dst_dir_fd=pfd)
+        _sync_dir(pfd)
     finally:
         os.close(pfd)
+
+
+def atomic_write(path: Path, data: str | bytes) -> None:
+    """Replace the file `path` (a store or state file the orchestrator owns, not one an agent can write) whole and
+    atomically: the data goes to a temporary file of its own beside it (`.<name>.<pid>.<random>.tmp`, created new and not
+    through a link), is flushed and fsync'ed, and is renamed over `path`; the directory is then fsync'ed (best effort). A kill, a
+    crash or a power loss leaves the old file or the new one, never a truncated or empty one. If anything fails the temporary
+    file is removed and the old file stays. The mode of an existing file is kept; a new file gets the usual 0o666 minus the
+    umask. Writers of the same file, in this process or others, never share a temporary: each publishes the whole of its own
+    data and the last rename wins (there is no merging: a writer that must not lose the other's change takes a lock first). A
+    temporary that a killed process left is never read as the file, and no later write touches it."""
+    path = Path(path)
+    raw = data if isinstance(data, bytes) else text(data).encode("utf-8")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+    try:
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+    except OSError:
+        mode = None
+    made = False
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o666)
+        made = True
+        with os.fdopen(fd, "wb") as f:
+            if mode is not None:
+                os.fchmod(f.fileno(), mode)
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        if made:   # (a name that was taken is not ours to remove)
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        raise
+    try:
+        dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        return
+    try:
+        _sync_dir(dfd)
+    finally:
+        os.close(dfd)

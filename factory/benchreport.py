@@ -125,6 +125,8 @@ def _group(cfg: dict, sweep_dir: Path, idea: str, variant: str, items: list[dict
             "stacks": sorted({r["stack"] for r in mine if isinstance(r.get("stack"), str)}),
             "partials": dict(sorted(Counter(c for r in mine for c in r.get("partial_reasons") or []).items())),
             "red_checks": dict(sorted(sum((Counter(r.get("red_checks") or {}) for r in mine), Counter()).items())),
+            "mean_session_s": (lambda xs: sum(xs) / len(xs) if xs else None)(figures("session_s")),   # from node_seconds, as the row kept it (older rows: none)
+            "mean_gate_s": (lambda xs: sum(xs) / len(xs) if xs else None)(figures("gate_s")),
             "sessions": sum(r.get("sessions") or 0 for r in mine), "denials": sum(r.get("denials") or 0 for r in mine),
             "has_quality": any(k in r for r in mine for k in bench.NEW_ROW_KEYS),
             "per_trial_cost": cost / n if n else None, "per_trial_wall": wall / n if n else None,
@@ -143,6 +145,9 @@ def build(cfg: dict, sweep: str) -> dict:
     manifest = bench.read_manifest(sweep_dir, sweep, reading=True)
     unreadable = list(manifest.get("unreadable", []))   # an item or a row the reader does not understand is listed, and never blocks the rest
     rows = bench.read_rows(sweep_dir, manifest, repair=False, unreadable=unreadable)
+    if manifest.get("kind") == "change":   # a sweep of ticket cases has a report of its own
+        from . import benchchange
+        return benchchange.build_report(sweep, manifest, rows, unreadable)
     groups = [_group(cfg, sweep_dir, i, v, [x for x in manifest["items"] if x["idea"] == i and x["variant"] == v], rows)
               for i in manifest["ideas"] for v in manifest["variants"]]
     commits = Counter(r["factory_commit"] for r in rows.values() if isinstance(r.get("factory_commit"), str))
@@ -223,6 +228,9 @@ def comparison(a: dict, b: dict) -> tuple[str, str]:
 
 
 def markdown(rep: dict) -> str:
+    if rep.get("kind") == "change":
+        from . import benchchange
+        return benchchange.markdown(rep)
     groups = rep["groups"]
     out = [f"# Bench report: {md_cell(rep['sweep'])}", ""]
     if rep["profile"]:
@@ -263,16 +271,18 @@ def markdown(rep: dict) -> str:
     if any(g["has_quality"] for g in groups):
         out += ["", "## What the builds recorded", "", "From each trial's row: the stack it was built with, the median coverage and "
                 "mutation score the gate measured (blank: none was measured), why the partial builds are partial (a count of builds "
-                "per reason), the outcomes of the red check, and the sessions and the calls they were denied. Rows written before "
+                "per reason), the outcomes of the red check, the sessions and the calls they were denied, and the mean seconds per trial "
+                "spent in sessions and in the gate (every stage, the setup and the mutation check). Rows written before "
                 "these fields existed are blank.", "",
-                "| idea | variant | stack | median coverage % | median mutation score % | partial reasons | red checks | sessions | denied calls |",
-                "|---|---|---|---|---|---|---|---|---|"]
+                "| idea | variant | stack | median coverage % | median mutation score % | partial reasons | red checks | sessions | denied calls | mean session s | mean gate s |",
+                "|---|---|---|---|---|---|---|---|---|---|---|"]
         for g in groups:
             if g["finished"]:
                 out.append(f"| {md_cell(g['idea'])} | {md_cell(g['variant'])} | {md_cell(', '.join(g['stacks']))} "
                            f"| {_fig(g['median_coverage'])} | {_fig(g['median_mutation'])} "
                            f"| {md_cell('; '.join(f'{k} {v}' for k, v in g['partials'].items()))} "
-                           f"| {md_cell('; '.join(f'{k} {v}' for k, v in g['red_checks'].items()))} | {g['sessions']} | {g['denials']} |")
+                           f"| {md_cell('; '.join(f'{k} {v}' for k, v in g['red_checks'].items()))} | {g['sessions']} | {g['denials']} "
+                           f"| {_fig(g['mean_session_s'])} | {_fig(g['mean_gate_s'])} |")
     out += ["", "## Agreement between the factory's own holdouts and the owner's grading", "",
             "Definition: the factory's own holdout verdict is a pass when every one of its holdout scenarios passed; the owner's "
             "grading is a pass when every one of the owner's scenarios passed. A trial agrees when the two verdicts are the same. "
@@ -312,6 +322,9 @@ def markdown(rep: dict) -> str:
 
 
 def csv_text(rep: dict) -> str:
+    if rep.get("kind") == "change":
+        from . import benchchange
+        return benchchange.csv_text(rep)
     out = io.StringIO()
     w = csv.writer(out, lineterminator="\n")
     w.writerow(COLUMNS)
@@ -406,6 +419,8 @@ def compare(cfg: dict, sweep: str, against: str) -> dict:
     ideas whose text or scenarios changed between them (their numbers are not like for like) and the regressions. BenchError when a
     sweep is not there or is not what it should be."""
     a, b = build(cfg, sweep), build(cfg, against)
+    if a.get("kind") == "change" or b.get("kind") == "change":
+        raise bench.BenchError("--against compares sweeps of ideas: a sweep of ticket cases is read with its own report, and two are not compared yet")
     gb = {(g["idea"], g["variant"]): g for g in b["groups"]}
     ga = {(g["idea"], g["variant"]): g for g in a["groups"]}
     pairs = []

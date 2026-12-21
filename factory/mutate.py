@@ -132,7 +132,10 @@ def _skip_braces(text: str, i: int, language: str, f_prefix: bool) -> int:
 
 def _skip_string(text: str, i: int, language: str, f_prefix: bool = False) -> int:
     """The offset after the string literal that begins at the quote at `i`. Python: `f` strings hold `{expression}`; Kotlin: `${expression}`."""
-    quote = text[i] * 3 if text.startswith(text[i] * 3, i) else text[i]
+    if language == "go":   # Go has no triple-quoted string: `""` is an empty string and "`" a raw one, whatever follows
+        quote = text[i]
+    else:
+        quote = text[i] * 3 if text.startswith(text[i] * 3, i) else text[i]
     if language == "go":
         return _skip_quoted(text, i, quote, escapes=quote != "`", multiline=quote == "`")
     if language == "python":

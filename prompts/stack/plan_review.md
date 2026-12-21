@@ -14,7 +14,9 @@ names the missing section) and says what to write instead.
 
 1. Is every module assigned to exactly one layer or to the composition root,
    with no dependency from `domain` to another layer and none from
-   `application` to `adapters`?
+   `application` to `adapters`? Does no signature in the technical design or
+   a port use a type its layer may not import (a file, stream or driver type in
+   `domain` or `application`)?
 2. Does every port state its contract: inputs, outputs, errors, idempotency?
 3. Is every abstraction (port, interface, strategy, base type) justified by a
    stated variation point, a test seam at an I/O boundary, or an invariant it

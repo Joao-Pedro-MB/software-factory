@@ -10,8 +10,7 @@ are dated and refer to a factory commit. They are records of what happened then,
 | `2026-12-05-first-stack-builds.md` | The first real builds with stacks at the cheap profile: a Python ledger, a Go sessionizer and a Kotlin inventory, with cost, time, denied calls and what each build got wrong |
 | `2026-12-05-builds-on-the-finished-gate.md` | The same three ideas rebuilt after the third hardening and the mutation check, with two review rounds: cost per node, mutation-check numbers, review findings |
 | `2026-12-06-builds-with-postgres.md` | One brief (`orders-pg`) built once per stack against the Postgres service: all three passed the owner's 18 scenarios and shipped `partial`; what the builds and the factory got wrong |
-| `2026-12-07-first-change-runs.md` | The first two `factory change` runs, on a toy project with a local remote: an issue from a file to a pushed branch, and an issue fetched from a stand-in forge to a draft pull request, with an instruction planted in a comment |
-| `2026-12-07-change-run-local-simple-rag.md` | The first `factory change` run on a real project (a local RAG program): bm25s and FAISS in place of hand-written search, complete in 37 minutes for $6.23, the slow real-model tests passing on the result |
+| `2026-12-19-complete-builds.md` | Builds that ended `complete` with every owner scenario passing: Python, Go with Postgres, Kotlin, and a medium-size product on its second build; what closed the gap between the two medium builds, and what these builds do not show |
 
 ## Research reports
 

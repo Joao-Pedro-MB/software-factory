@@ -1,0 +1,12 @@
+# Metadata only. The factory is run from a clone as `bin/factory`: its prompts, stacks, `config.toml` and plugin sit
+# beside the package and are found from the clone, so it is not built into a wheel and no console script is declared
+# (`bin/factory` is a shell wrapper that runs `python3 -P -m factory` with the clone on PYTHONPATH).
+# The version is `factory.__version__`; tests/test_version.py fails when the two differ.
+[project]
+name = "software-factory"
+version = "0.1.0"
+description = "A local orchestrator that builds software from an idea with Claude sessions, gated by real tests, hidden checks and review"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"   # `tomllib` is the oldest feature the code needs
+dependencies = []

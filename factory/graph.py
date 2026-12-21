@@ -7,16 +7,23 @@ the graph can run forever.
 """
 from __future__ import annotations
 
+import copy
 import time
 from typing import Callable
 
-from . import gates
+from . import gates, limits, loginwait, timings
 from .safefs import text
 
 END = "END"
 FAILED = "FAILED"
 STOPPED = "STOPPED"   # the operator stopped the run at a gate: nothing shipped, nothing failed, nothing to retry
 TERMINAL = {END, FAILED, STOPPED}
+# What an implement attempt changes in the state before it has ended, kept together: the run and the attempt it counts, the gate claims it made, what it recorded
+# of the failure of its gate (and the report, the signatures and the one extra attempt a hidden check grants). A node that is cut off by an interrupt is run again
+# from its start on resume, so every one of these is put back to what it was when the node began (the cost, the log and the other keys stay). The node's own
+# retries, the review rounds and the plan revisions are changed only when a node ends or fails, so an interrupt never moves them.
+ATTEMPT_STATE = ("implement_runs", "issue_attempts", "gate_claims", "failure_sigs", "holdout_hint_used", "gate_failure", "gate_failure_kind", "attempt_report", "leftover_told", "attempt_inflight", "attempt_handbacks")
+MAX_OUTAGE_TRIES = 200   # the tries of one node in a dead network, whatever the pause (a pause of 0 must not make the wait last for ever or be spent in a second)
 MAX_BACKOFF_S = 600   # the longest pause between two tries of a node after an outage
 
 
@@ -56,19 +63,24 @@ class Graph:
         state.setdefault("history", [])
         state.setdefault("steps", 0)
         state.setdefault("infra_retries", {})   # outages, counted apart from the node's own retries
+        timings.begin(ctx, state)   # a new segment of the run's wall time
         max_retries = ctx.cfg["max_node_retries"]
         max_infra = ctx.cfg.get("max_infra_retries", 4)
         backoff = ctx.cfg.get("infra_backoff_s", 30)
+        wait_bound = ctx.cfg.get("infra_wait_s", 0)   # how long an API outage is waited out in all, past the counted tries (0: only the counted tries)
 
         while state["node"] not in TERMINAL and not gates.waiting(state):   # a paused run waits for `factory approve`
             node = state["node"]
-            if state["steps"] >= max_steps:
+            if limits.pending(state) and self._limit_wait(ctx, state, node, fresh=False) == "fail":   # resumed in the middle of a wait
+                break
+            if state["steps"] - limits.steps_refunded(state) >= max_steps:   # a failed session that was waited out is no step
                 self._fail(ctx, state, f"step limit {max_steps} reached at node {node}")
                 break
             if self.skip and (skipped := self.skip(state, node)):
                 self._skip(ctx, state, node, *skipped)   # no step, no session, no node_start or node_end: it did not run
                 continue
             state["steps"] += 1
+            counted = {k: copy.deepcopy(state[k]) for k in ATTEMPT_STATE if k in state}   # what the node may charge before it ends: given back if it is cut off
             ctx.log(f"▶ {node}")
             started = time.time()
             self._event(ctx, "node_start", node=node, step=state["steps"])
@@ -80,9 +92,25 @@ class Graph:
                 break
             except RunStopped as e:
                 self._end(ctx, node, started, state, error=f"stopped: {text(e)}")
+                if loginwait.wanted(ctx, state, node, e):   # a stored login about to lapse: waited out and renewed, on no counter, no step and no attempt
+                    self._give_back(state, counted)
+                    limits.refund_step(state)
+                    ctx.checkpoint(state)   # before the sleep: a kill or an interrupt leaves the node to run again from its start
+                    try:
+                        outcome = loginwait.handle(ctx, state, node, e)
+                    except KeyboardInterrupt:
+                        ctx.checkpoint(state)
+                        raise
+                    if outcome == "retry":
+                        ctx.checkpoint(state)
+                        continue
+                    self._fail(ctx, state, f"{node}: {outcome}", machine=True)
+                    break
                 self._fail(ctx, state, f"{node}: {text(e)}", machine=isinstance(e, MachineStopped))
                 break
             except KeyboardInterrupt:   # the operator stopped the run: keep what was done, then let it propagate
+                self._give_back(state, counted)
+                limits.refund_step(state)   # the step stays counted (the next log has a number of its own: this session was paid for) but is not one of the bound's
                 self._end(ctx, node, started, state, error="interrupted")
                 ctx.checkpoint(state)
                 raise
@@ -96,23 +124,58 @@ class Graph:
                 msg = text(e) if isinstance(e, NodeError) else (
                     f"unexpected {type(e).__name__}" + (f": {text(e.strerror)}" if isinstance(e, OSError) and e.strerror else ""))
                 transient = isinstance(e, NodeError) and getattr(e, "transient", False)
+                if transient and getattr(e, "fault", "") == "sandbox":   # the sandbox wrapper could not start a command: the node runs again from its start, and takes no attempt of the issue with it
+                    self._give_back(state, counted)
                 counter = "infra_retries" if transient else "retries"
                 limit = max_infra if transient else max_retries
                 self._end(ctx, node, started, state, error=msg, transient=transient)
-                n = state[counter].get(node, 0) + 1
-                state[counter][node] = n
                 state["last_error"][node] = msg[-4000:]
                 state["history"].append({"node": node, "error": msg[:500]})
-                if transient:
-                    ctx.log(f"✗ {node} hit an outage (transient {n}/{limit + 1}): {msg[:300]}")
-                    if n > limit:
-                        self._fail(ctx, state, f"{node}: transient failures persisted ({n} in a row): {msg[:500]}")
+                if transient and getattr(e, "fault", "") == "limit":   # a usage limit is waited out, on no counter and no step; the probe may say it was an outage
+                    limits.refund_step(state)   # before the probe and the first pause: an interrupt there neither counts the step nor loses the session's cost
+                    ctx.checkpoint(state)
+                    outcome = self._limit_wait(ctx, state, node, fresh=True, model=getattr(e, "model", ""))
+                    if outcome == "fail":
                         break
-                    pause = min(MAX_BACKOFF_S, backoff * 2 ** (n - 1))
+                    if outcome == "retry":
+                        ctx.checkpoint(state)
+                        continue
+                    limits.refund_step(state, -1)   # the probe says it was an outage after all: an ordinary failure counts its step
+                n = state[counter].get(node, 0) + 1
+                state[counter][node] = n
+                if transient:
+                    ctx.log(f"✗ {node} hit {'a failure of the sandbox wrapper' if getattr(e, 'fault', '') == 'sandbox' else 'an outage'} (transient {n}/{limit + 1}): {msg[:300]}")
+                    outage = getattr(e, "fault", "") == "outage"
+                    pause = min(MAX_BACKOFF_S, backoff * 2 ** min(n - 1, 20))
+                    waited = state.setdefault("infra_waited_s", {})
+                    if outage:
+                        limits.refund_step(state)   # a try in a dead network is no step of the bound (its log keeps its own number)
+                    if outage and n > limit and pause > 0 and n <= MAX_OUTAGE_TRIES and waited.get(node, 0) + pause <= wait_bound:   # the counted tries are used up, the API is still down: wait on, within the bound
+                        limit = n
+                    if n > limit:
+                        if outage:
+                            self._fail(ctx, state, f"{node}: stopped for the environment, not for the build: the API could not be reached for "
+                                       f"{round(waited.get(node, 0) / 60)} minutes ({n} tries in a row). Nothing is wrong with the work done so far; "
+                                       f"when the network is back, continue with `factory resume {state.get('slug', '<run>')} --retry` "
+                                       f"(a bench sweep: `bench resume <sweep>`). Last error: {msg[:300]}", machine=True)
+                            break
+                        if getattr(e, "fault", "") == "sandbox":
+                            self._fail(ctx, state, f"{node}: stopped for the environment, not for the build: the sandbox wrapper could not start a command ({n} tries in a row; "
+                                       f"the wrapper's own message is in the run's errors.log). Nothing is wrong with the work done so far; "
+                                       f"continue with `factory resume {state.get('slug', '<run>')} --retry` (a bench sweep: `bench resume <sweep>`). "
+                                       f"Last error: {msg[:300]}", machine=True)
+                            break
+                        # only an API outage that lasts is the machine's (`fault` "outage" or "limit", carried by `AgentFailed`); a timeout, an untrusted ending or
+                        # an exit by signal can be the build's own doing (a hanging test, a session that kills its claude), and the bench scores it `failed`
+                        self._fail(ctx, state, f"{node}: transient failures persisted ({n} in a row): {msg[:500]}",
+                                   machine=getattr(e, "fault", "") in ("outage", "limit"))
+                        break
+                    waited[node] = waited.get(node, 0) + pause
                     ctx.checkpoint(state)   # before the pause: an interrupt (or a crash) loses nothing
                     ctx.log(f"  waiting {pause:g}s before trying {node} again")
                     try:
-                        getattr(ctx, "sleep", time.sleep)(pause)
+                        with timings.waiting(ctx, state, "outage"):
+                            getattr(ctx, "sleep", time.sleep)(pause)
                     except KeyboardInterrupt:
                         ctx.checkpoint(state)
                         raise
@@ -127,7 +190,10 @@ class Graph:
                 raise ValueError(f"node {node} routed to unknown node {nxt!r}")
             state["retries"].pop(node, None)
             state["infra_retries"].pop(node, None)
+            state.get("infra_waited_s", {}).pop(node, None)
+            state.get("login_waits", {}).pop(node, None)
             state["last_error"].pop(node, None)
+            limits.settled(state)
             state["history"].append(
                 {"node": node, "next": nxt, "secs": round(time.time() - started, 1),
                  "cost_usd": round(state.get("cost_usd", 0.0), 4)}
@@ -143,8 +209,35 @@ class Graph:
             ctx.checkpoint(state)
         if state["node"] in TERMINAL:
             self._verdict(ctx, state)
+        timings.tick(ctx, state)
         ctx.checkpoint(state)
         return state
+
+    @staticmethod
+    def _give_back(state: dict, counted: dict) -> None:
+        """Put the run, attempt and step counters of `ATTEMPT_STATE` back as they were when the node began (it did not end: it is run again from its start)."""
+        for key in ATTEMPT_STATE:
+            if key in counted:
+                state[key] = counted[key]
+            else:
+                state.pop(key, None)
+
+    def _limit_wait(self, ctx, state: dict, node: str, *, fresh: bool, model: str = "") -> str:
+        """Wait out a usage limit (`limits.wait_out`). "retry": the node runs again. "outage": the probe says the limit is over, so for a session
+        that just failed it is an ordinary outage, and for a run that was resumed the node simply runs. "fail": the run ended here, as the
+        machine's failure or for budget. An interrupt in a pause is checkpointed (the deadline is in the state) and propagates."""
+        try:
+            outcome, why = limits.wait_out(ctx, state, node, fresh=fresh, model=model)
+        except KeyboardInterrupt:
+            ctx.checkpoint(state)
+            raise
+        if outcome == "stop":
+            self._fail(ctx, state, f"{node}: {why}; `factory resume {state.get('slug', '<slug>')} --retry` asks again (the wait bound starts anew)", machine=True)
+            return "fail"
+        if outcome == "budget":
+            self._fail(ctx, state, f"budget exceeded in {node}: {why}")
+            return "fail"
+        return "outage" if fresh and outcome == "outage" else "retry"
 
     def _skip(self, ctx, state: dict, node: str, nxt: str, reason: str) -> None:
         """A node this run does not run (an experiment flag): one `node_skipped` event and a history line, then the edge
@@ -168,6 +261,17 @@ class Graph:
             if hit and state.get("gate_passed") != hit["gate"]:
                 Graph._event(ctx, "gate_shadow", gate=hit["gate"], would_pause=hit["would_pause"],
                              n_reasons=len(hit["reasons"]), reasons=hit["reasons"])
+        except Exception as e:
+            Graph._nonfatal(ctx, "gate shadow", e)
+
+    @staticmethod
+    def _nonfatal(ctx, what: str, exc: BaseException) -> None:
+        """Say that a step that may never fail the run raised: one line in the run's errors file (`ctx.record_note`), with the
+        exception's type and the start of its message on one line. Recording is itself guarded: a context with no such hook, or
+        a hook that raises, leaves the run as it was."""
+        try:
+            message = " ".join(str(exc).split())[:200]
+            ctx.record_note(f"non-fatal error in {what}: {type(exc).__name__}: {message}")
         except Exception:
             pass
 
@@ -201,8 +305,8 @@ class Graph:
         try:
             from . import retro   # the retro imports the nodes, which import this module
             retro.run(ctx, state)
-        except Exception:
-            pass
+        except Exception as e:
+            Graph._nonfatal(ctx, "retro", e)
 
     @staticmethod
     def _fail(ctx, state: dict, reason: str, machine: bool = False) -> None:
@@ -221,5 +325,8 @@ def reopen(state: dict) -> None:
     state["node"] = state.pop("failed_at")
     state["retries"].pop(state["node"], None)
     state.get("infra_retries", {}).pop(state["node"], None)
+    state.get("infra_waited_s", {}).pop(state["node"], None)
+    state.get("login_waits", {}).pop(state["node"], None)
     state.pop("failure", None)
     state.pop("failure_machine", None)
+    limits.forget(state)   # the operator asked again: the bound on waiting for a usage limit starts anew

@@ -10,14 +10,15 @@ import dataclasses
 import json
 import math
 import os
-import signal
+import re
 import socket
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Sequence
 
-from . import procio, safefs
+from . import egress, procio, safefs
 from . import sandbox as sb
 from .sandbox import SESSION_ENV_KEEP, Policy, wrap
 
@@ -33,10 +34,15 @@ class LLMResult:
     infra: bool = False   # transient: nothing trustworthy came back, or the result carries a retryable API error status
     models: tuple = ()    # names of the models the result says answered (`modelUsage` keys); informational only
     meta: dict = field(default_factory=dict)   # sanitised turns and token counts (`session_meta`); informational only
+    idle: bool = False   # the session did nothing that proves a model worked: no readable output, or an error document with no cost and no ending of the model's own (`parse_result`); only such a failure may be the environment's
+    env: bool = False   # the session's command never started because the sandbox's memory scope could not be made (`sandbox.scope_failed`): the machine's, not the build's
+    egress: object = None   # what the egress proxy refused during this session (`egress.Report`); None when the session had no allow-list
+    fault: str = ""   # what the API failure was (`classify_fault`): "", "login", "credit", "limit" or "outage"; never set on a success
 
     def __post_init__(self) -> None:
         if self.ok:
             self.ran = True
+            self.fault = ""
 
 
 # API error statuses (`api_error_status` in the result document) worth waiting out: request timeout, rate limit and
@@ -47,6 +53,109 @@ TRANSIENT_STATUSES = frozenset({408, 429, *range(500, 600)})
 
 def transient_status(value: object) -> bool:
     return type(value) is int and value in TRANSIENT_STATUSES   # a bool, float or string from the session is not a status
+
+
+FAULTS = ("login", "credit", "limit", "outage")
+FAULT_WORDS = {"login": "the API refused the login", "credit": "the API reports that the account has no credit left",
+               "limit": "the API reports a usage or rate limit", "outage": "the API or the connection was down"}   # fixed words: a session's own text is never quoted
+AGENT_ENDINGS = ("error_max_turns", "error_max_budget_usd", "error_during_execution", "error_max_structured_output_retries")   # the model's own last words are in `result`
+_FAULT_WORDS_IN_TEXT = (   # in the order they are tried: what is said about the account before what is said about the load
+    ("credit", ("credit balance", "insufficient credit", "payment required")),
+    ("login", ("invalid api key", "please run /login", "oauth token has expired", "token has expired", "authentication_error",
+               "invalid authentication", "not logged in")),
+    ("limit", re.compile(r"(?:hit|reached|exceeded) your (?:[a-z0-9-]{1,12} ){0,2}limit"                    # "You've hit your weekly limit", "hit your session limit"
+                         r"|\b(?:usage|rate|weekly|daily|monthly|session|opus|sonnet|\d{1,2}-hour|five-hour)[ _]limit[ _]?(?:reached|exceeded|hit|error)"   # "5-hour limit reached", "usage_limit_reached"; not "the session limit is enforced"
+                         r"|\btoo many requests\b")),
+    ("outage", ("overloaded", "unable to connect", "connection error", "econnrefused", "econnreset", "etimedout", "enotfound",
+                "fetch failed", "socket hang up", "service unavailable", "internal server error", "bad gateway",
+                "connection_failed", "eai_again", "enetunreach", "ehostunreach", "econnaborted", "epipe",   # the CLI's own word for "no connection", and the codes DNS and a dead network give
+                "can't reach the api", "cannot reach the api", "check your internet", "network is unreachable", "name resolution")),
+)
+_FAULT_BY_STATUS = {401: "login", 402: "credit", 429: "limit"}
+
+
+def _fault_in(text: str) -> str:
+    low = text.lower()
+    return next((fault for fault, words in _FAULT_WORDS_IN_TEXT
+                 if (words.search(low) if hasattr(words, "search") else any(w in low for w in words))), "")
+
+
+API_HOST, API_PORT, PROBE_TIMEOUT_S = "api.anthropic.com", 443, 5.0
+
+
+def api_unreachable(env: dict | None = None, connect: Callable | None = None) -> str:
+    """"" when the API's host can be reached (a TCP connection opens: nothing is sent, so nothing about the project leaves), else one fixed-words line
+    on why not. The host is the one `ANTHROPIC_BASE_URL` names when it is set. Used only for a session that ended with no result the factory could read
+    and no fault it knew: the environment's failure when this says so, the session's own when it does not."""
+    import socket
+    from urllib.parse import urlsplit
+    env = os.environ if env is None else env
+    if routed_elsewhere(env):
+        return ""   # a proxy or another provider route is set: a direct connection to the API host says nothing about the sessions' own route
+    host, port = API_HOST, API_PORT
+    if base := env.get("ANTHROPIC_BASE_URL"):
+        try:
+            parts = urlsplit(base)
+            host = parts.hostname or host
+            port = parts.port or (80 if parts.scheme == "http" else 443)
+        except ValueError:
+            pass
+    if connect is None:
+        return _probe_in_child(host, port)
+    try:
+        connect((host, port), PROBE_TIMEOUT_S).close()
+    except socket.gaierror:
+        return "the API's name does not resolve (DNS)"
+    except OSError as e:
+        return f"the API cannot be reached ({type(e).__name__})"
+    return ""
+
+
+ROUTE_VARIABLES = ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+                   "CLAUDE_CODE_USE_FOUNDRY", "ANTHROPIC_FOUNDRY_BASE_URL")   # a proxy, or another provider's route: a session does not connect to the API host directly
+
+
+def routed_elsewhere(env: dict) -> bool:
+    return any(env.get(k) or env.get(k.lower()) for k in ROUTE_VARIABLES)
+
+
+_PROBE_SRC = ("import socket, sys\n"
+              "try:\n    socket.create_connection((sys.argv[1], int(sys.argv[2])), float(sys.argv[3])).close()\n"
+              "except socket.gaierror:\n    print('dns')\nexcept OSError as e:\n    print(type(e).__name__)\n")
+
+
+def _probe_in_child(host: str, port: int) -> str:
+    """The connection attempt in a process of its own, so that name resolution (which the socket timeout does not bound) is bounded too, and the
+    orchestrator is never blocked in it."""
+    try:
+        r = subprocess.run([sys.executable, "-I", "-c", _PROBE_SRC, host, str(port), str(PROBE_TIMEOUT_S)], capture_output=True, text=True,
+                           timeout=PROBE_TIMEOUT_S * 2, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return "the API cannot be reached (the check did not finish)"
+    said = r.stdout.strip()
+    if not said:
+        return ""
+    return "the API's name does not resolve (DNS)" if said == "dns" else f"the API cannot be reached ({safefs.text(said)[:40]})"
+
+
+def classify_fault(data: dict) -> str:
+    """What an API failure was, from the result document of a session that ended in an error: "login" (401), "credit" (402), "limit"
+    (429, or the CLI's `usage_limit_reached`), "outage" (408, any 5xx, a connection error) or "" (anything else, an ordinary failure). Pure.
+    The status wins; then the `api_error` word; then the words of `result`, unless the session ended by its own limits (`AGENT_ENDINGS`),
+    when `result` is the model's last message. The caller reads this from an error document only, never from a success."""
+    status = data.get("api_error_status")
+    if type(status) is int:
+        if status in _FAULT_BY_STATUS:
+            return _FAULT_BY_STATUS[status]
+        if status in TRANSIENT_STATUSES:
+            return "outage"
+    api_error = data.get("api_error")
+    if isinstance(api_error, str) and (fault := _fault_in(api_error[:200])):
+        return fault
+    result = data.get("result")
+    if isinstance(result, str) and data.get("subtype") not in AGENT_ENDINGS:
+        return _fault_in(result[:2000])
+    return ""
 
 
 MAX_MODELS, MAX_MODEL_NAME = 8, 100
@@ -76,8 +185,34 @@ def _count(value: object) -> int | None:
     return int(value) if 0 <= value <= MAX_COUNT else None
 
 
+MAX_USAGE_MODELS = 64   # more models than this in `modelUsage` and the object is not believed
+_MODEL_USAGE_KEYS = {"inputTokens": "tokens_in", "outputTokens": "tokens_out",
+                     "cacheReadInputTokens": "cache_read", "cacheCreationInputTokens": "cache_write"}
+
+
+def _model_tokens(usage: object) -> dict | None:
+    """The tokens of the whole session (the main thread and every subagent) from the result's `modelUsage`: the four
+    figures summed over its models. All or nothing, for the whole object: when it is empty, has more than
+    `MAX_USAGE_MODELS` entries, or one entry or one of its four figures is missing or not a bounded whole number (or a
+    sum is over `MAX_COUNT`), None. A sum over only the models that could be read would look complete and be short, and
+    taking some fields from here and the rest from `usage` would mix two sources, so the caller falls back to `usage`
+    for all four."""
+    if not isinstance(usage, dict) or not 0 < len(usage) <= MAX_USAGE_MODELS:
+        return None
+    total = dict.fromkeys(_MODEL_USAGE_KEYS.values(), 0)
+    for entry in usage.values():
+        if not isinstance(entry, dict):
+            return None
+        for src, dst in _MODEL_USAGE_KEYS.items():
+            if (n := _count(entry.get(src))) is None:
+                return None
+            total[dst] += n
+    return total if all(v <= MAX_COUNT for v in total.values()) else None
+
+
 def session_meta(data: dict) -> dict:
-    """What the result says about the session's use: turns and token counts. Data written by the session, so only
+    """What the result says about the session's use: turns and token counts (those of every model, subagents included,
+    when `modelUsage` is whole, else the main thread's from `usage`). Data written by the session, so only
     known keys with bounded whole numbers are kept; anything else (nested, negative, non-finite, oversized) is dropped.
     Informational only: nothing routes or budgets on it."""
     out: dict = {}
@@ -85,6 +220,10 @@ def session_meta(data: dict) -> dict:
         return out
     if (turns := _count(data.get("num_turns"))) is not None:
         out["turns"] = turns
+    # `usage` counts the main thread only; `modelUsage` counts the subagents too (several times as much in a review)
+    if (tokens := _model_tokens(data.get("modelUsage"))) is not None:
+        out.update(tokens)
+        return out
     usage = data.get("usage")
     if isinstance(usage, dict):
         for src, dst in _USAGE_KEYS.items():
@@ -99,6 +238,12 @@ DISALLOWED = [
     "Bash(git checkout*)", "Bash(git clean*)", "Bash(rm -rf /*)", "Bash(sudo *)",
     "Bash(curl *)", "Bash(wget *)",
 ]
+
+# `rm`, for the sessions that write code, when the sandbox is on (`nodes.rm_allowed`): the sandbox's write bounds are what contain it (the workspace and the
+# session's private home and /tmp; `.git` and everything else read-only), and these sessions can delete files through `find -delete` or `os.remove` already.
+# `rm -rf /*` stays denied above (`DISALLOWED`); the `rm *.git` lines keep `.git` out of the session's reach by name as well.
+RM_ALLOW = "Bash(rm *)"
+DISALLOWED_WITH_RM = ["Bash(rm *.git)", "Bash(rm *.git *)", "Bash(rm *.git/*)"]   # `.git` itself and what is under it, however it is addressed; `.gitignore` and `.github` are not `.git`
 
 # Denied as well when a session is allowed Bash as a whole (`--allowedTools Bash`, the `deny_list_shell` experiment): with
 # no allowlist, whatever was only absent from it must be named. The CLI evaluates deny rules before allow rules, so
@@ -121,17 +266,26 @@ DISALLOWED_NO_ALLOWLIST = [
 ]
 
 
+# Built-in plugins of the CLI that a `project` session must not load: `--setting-sources project` does not stop them, and this one reads an
+# `AGENTS.md` of the build repository into the session as instructions (seen on Claude Code 2.1.334 and 2.1.337). `sandbox-check --session`
+# is the check that a CLI upgrade has not added another way in.
+ISOLATED_OFF = ("cc-plugin-agents-md@builtin",)
+
+
+def isolated_settings(settings: str | None) -> str:
+    """The `--settings` JSON of a `project` session: `settings` (a JSON object, or None) with the plugins of `ISOLATED_OFF` switched off."""
+    doc = json.loads(settings) if settings else {}
+    if not isinstance(doc, dict):
+        raise ValueError("session settings must be a JSON object")
+    plugins = doc.get("enabledPlugins") if isinstance(doc.get("enabledPlugins"), dict) else {}
+    return json.dumps({**doc, "enabledPlugins": {**plugins, **{name: False for name in ISOLATED_OFF}}})
+
+
 ISOLATION_FLAGS = {
     "inherit": [],                                              # operator's CLAUDE.md, plugins, hooks, MCP
     "project": ["--setting-sources", "project", "--strict-mcp-config"],  # build-repo settings only
     "bare": ["--bare"],                                         # nothing; needs ANTHROPIC_API_KEY
-    # A change run (`nodes.isolation_of`; never a value `session_isolation` may have): the project is an existing repository whose own
-    # `.claude/settings.json` (hooks that run at session start and at every tool call, `permissions`, `env`, `apiKeyHelper`) and CLAUDE.md
-    # are data written by others, never configuration. In the sandbox the home is the session's private one, so the `user` source holds only
-    # what the orchestrator put there (the login copy; no settings file).
-    "change": ["--setting-sources", "user", "--strict-mcp-config"],
 }
-CONFIGURABLE_ISOLATION = ("inherit", "project", "bare")   # what `session_isolation` of config.toml may say
 
 
 def build_cmd(*, model: str, effort: str | None, schema: dict | None, tools: list[str],
@@ -149,7 +303,7 @@ def build_cmd(*, model: str, effort: str | None, schema: dict | None, tools: lis
         "--permission-prompts", "none",   # nobody answers prompts: a call that would prompt is denied at once
         "--max-budget-usd", f"{budget:.2f}",
         "--tools", ",".join(tools),
-        "--disallowedTools", *DISALLOWED, *(DISALLOWED_NO_ALLOWLIST if "Bash" in allowed else []),
+        "--disallowedTools", *DISALLOWED, *(DISALLOWED_NO_ALLOWLIST if "Bash" in allowed else []), *(DISALLOWED_WITH_RM if RM_ALLOW in allowed else []),
     ]
     if schema is not None:
         cmd += ["--json-schema", json.dumps(schema)]
@@ -169,6 +323,8 @@ def build_cmd(*, model: str, effort: str | None, schema: dict | None, tools: lis
         cmd += ["--plugin-dir", str(directory)]
     if not plugins:
         cmd += ["--disable-slash-commands"]
+    if isolation == "project":
+        settings = isolated_settings(settings)   # the build repository's AGENTS.md is no instruction source (`ISOLATED_OFF`)
     if settings:
         cmd += ["--settings", settings]   # the stop hook of the `stop_hook_tests` experiment (experiments.stop_hook_settings)
     if mcp_config:
@@ -185,6 +341,16 @@ def session_argv(cmd: list[str], cwd: Path, policy: Policy | None) -> list[str]:
 def session_env(policy: Policy | None) -> dict | None:
     """None means inherit the orchestrator's environment (no sandbox)."""
     return None if policy is None else sb.env(policy, dict(os.environ), keep=SESSION_ENV_KEEP)
+
+
+def root_of(cwd: Path, log_path: Path) -> Path:
+    return cwd if safefs.covers(cwd.resolve(), log_path.parent.resolve()) else log_path.parent   # state_dir is the orchestrator's
+
+
+def _cleanup_note(cwd: Path, log_path: Path, text: str) -> None:
+    """Say, beside the session's log, what its teardown could not do (`<log>-cleanup.txt`). Never raises."""
+    note = log_path.with_name(log_path.stem + "-cleanup.txt")
+    safefs.write_quiet(cwd if safefs.covers(cwd.resolve(), note.parent.resolve()) else note.parent, note, text + "\n", append=True)
 
 
 def claude_runner(prompt: str, *, model: str, schema: dict | None, tools: list[str],
@@ -216,17 +382,34 @@ def claude_runner(prompt: str, *, model: str, schema: dict | None, tools: list[s
         except (ValueError, OSError) as e:   # a home that cannot be prepared fails this session, not the run
             return LLMResult(ok=False, error=safefs.text(e))
         sandbox = dataclasses.replace(sandbox, session_config=config)
+    proxy, seen = None, None
     try:
+        if sandbox and sandbox.egress:   # an allow-list: the session has no network of its own; its proxy runs until it ends, however it ends
+            proxy, sandbox, cmd = egress.begin(sandbox, cmd)
         res = _run(cmd, prompt, cwd=cwd, timeout=timeout, log_path=log_path, sandbox=sandbox, env=env, budget=budget,
                    parse=parse or parse_result)
     finally:
-        if config is not None:
-            try:
-                sb.clear_session_home(config)
-            except Exception as e:   # whatever it is, it must never replace the session's result (and its cost); the next prepare removes what is left
-                note = log_path.with_name(log_path.stem + "-cleanup.txt")
-                safefs.write_quiet(cwd if safefs.covers(cwd.resolve(), note.parent.resolve()) else note.parent, note,
-                                   f"session config not fully cleared: {getattr(e, 'strerror', None) or type(e).__name__}\n")
+        try:   # the proxy's end may fail; the directory that holds the copied login is cleared whatever happens to it
+            if proxy is not None:
+                try:
+                    seen = proxy.stop()
+                except Exception as e:   # like the clearing below: it must neither replace the session's result (and its cost) nor its error
+                    try:   # what it refused before it failed to stop is still in its log: reported, not lost with the failure
+                        seen = proxy.report()
+                        seen = seen if isinstance(seen, egress.Report) else None
+                    except Exception:   # noqa: BLE001 (nothing here may replace the session's result)
+                        seen = None
+                    _cleanup_note(cwd, log_path, f"egress proxy did not stop cleanly: {getattr(e, 'strerror', None) or type(e).__name__}")
+                if seen is not None and seen.refused:   # kept even when the session raised: what a failed session was refused
+                    safefs.write_quiet(root_of(cwd, log_path), log_path.with_name(log_path.stem + "-egress.json"), json.dumps({"refused": [{"host": h, "port": p, "count": n} for h, p, n in seen.refused], "other": seen.other, "tunnels": seen.tunnels}) + "\n")
+        finally:
+            if config is not None:
+                try:
+                    sb.clear_session_home(config)
+                except Exception as e:   # whatever it is, it must never replace the session's result (and its cost); the next prepare removes what is left
+                    _cleanup_note(cwd, log_path, f"session config not fully cleared: {getattr(e, 'strerror', None) or type(e).__name__}")
+    if seen is not None and isinstance(res, LLMResult):
+        res.egress = seen
     return res
 
 
@@ -252,21 +435,22 @@ def _run(cmd: list[str], prompt: str, *, cwd: Path, timeout: int, log_path: Path
     open `/proc/<claude pid>/fd/1` of a pipe for reading and writing (read the real result, write a forged one), but
     it cannot open a socket that way (ENXIO). No thread is started, so nothing is alive at any later fork."""
     root = cwd if safefs.covers(cwd.resolve(), log_path.parent.resolve()) else log_path.parent   # state_dir is the orchestrator's
+    data = safefs.text(prompt).encode("utf-8", errors="backslashreplace")
     (out_p, out_c), (err_p, err_c) = socket.socketpair(), socket.socketpair()
     try:
         try:
+            argv = session_argv(cmd, cwd, sandbox)
             proc = subprocess.Popen(
-                session_argv(cmd, cwd, sandbox), cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=out_c.fileno(),
+                argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=out_c.fileno(),
                 stderr=err_c.fileno(), start_new_session=True, preexec_fn=sb.preexec() if sandbox else None,
             )
         finally:
             out_c.close()   # the child's ends: only the session holds them now
             err_c.close()
-        data = safefs.text(prompt).encode("utf-8", errors="backslashreplace")
         try:
             out, err = _talk(proc, out_p, err_p, data, timeout)
         except subprocess.TimeoutExpired as e:
-            os.killpg(proc.pid, signal.SIGKILL)  # kill claude *and* any test processes it spawned
+            procio.kill_group(proc)   # claude *and* any test processes it spawned; quiet when it is already gone; the child is reaped, within a bound
             def text(b: bytes | str | None) -> str:
                 return b if isinstance(b, str) else (b or b"").decode("utf-8", errors="backslashreplace")
             out, err = text(e.output), text(e.stderr)
@@ -277,11 +461,19 @@ def _run(cmd: list[str], prompt: str, *, cwd: Path, timeout: int, log_path: Path
             out, err = out + more_out, err + more_err
             safefs.write_quiet(root, log_path, f"TIMEOUT after {timeout}s\n--- stdout\n{out}\n--- stderr\n{err}")
             return LLMResult(ok=False, cost_usd=budget, error=f"timed out after {timeout}s", infra=True)   # it may have spent all of it
+        except BaseException:   # Ctrl-C, SIGTERM or an error of ours: the session must not go on working (and spending) without the orchestrator
+            procio.kill_group(proc)
+            raise
     finally:
         out_p.close()
         err_p.close()
 
     safefs.write_quiet(root, log_path, out + ("\n--- stderr\n" + err if err.strip() else ""))
+    if sb.scope_failed(proc.returncode, err, out, argv):   # only a session that was run in a scope, and only systemd-run's own whole lines
+        sb.scope_lost()   # the user's systemd manager is gone: the session never started, nothing was spent, and the next one is built from what works now
+        return LLMResult(ok=False, cost_usd=0.0, error="the sandbox could not start the session's memory scope", infra=True, idle=True, env=True)
+    if sandbox and sandbox.egress and egress.relay_failed(err, proc.returncode):   # the launcher could not set the relay up: the machine's failure, not the session's
+        raise sb.EnvironmentFailed("the egress relay could not be started in the session's sandbox")
     return (parse or parse_result)(out, proc.returncode, budget, stderr=err)
 
 
@@ -305,6 +497,11 @@ def parse_result(stdout: str, returncode: int, budget: float, *, stderr: str = "
     when there is no cost to trust: that is the most it could have spent."""
     def failed(why: str, cost: float, **kw) -> LLMResult:
         if returncode != 0:
+            if note := sb.memory_note(stderr):   # the memory ceiling killed it: the build's own failure, said in the factory's words
+                why = (f"{note}; the previous attempt was killed for using more memory than the limit (the program or test it ran most likely did it, "
+                       f"not the machine); {why}")
+                kw["infra"] = False   # not an outage to wait out and try again: it counts as the attempt that it was
+                kw["idle"] = False
             tail = _stderr_tail(stderr)
             why = f"{why}; stderr: {tail}" if tail else why
         kw.setdefault("infra", True)   # nothing trustworthy came back
@@ -313,22 +510,32 @@ def parse_result(stdout: str, returncode: int, budget: float, *, stderr: str = "
         data = json.loads(stdout)
     except ValueError:
         return failed(f"non-JSON output (exit {returncode}): {(stderr or stdout)[-800:]}" if returncode == 0
-                      else f"non-JSON output (exit {returncode})", budget)
+                      else f"non-JSON output (exit {returncode})", budget, idle=returncode in (0, 1))
     if not isinstance(data, dict):
-        return failed("untrusted session result (not a single JSON object)", budget)
+        return failed("untrusted session result (not a single JSON object)", budget, idle=returncode in (0, 1))
     if returncode not in (0, 1):
         return failed(f"untrusted session result (exit {returncode})", budget)
     cost = data.get("total_cost_usd")
     if isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(cost) or cost < 0:
         return failed("untrusted session result (no usable cost)", budget)
     charge = min(float(cost), budget)
-    if returncode != 0:   # claude's own error exit: its document is not believed, but its API status says whether waiting helps
-        return failed(f"untrusted session result (exit {returncode})", charge, infra=transient_status(data.get("api_error_status")))
+    if returncode != 0:   # claude's own error exit: its document is not believed, but what its API failure was (a fault) says whether waiting helps
+        fault = classify_fault(data)
+        if fault:
+            return LLMResult(ok=False, cost_usd=charge, error=f"session failed (exit {returncode}): {FAULT_WORDS[fault]}", fault=fault,
+                             infra=fault in ("limit", "outage") or transient_status(data.get("api_error_status")))
+        return failed(f"untrusted session result (exit {returncode})", charge, infra=transient_status(data.get("api_error_status")),
+                      idle=returncode == 1 and cost == 0 and data.get("subtype") not in AGENT_ENDINGS)
     if cost <= 0:
-        return failed("untrusted session result (no usable cost)", charge)
+        return failed("untrusted session result (no usable cost)", charge, idle=cost == 0 and data.get("subtype") not in AGENT_ENDINGS)
     denials = data.get("permission_denials") or []
     structured = data.get("structured_output")
     if data.get("is_error") or data.get("subtype") != "success" or structured is None:
+        fault = classify_fault(data) if data.get("is_error") else ""   # only an error document: a model's own words earn nothing
+        if fault:
+            return LLMResult(ok=False, cost_usd=charge, denials=denials, ran=True, models=used_models(data), meta=session_meta(data),
+                             infra=fault in ("limit", "outage") or transient_status(data.get("api_error_status")),
+                             error=f"session ended in an error: {FAULT_WORDS[fault]}", fault=fault)
         reason = data.get("subtype") or "unknown"
         if structured is None and not data.get("is_error"):
             reason = f"no structured output ({reason}; hit budget or turn limit?)"

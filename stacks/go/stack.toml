@@ -8,6 +8,9 @@ setup_cmd = "GOTOOLCHAIN=local go mod vendor"
 # go.work and a nested go.mod change which code `./...` sees). The stack's own file (.golangci.yml at the root) is pinned by the
 # stack-files check, so the pattern names it only below a directory.
 setup_outputs = ["vendor/"]
+# What the stack's own tools write in the workspace (a test binary, a profile, the vendor directory): the build's .gitignore gets these lines once the
+# stack is chosen. tests/test_leftovers.py checks them against what the gate's tools write.
+gitignore = ["/vendor/", "/*.test", "/*.out", "/*.prof"]
 forbidden_paths = '(^|/)(\.golangci\.(?:yaml|toml|json)|staticcheck\.conf|go\.work|go\.work\.sum)$|/(\.golangci\.yml|go\.mod)$'
 # Dependency manifests: neither a test nor an implementation for the red check.
 neutral_paths = '^(go\.mod|go\.sum)$'

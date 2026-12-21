@@ -67,8 +67,14 @@ def denial_shape(denied: object) -> str:
     return normalise(text)[:40] or "(unknown)"
 
 
-def group_of(name: str) -> str:
-    """What counts as one run: a bench trial is its idea and variant (the trials share one), anything else is itself."""
+BENCH_GROUP = re.compile(r"bench-change:[A-Za-z0-9._-]{1,40}:[A-Za-z0-9_-]{1,30}")   # what a ticket case's runs carry in `bench_group` (`benchchange.run_trial`)
+
+
+def group_of(name: str, state: dict | None = None) -> str:
+    """What counts as one run: a bench trial is its idea and variant (the trials share one), a run of a bench ticket case is its case and variant (its slug is a
+    queue's, which says nothing of the sweep), anything else is itself."""
+    if state is not None and isinstance(g := state.get("bench_group"), str) and BENCH_GROUP.fullmatch(g):
+        return g
     m = BENCH_SLUG.fullmatch(name)
     return f"bench:{m.group('idea')}:{m.group('variant')}" if m else name
 
@@ -151,7 +157,7 @@ def signals(cfg: dict, slugs: tuple[str, ...] | list[str] = (), min_runs: int = 
         if events is None:
             warnings.append(f"warning: skipped {line(name)}: no event log")
             continue
-        read_run(seen, state, events, group_of(name))
+        read_run(seen, state, events, group_of(name, state))
     found = [c for c in seen.found.values() if len(c["groups"]) >= min_runs]
     found.sort(key=lambda c: (-len(c["groups"]), -c["count"], KINDS.index(c["kind"]), c["key"]))
     return [{"kind": c["kind"], "key": c["key"], "runs": len(c["groups"]), "count": c["count"], "examples": c["examples"]}

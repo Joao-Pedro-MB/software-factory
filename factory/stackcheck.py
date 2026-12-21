@@ -208,7 +208,7 @@ class Checker:
             gitops.unstage(self.ws)
         self.head = gitops.head_tree(self.ws)
         if self.cfg.get("sandbox", {}).get("mode", "off") == "bwrap":
-            gitops.configure(self.ctx.git_sandbox, required=True)   # from here every git call of the check is the orchestrator's own
+            gitops.configure(self.ctx.git_sandbox, required=True, note=self.ctx.record_note)   # from here every git call of the check is the orchestrator's own
         return True
 
     def services_ready(self) -> bool:
@@ -484,7 +484,7 @@ class Checker:
             elif s.name == stacks.TEST_STAGE and g.ok:
                 detail += f"  count={g.count} " + " ".join(f"{k}={v:g}" for k, v in g.metrics.items() if k != gate.MUTATION)
             elif s.name == gate.MUTATION and g.mutation is not None:
-                detail += f"  {g.mutation.note}" + ("" if g.mutation.ok else f"\n{g.mutation.reason}")
+                detail += f"  {g.mutation.shown_note}" + ("" if g.mutation.ok else f"\n{g.mutation.reason}")
             self.report(s.ok and not red_here, f"{name}: stage {s.name}", detail)
         if not g.ok and not (g.stage and any(s.name == g.stage for s in g.stages)):
             self.report(False, f"{name}: gate", f"{g.reason}\n{tail(g.output_tail)}")
@@ -705,7 +705,7 @@ def run(cfg: dict, name: str, *, only: str | None = None, workdir: Path | None =
         stack = stacks.load(stacks.stacks_path(cfg), name)
     except stacks.StackError as e:
         out(f"FAIL  stack.toml is valid  {e}")
-        out(f"  - stack.toml is valid")
+        out("  - stack.toml is valid")
         out("FAILED: 1 failing check(s)")
         return 1
     parent = base_directory(cfg, workdir)

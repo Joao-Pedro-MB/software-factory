@@ -6,21 +6,55 @@ The report a run leaves, its metrics and event log, and how lessons are drawn fr
 
 `docs/FACTORY-REPORT.md` starts with the outcome (`complete` or `partial`, with each reason), then keeps failures and bounds apart: one `## Blocked: <reason>`
 section per reason (`stalled`, `oscillating`, `attempt cap`, `not attempted (run
-cap)`; a plain `## Blocked` for runs from before reasons were recorded), a
-`## Bounds reached` section (`plan_revisions`, `review_rounds`, `implement_runs`, `holdout_skipped`, `criteria_uncovered`, `blockers_invalid`, `kind_invalid`),
-`## Earlier tests edited by later issues`, denied tool calls, a `## Run metrics` section and cost by node.
+cap)`, `stopped for budget`, `spec conflict`, `dependency`; a plain `## Blocked` for runs from before reasons were recorded; a blocked issue whose criteria done issues after it all claim is not in them but under `## Blocked, delivered by other issues`, with the issues that delivered it), a
+`## Bounds reached` section (`plan_revisions`, `review_rounds`, `review_budget` (with its own section "The review stopped for budget": what was left and what was estimated), `implement_runs`, `implement_budget` (`implement` stopped before an attempt because what was left of the budget did not cover it and the review round and ship after it, `budget_stop`; the issues it left are listed under "Blocked: stopped for budget", with the note "Not attempted" for an issue that had no attempt and "Stopped" for one that had), `holdout_skipped`, `criteria_uncovered`, `prd_criteria_limit`, `blockers_invalid`, `kind_invalid`, and for the repair of a PRD from the brief `prd_amendments` (`max_prd_amendments` used up), `prd_amendment_budget` (not enough money left for it), `prd_amendment_failed` (given up on: the checks or the judge refused it past the retries, or a node error on the last try) and `holdout_rewrite_failed` (the hidden scenarios of the affected criteria could not be written again)), a `## PRD amendments` section (one entry per amendment, given up on or not: the round, the claims, for each decision the criterion, the reason and the sentence of the brief it rests on, or that the brief has none, the claims it left as they were, the issues filed again, the affected criteria, that a second session accepted it and why (a model's judgement, not a check), and how many lines of the PRD changed and how many outside the criteria), 
+`## Earlier tests edited by later issues`, `## Findings withdrawn` (the findings a review took back, with its reason and the line of the PRD it cited), `## Findings whose hidden check was corrected` (the review's own findings whose check the arbiter rewrote: what a later round judged, or that none did and they count), `## Issues filed again too often` (the lineage of an issue that was filed again twice and is still not done), `## Findings outside a later round's scope` (the serious findings of a later review round that were kept as minor because they were not about what changed since the last round; see [Pipeline](pipeline.md)), denied tool calls, a `## Run metrics` section and cost by node.
 
 ### Run metrics
 
 Every agent session leaves one record in `state.json` under `sessions`: step, node, issue file (for `implement`),
 the model asked for, the models the result says answered, whether it succeeded, ran and was transient, the cost
 charged, turns, seconds (measured by the orchestrator), tokens (in, out, cache read, cache write) and the number of
-denied calls. Numbers the session reports (turns, tokens) are data: only known keys survive, as whole,
+denied calls. Tokens are those of the whole session, the subagents' included: the sum over the models of the result's `modelUsage`
+when every one of its entries (at most 64) has all four figures as bounded whole numbers, and otherwise the main thread's figures from
+`usage` for all four (never a mix of the two). Sessions recorded before this change, and `state.json` files that hold them, counted the main
+thread only (in the review sessions measured, `modelUsage` came to several times as much), so a run's token figures from before are
+not comparable with a later run's. Numbers the session reports (turns, tokens) are data: only known keys survive, as whole,
 finite, non-negative values below 10^12; names are short single lines and at most eight models are kept. At most 2000
 records are kept (`sessions_dropped` counts the rest). `node_seconds` splits each node's time into `session`, `gate`
 and `holdout` seconds. A holdout run contributes only its duration; the holdout writer's record holds the same fields
 as any other. These numbers are informational: nothing routes or budgets on them. A `state.json` from before resumes
 and its report simply has no Run metrics section.
+
+### Where the time went
+
+`state["timings"]` and the report section `## Where the time went` say where a build's wall time was spent, so that a stage can be
+sped up, cached or run in parallel on evidence. Measurement only: nothing routes or budgets on it, and no event was added (the stage runs
+would bloat `events.jsonl`; the `gate`, `red_check`, `frozen_check` and `holdout_run` events keep what they had). The state holds totals and
+counts per key, at most 32 keys a group, never one entry per run:
+
+- `wall_s`, `segments`: the seconds the factory process ran for, over all the segments of the run. A resume adds a segment; the time
+  while no process ran is not counted. `wall_s` is brought up to date at every checkpoint (`seg_base` and `seg_t0` are the open
+  segment's). `partial` is set when the run began before the record was kept: only what happened since is counted.
+- `session`: by node `{n, s}`, a failed session and one that raised included (the older `sessions` records and `node_seconds` are
+  unchanged).
+- `gate`: `all` is the whole of `nodes.gate` (stages, set-up, export, service start-up and the rest). `stage`: by stage name `{n, s, fail,
+  re, re_s, cached}`, from the runs the stack's gate reports; the mutation check is the stage `mutation`. `re`, `re_s`: runs on a tree the same
+  stage already ran on (the last 64 tree-and-stage pairs are kept in `seen`). `cached`: a mutation verdict that was kept and not run
+  again, which counts no run and no time.
+- `scenario`: by label `{n, s}`, each run of the hidden scenarios (`review-N`, `ship`, `base`, `target`, `hint`, `ship_clean`, `other`), with the
+  set-up of its export and its service. `check`: `red_check`, `frozen_check` and `kept_tests`.
+- `service`: `start` (the container's start-up, inside the gate's or the scenario run's time) and `reset` (inside the stages' times).
+- `wait`: `usage_limit` and `outage`, the time slept waiting them out. A wait is never work.
+
+The time is read from `ctx.mono()` (`cli.Ctx.mono`, `time.monotonic`; a test replaces it), as `ctx.sleep` and `ctx.clock` are.
+
+The section gives the wall time and its segments, the waits on a line of their own, the work time (wall time less the waits) and one table
+of category, item, runs, total seconds, mean seconds and share of the work time, sorted by total: sessions by node, gate stages by stage
+(with how many were re-runs and how many were red), the gate's own set-up and the rest, hidden-scenario runs by label, and the other checks;
+then a row `orchestrator and unaccounted` (the work time less every row above: git, staging, prompts, the probes of a limit wait) and the total.
+A sentence names the largest single item. A state without `timings` has no such section. `factory bench report` shows the mean seconds per trial
+in sessions and in the gate, from the trial's row (`session_s`, `gate_s`), in the table `What the builds recorded`.
 
 ### Event log and interventions
 
@@ -28,8 +62,8 @@ The orchestrator appends one JSON line per event to `events.jsonl` in the run di
 `factory stats` and the retro) can read what happened. Kinds: `node_start` and `node_end` (ok, next node or error line,
 seconds, cost so far), `gate` (ok, test count, first line of the reason), `commit` (sha and subject), `issue_status`
 (done, blocked with its reason, deferred, opened from review with the finding's title), `review` (round, verdict, findings by severity),
-`holdout_run` (stage, passed, total), `bound_hit`, `verdict` (complete, partial or failed, with the reasons),
-`node_skipped` (the node, the node that comes next, the experiment flag that skipped it), `gate_pause` (gate, the node that comes next), `gate_shadow` (gate, `would_pause`, the reasons), `issue_hint` and `issue_hint_skipped` (`per_issue_holdout`: the issue and a count, or a fixed reason), `issue_hint_exhausted` (the issue: its one extra attempt did not end green and done, so it was marked done on the earlier work), `conflict_ignored` (the issue: a `conflict` object came with `done: true` and was not acted on), `red_check` (a build with a stack: the issue, the outcome, `red_kind` for a `red`, the attempt's count, the number of test paths, the count the tests-only run printed, seconds, `why` `hidden_hint` for the extra attempt of `per_issue_holdout`; never a test's output), `frozen_check` (a build with a stack whose test stage prints ids: the issue, the outcome `first`, `ok`, `red` or `inconclusive`, and counts: `frozen`, `missing`, `fewer`, `broken`, `moved`, `retired`, `backward` `none`, `ran` or `no_ids`, seconds; never a test id or an output), `stack_none` (a build with allowed stacks whose `decide` named none: the allowed stacks, the name it found), `left_out` (a stack or a service this machine cannot run, left out of what `decide` offers: a count and up to three of the lines the operator was shown), `notify` (event, ok, a short reason when it failed) and `intervention`. Every field is data: a bounded single line (100 characters), a finite number or a short list of those;
+`holdout_run` (stage, passed, total), `holdout_arbitrated` (the ids of the disputed scenarios an arbiter answered for, and how many were settled, overruled or left as they were), `holdout_probed` (how many probes an arbiter asked for and how many ran), `holdout_shared` (a shared-cause pass: how many checks it was shown, its verdict, how many corrections were accepted and refused), `holdout_triaged` (failing hidden checks judged before any fix issue was filed: their ids, how many were settled, found the code's, held until a fix, or left), `bound_hit`, `verdict` (complete, partial or failed, with the reasons),
+`node_skipped` (the node, the node that comes next, the experiment flag that skipped it), `gate_pause` (gate, the node that comes next), `gate_shadow` (gate, `would_pause`, the reasons), `prd_amended` (round, the affected criteria, counts) and `prd_judged` (round, the judge's verdict, a count: never its reason), `issue_hint` and `issue_hint_skipped` (`per_issue_holdout`: the issue and a count, or a fixed reason), `issue_hint_exhausted` (the issue: its one extra attempt did not end green and done, so it was marked done on the earlier work), `conflict_ignored` (the issue: a `conflict` object came with `done: true` and was not acted on), `attempt_escalated` (`[escalation]`: the issue, the attempt, the model it ran on), `escalation_held` (an attempt kept on the model of the first attempt because the issue's only ground is hidden checks the arbiter judged wrong: the issue, the attempt, the model, a count of checks; also an attempt kept on the first model because the budget left could not pay the next one, with `reason` `budget`), `reask_escalated` (the arbiter's second ask run on the next model up: the kind of ask, the scenario ids, a count, the model), `delivery` (a change run's delivery: the ref and whether it was delivered), `red_check_unapplied` (a change run planned before the check was told to its planner: a fixed reason, once), `red_check` (a build with a stack, or a change run: the issue, the outcome, `skipped` with its reason for a `skipped` one, `red_kind` for a `red`, the attempt's count, the number of test paths, the count the tests-only run printed, seconds, `why` `hidden_hint` for the extra attempt of `per_issue_holdout`, `leftover_tidy` for the extra session told about leftovers; never a test's output), `frozen_check` (a build with a stack whose test stage prints ids: the issue, the outcome `first`, `ok`, `red` or `inconclusive`, and counts: `frozen`, `missing`, `fewer`, `broken`, `moved`, `retired`, `backward` `none`, `ran` or `no_ids`, seconds; never a test id or an output), `stack_none` (a build with allowed stacks whose `decide` named none: the allowed stacks, the name it found), `left_out` (a stack or a service this machine cannot run, left out of what `decide` offers: a count and up to three of the lines the operator was shown), `limit_wait` (a usage limit waited out: the node, `wait_kind` `reset` or `pause`, the seconds, the epoch it ends, the seconds used and the bound, whether the probe answered), `notify` (event, ok, a short reason when it failed) and `intervention`. Every field is data: a bounded single line (100 characters), a finite number or a short list of those;
 the whole line is capped at 1000 bytes (a longer one is replaced by a `truncated` marker), control characters are
 escaped by JSON, and the file stops growing at 8 MB. A hidden scenario never appears: `holdout_run` holds counts, and a
 failing scenario shows in state and report by id and title only.
@@ -48,10 +82,19 @@ it), and a discard of the workspace keeps it.
 
 One row per run on this machine and a totals row: every run under `[sandbox] state_dir` (`<state_dir>/<slug>/run`) and
 every build made with the sandbox off (`<builds_dir>/<slug>/.factory`). Columns: outcome (`complete`, `partial`,
-`failed`, or the node a run is at), cost, wall time (the sum of the nodes' seconds), issues done and blocked, cost per
+`failed`, or the node a run is at), cost, wall time (the sum of the nodes' seconds), issues done and blocked (the issue files that ended `blocked`, from the `issue_status` events: including those the report does not count because the issues after them delivered their work), cost per
 done issue, attempts per issue, the share of implement attempts whose gate was red, the share of issues that came from
 review, review rounds, the run's own holdout pass rate, denied calls per session, interventions, tokens by model
-(in/out/cache read/cache write) and the share of session, gate and holdout seconds spent in gates and holdout runs.
+(in/out/cache read/cache write) and the share of session, gate and holdout seconds spent in gates and holdout runs, then two more: `factory_commit`, the
+commit of the factory that built the run, and `serious_by_round`, the blockers plus majors the reviewer found in each
+round, in order (`3,1`; a round that appears twice in the log counts once, with its last event). Tokens are those of the
+whole session, subagents included, for sessions recorded from now on (see Run metrics).
+A run records the factory's commit in `state.json` under `factory_commits` each time it starts or resumes under a commit
+that differs from the last one recorded (at most eight, the latest; `+dirty` after a commit when tracked files differed
+from it; nothing when the checkout is not a git checkout). The table shows the latest, cut to ten characters, with the
+number of different commits in brackets when there was more than one (`1f2e3d4c5b+dirty (3)`); the CSV has every commit,
+whole, separated by `;`. A run made before this has no commit and shows none; a run without an event log, or whose log has
+no review event, shows `serious_by_round` empty, not 0. The totals row leaves both columns empty.
 Totals add the numerators and denominators, so a ratio is never an average of ratios. Issue and attempt figures come
 from `events.jsonl`; a run without a log shows them empty, as it does any ratio with nothing to divide by. `--csv`
 prints the same rows as CSV for a spreadsheet: a cell that would start a formula (`=`, `+`, `-`, `@`) is prefixed with
@@ -71,7 +114,7 @@ Denied calls per session, cheap profile, same kind of idea: `tracer-export5` 0.3
 rules). One run each, so it is a direction, not a measurement.
 
 New `state.json` keys: `gates`, `paused`, `review_extra_rounds`, `stopped`, `plan_edit`, `plan_edit_problems`, `gate_passed`, `interventions`, `contract_sha`, `test_edits`, `failure_sigs`,
-`blocked_reason`, `bounds_hit`, `outcome`, `partial_reasons`, `holdout` (counts and ids only), `claims`, `criteria`, and, for a build with a stack, `stack`, `stack_def` (the run's own copy of the stack's definition, guide and files), `stack_files` (path to git blob id), `quality` (metric to value), `red_checks` (issue file to the last 10 outcomes of the red check) and, when the tests are frozen, `frozen_tests` (the tree the record describes and, per test id, the issue whose commit first made it pass and its number of cases), `frozen_checks` (issue file to the last 10 outcomes of the frozen-tests check), `frozen_notes` (the retirements and moves the review is told), `frozen_unverified` (the cases the review must judge: attempts whose earlier tests could not all be run again, with their verdicts), `frozen_changed` (the earlier test files that attempts modified), `frozen_refusals` (the issues that froze the tests a refusal named, for a conflict claimed after it), `frozen_rebuilt` (how many times the record was made again from HEAD), `refiled` (blocked issue to the issue that replaced it after a confirmed conflict) and `revises_granted` (the earlier tests an issue made from a review finding may change). A `state.json` written before they existed
+`blocked_reason`, `bounds_hit`, `outcome`, `partial_reasons`, `holdout` (counts and ids only), `claims`, `criteria`, and, for a build with a stack, `stack`, `stack_def` (the run's own copy of the stack's definition, guide and files), `stack_files` (path to git blob id), `quality` (metric to value), `red_checks` (issue file to the last 10 outcomes of the red check; a change run has it too, with `red_skipped`: the reason of each skipped check to how many, and `change.red_told` / `change.red_unapplied` for a run planned before the check) and, when the tests are frozen, `frozen_tests` (the tree the record describes and, per test id, the issue whose commit first made it pass and its number of cases), `frozen_checks` (issue file to the last 10 outcomes of the frozen-tests check), `frozen_notes` (the retirements and moves the review is told), `frozen_unverified` (the cases the review must judge: attempts whose earlier tests could not all be run again, with their verdicts), `frozen_changed` (the earlier test files that attempts modified), `frozen_refusals` (the issues that froze the tests a refusal named, for a conflict claimed after it), `frozen_rebuilt` (how many times the record was made again from HEAD), `refiled` (blocked issue to the issue that replaced it after a confirmed conflict) and `revises_granted` (the earlier tests an issue made from a review finding may change). A `state.json` written before they existed
 resumes normally.
 
 ### `factory lessons signals`

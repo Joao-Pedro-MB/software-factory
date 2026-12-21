@@ -1,0 +1,8 @@
+{
+  "name": "factory-ops",
+  "version": "0.1.0",
+  "description": "Operator skills: drive the software factory (start a build, make a change, read a run, resume, answer gates, measure) from a Claude Code session",
+  "author": {
+    "name": "software-factory"
+  }
+}

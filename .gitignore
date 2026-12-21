@@ -4,4 +4,3 @@ proposals/
 .claude/worktrees/
 /runs/
 config.local.toml
-.scratch/

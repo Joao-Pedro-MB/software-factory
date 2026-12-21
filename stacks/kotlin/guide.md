@@ -20,7 +20,7 @@ One Gradle module, Kotlin only, no `src/main/java`, no other source set. Asserti
 every implementation of a port is run through included): the factory puts every file there back as the last commit had it when it checks that an attempt kept
 the earlier tests, and a file under `src/main` that imports `org.junit`, `kotlin.test` or another test library is refused by the arch stage. Dependencies point inward: `adapters -> application -> domain`.
 `app.domain` imports no `java.sql`, `java.io`, `java.nio`, `java.net`, driver, HTTP client, serialization framework or logger;
-`app.application` imports no driver, I/O or adapter. A file's package matches its directory. Fully qualified names count too.
+`app.application` imports no driver, I/O or adapter. A file's package matches its directory. Fully qualified names count too. A path, file or stream therefore crosses the application layer as a `String` (or a domain type): a use case or port declared with `java.nio.file.Path`, `java.io.File` or a stream cannot pass the `arch` stage, whatever a design says; the adapter turns the string into the type.
 
 ## Contract: write `.factory/contract.json` exactly like this
 
