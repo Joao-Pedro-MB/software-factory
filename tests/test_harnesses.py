@@ -364,6 +364,27 @@ class CycleHardeningTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sandbox.wrap(["echo", "hi"], policy=p_missing, cwd=ws)
 
+    def test_hermes_large_prompt_uses_stdin_query_file_instead_of_argv(self):
+        captured: list[tuple[list[str], str]] = []
+
+        def fake_run(cmd, prompt, **kw):
+            captured.append((list(cmd), prompt))
+            return llm.LLMResult(ok=True, structured={"summary": "ok"}, cost_usd=0.01, ran=True)
+
+        big_prompt = "x" * 70000
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(llm, "_run", side_effect=fake_run):
+            res = llm.claude_runner(
+                big_prompt, model="deepseek/deepseek-chat", schema=None,
+                tools=["Read"], allowed=[], cwd=Path(d), timeout=60, budget=1.0,
+                log_path=Path(d) / "001-big.json", harness="hermes",
+            )
+        self.assertTrue(res.ok)
+        self.assertEqual(len(captured), 1)
+        cmd, stdin_prompt = captured[0]
+        self.assertNotIn("-z", cmd)
+        self.assertIn("--query-file", cmd)
+        self.assertEqual(stdin_prompt, big_prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

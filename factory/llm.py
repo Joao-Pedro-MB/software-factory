@@ -399,8 +399,12 @@ def claude_runner(prompt: str, *, model: str, schema: dict | None, tools: list[s
         adapter_env = adapter.extra_env(spec)
         parser = parse or (lambda out, code, b, stderr="": adapter.parse_output(out, code, b, stderr=stderr, spec=spec))
         if adapter.name == "hermes":
-            cmd = [*cmd, "-z", run_prompt]
-            run_prompt = ""
+            if len(run_prompt.encode("utf-8")) > 65536:
+                # Avoid Linux MAX_ARG_STRLEN (128 KiB) E2BIG on large prompts/skills by streaming over stdin
+                cmd = [*cmd, "chat", "--query-file", "-", "--oneshot", "-Q"]
+            else:
+                cmd = [*cmd, "-z", run_prompt]
+                run_prompt = ""
 
     env = session_env(sandbox, harness=adapter.name, model=model if adapter.name != "claude" else "")
     if env is None and (path_first is not None or extra_env or adapter_env):

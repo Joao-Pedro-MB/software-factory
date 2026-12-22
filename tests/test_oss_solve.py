@@ -217,6 +217,27 @@ class SolveAndGateFixesTests(unittest.TestCase):
             self.assertEqual(len(stats2.processed), 1)
             self.assertEqual(ran, ["01-bad.md"])
 
+    def test_apply_dco_signoff_rewrites_unsigned_branch_via_plumbing(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d) / "dco"
+            repo.mkdir()
+            _init_repo(repo)
+            (repo / "a.py").write_text("x = 1\n")
+            subprocess.run(["git", "add", "a.py"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+            base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+            subprocess.run(["git", "checkout", "-q", "-b", "factory/dco-test"], cwd=repo, check=True)
+            (repo / "a.py").write_text("x = 2\n")
+            subprocess.run(["git", "add", "a.py"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "fix: bump x"], cwd=repo, check=True)
+            subprocess.run(["git", "checkout", "-q", base], cwd=repo, check=True)
+
+            before = pr_ready.check_merge_readiness(repo, base, "factory/dco-test", require_dco=True)
+            self.assertFalse(before.ok)
+            self.assertTrue(pr_ready.apply_dco_signoff(repo, base, "factory/dco-test"))
+            after = pr_ready.check_merge_readiness(repo, base, "factory/dco-test", require_dco=True)
+            self.assertTrue(after.ok, after.problems)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -259,6 +259,8 @@ def run_solve(
     raw_ref = (ch.get("delivered") or {}).get("ref") or ch.get("dest_ref") or f"refs/heads/factory/{state['slug']}"
     delivered = raw_ref.removeprefix("refs/heads/")
     base_sha = ch.get("target_rev") or "HEAD"
+    if rc == 0 and profile.require_dco:
+        pr_ready.apply_dco_signoff(repo, base_sha, delivered)
     readiness = pr_ready.check_merge_readiness(repo, base_sha, delivered, require_dco=profile.require_dco)
     title = (f"{issue.title}" if issue else request.strip().splitlines()[0] if request.strip() else state["slug"])[:120]
     body = pr_ready.render_pr_body(

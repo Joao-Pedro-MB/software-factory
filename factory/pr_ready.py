@@ -32,6 +32,61 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, check=False)
 
 
+def signoff_line(repo: Path) -> str:
+    """Return `Signed-off-by: Name <email>` from `repo`'s git config, or `""` if unavailable."""
+    name = _git(repo, "config", "user.name").stdout.strip()
+    email = _git(repo, "config", "user.email").stdout.strip()
+    return f"Signed-off-by: {name} <{email}>" if (name and email) else ""
+
+
+def apply_dco_signoff(repo: Path, base_ref: str, branch_ref: str, signoff: str | None = None) -> bool:
+    """Ensure every commit in `base_ref..branch_ref` carries a `Signed-off-by:` trailer.
+    Rewrites commits via plumbing (`git commit-tree` + `git update-ref`) without touching the worktree or index.
+    Returns True if all commits are signed off (either already or after rewrite), False otherwise."""
+    repo = Path(repo)
+    line = (signoff or signoff_line(repo)).strip()
+    if not line or not _DCO_TRAILER_RE.match(line):
+        return False
+    log = _git(repo, "log", "--first-parent", "--reverse", "--format=%H%x1f%T%x1f%aI%x1f%B%x1e", f"{base_ref}..{branch_ref}")
+    if log.returncode != 0:
+        return False
+    records = [r for r in log.stdout.split("\x1e") if r.strip()]
+    if not records:
+        return False
+    parent = _git(repo, "rev-parse", base_ref).stdout.strip()
+    if not parent:
+        return False
+    changed = False
+    for rec in records:
+        parts = rec.lstrip("\n").split("\x1f", 3)
+        if len(parts) < 4:
+            return False
+        sha, tree, date, msg = parts[0].strip(), parts[1].strip(), parts[2].strip(), parts[3].rstrip("\n")
+        if _DCO_TRAILER_RE.search(msg):
+            if not changed:
+                parent = sha
+                continue
+            new_msg = msg
+        else:
+            changed = True
+            new_msg = f"{msg}\n\n{line}" if msg else line
+        import os
+        env = {**os.environ, "GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date}
+        r = subprocess.run(
+            ["git", "commit-tree", tree, "-p", parent],
+            input=new_msg + "\n", cwd=repo, capture_output=True, text=True, check=False, env=env,
+        )
+        if r.returncode != 0:
+            return False
+        parent = r.stdout.strip()
+    if changed:
+        full_ref = branch_ref if branch_ref.startswith("refs/") else f"refs/heads/{branch_ref}"
+        upd = _git(repo, "update-ref", full_ref, parent)
+        if upd.returncode != 0:
+            return False
+    return True
+
+
 def check_merge_readiness(
     repo: Path,
     base_ref: str,
