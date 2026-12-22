@@ -43,6 +43,7 @@ jobs:
             tests/test_model_registry.py \
             tests/test_harnesses.py \
             tests/test_phase4.py \
+            tests/test_skills_doctor.py \
             tests/test_hardening_atomic.py \
             tests/test_hardening_locks.py \
             tests/test_hardening_logic_a.py \

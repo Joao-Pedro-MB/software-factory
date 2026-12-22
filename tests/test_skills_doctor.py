@@ -1,0 +1,98 @@
+"""Tests for operator-configurable skills (`factory/skills_config.py`), `factory doctor`, `factory init`, and `[quality] require_pbt`."""
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from factory import cli, doctor, skills_config, stacks
+
+
+class SkillsConfigTests(unittest.TestCase):
+    def test_curated_language_skills_discoverable(self):
+        found = {s.name: s for s in skills_config.discover_all({})}
+        for name in ("python-afk", "go-afk", "kotlin-afk"):
+            self.assertIn(name, found)
+            self.assertEqual(found[name].source, "curated")
+            self.assertGreater(found[name].chars, 100)
+
+    def test_custom_skill_dir_overrides_and_renders_per_node_and_stack(self):
+        with tempfile.TemporaryDirectory() as d:
+            cdir = Path(d) / "my-skills"
+            (cdir / "acme-arch").mkdir(parents=True)
+            (cdir / "acme-arch" / "SKILL.md").write_text("---\ndescription: Acme rules\n---\nAlways use hexagonal ports.\n")
+            (cdir / "python-afk.md").write_text("# Custom Python Override\nUse strict dataclasses.\n")
+            cfg = {
+                "skills": {
+                    "dirs": [str(cdir)],
+                    "default": ["acme-arch"],
+                    "python": ["python-afk"],
+                    "implement": ["tdd"],
+                }
+            }
+            self.assertIsNone(skills_config.check_config(cfg))
+            # Custom overrides curated
+            info = skills_config.resolve_skill("python-afk", cfg)
+            self.assertIsNotNone(info)
+            self.assertEqual(info.source, "custom")
+            rendered = skills_config.render_for(cfg, "implement", "python")
+            self.assertIn("## Configured Project Skills", rendered)
+            self.assertIn("Always use hexagonal ports.", rendered)
+            self.assertIn("Use strict dataclasses.", rendered)
+            self.assertIn("### Skill: tdd", rendered)
+            # Go run gets acme-arch + tdd, not python-afk
+            rendered_go = skills_config.render_for(cfg, "implement", "go")
+            self.assertNotIn("Use strict dataclasses.", rendered_go)
+
+    def test_check_config_rejects_missing_skill_or_bad_dir(self):
+        self.assertIsNotNone(skills_config.check_config({"skills": {"default": ["does-not-exist"]}}))
+        self.assertIsNotNone(skills_config.check_config({"skills": {"dirs": ["/nonexistent/path/xyz"]}}))
+        self.assertIsNotNone(skills_config.check_config({"skills": {"max_skill_chars": 10}}))
+        self.assertIsNotNone(skills_config.check_config({"skills": {"unknown_key": []}}))
+
+    def test_require_pbt_validated_in_quality_config(self):
+        self.assertIsNone(stacks.check_config({"stacks": ["python"], "require_pbt": True}))
+        self.assertIsNotNone(stacks.check_config({"stacks": ["python"], "require_pbt": "yes"}))
+
+
+class DoctorAndInitTests(unittest.TestCase):
+    def test_generate_local_config_presets_load_cleanly(self):
+        for preset in doctor.PRESETS:
+            for stack in ("python", "go", "kotlin"):
+                text = doctor.generate_local_config(preset=preset, stack=stack)
+                self.assertIn(f"{stack}-afk", text)
+                self.assertIn("budget_stop", text)
+
+    def test_cli_init_and_skills_commands(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "config.local.toml"
+            rc = cli._main(["init", "--preset", "deepseek-kimi", "--stack", "go", "--out", str(out)])
+            self.assertEqual(rc, 0)
+            content = out.read_text()
+            self.assertIn('implement = "deepseek/deepseek-reasoner"', content)
+            self.assertIn('go = ["go-afk"]', content)
+            # Refuses overwrite without --force
+            with self.assertRaises(SystemExit):
+                cli._main(["init", "--out", str(out)])
+            # Overwrites with --force
+            self.assertEqual(cli._main(["init", "--preset", "glm-kimi", "--stack", "kotlin", "--out", str(out), "--force"]), 0)
+            self.assertIn('implement = "zhipu/glm-5"', out.read_text())
+
+    def test_doctor_runs_and_formats(self):
+        cfg = cli.load_config()
+        checks = doctor.run_doctor(cfg)
+        self.assertTrue(any(c.name == "python" and c.status == "ok" for c in checks))
+        self.assertTrue(any(c.name == "skills" and c.status == "ok" for c in checks))
+        report = doctor.format_doctor(checks)
+        self.assertIn("Summary:", report)
+
+    def test_cli_skills_check_and_list(self):
+        with mock.patch("builtins.print"):
+            self.assertEqual(cli._main(["skills", "check"]), 0)
+            self.assertEqual(cli._main(["skills", "list"]), 0)
+            self.assertEqual(cli._main(["skills", "show", "python-afk"]), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

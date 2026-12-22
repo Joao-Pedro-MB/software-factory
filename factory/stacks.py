@@ -48,7 +48,7 @@ MAX_TOTAL_BYTES = 1024 * 1024  # all of them
 MAX_FILES = 200
 MAX_STAGES = 20
 DEFAULT_FROZEN_UNVERIFIED = 3   # attempts a build may commit whose frozen tests were not all re-run on the new code (`support`, `inconclusive`)
-CONFIG_KEYS = ("stacks", "require_stack", "red_check", "mutation", "frozen_tests", "frozen_unverified", "min")   # `[quality]`
+CONFIG_KEYS = ("stacks", "require_stack", "require_pbt", "red_check", "mutation", "frozen_tests", "frozen_unverified", "min")   # `[quality]`
 SNAPSHOT_FORMAT = 1
 TOOLBOX_KEYS = ("install", "check", "bin")
 MAX_TOOLBOX_FILES = 100   # files an `install` command names, directly or through a directory (each at most MAX_FILE_BYTES)
@@ -336,6 +336,8 @@ def check_config(table: object) -> str | None:
         return "[quality] stacks must be a list of distinct stack names (lower case letters, digits, - and _)"
     if not isinstance(table.get("require_stack", False), bool):
         return "[quality] require_stack must be true or false"
+    if not isinstance(table.get("require_pbt", False), bool):
+        return "[quality] require_pbt must be true or false"
     if table.get("require_stack") and not names:
         return "[quality] require_stack is on and [quality] stacks is empty: no build could ever have a stack (list the stacks it may use)"
     if not isinstance(table.get("red_check", True), bool):

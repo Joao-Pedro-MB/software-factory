@@ -204,6 +204,19 @@ retro = "claude-sonnet-5-5"     # the retro session (see [retro]); the cheap pro
 # [model_prices]
 # "deepseek/deepseek-chat" = { input = 0.28, output = 0.42, cache_read = 0.03 }
 
+# Operator-configured project skills (`factory skills list` / `factory skills check`).
+# Skills are loaded strictly from operator-trusted directories (never from the untrusted build workspace) and
+# injected into the static prompt prefix across all four harnesses (`claude`, `opencode`, `hermes`, `pi`).
+# Curated starter skills ship in `skills/`: `python-afk`, `go-afk`, `kotlin-afk`.
+# [skills]
+# dirs = ["~/my-project-skills"]
+# default = ["my-company-standards"]
+# python = ["python-afk"]
+# go = ["go-afk"]
+# kotlin = ["kotlin-afk"]
+# review = ["security-checklist"]
+# max_skill_chars = 16000
+
 # Gates: places where a run stops for the operator. "auto" (default) goes on; "pause" checkpoints, releases the run lock,
 # prints what to read and exits 3 until `factory approve <slug>`. `factory new --pause-after plan_review` sets one for a
 # single run. The gate is after plan review, before the scaffold and the hidden scenarios are written from the PRD. Only
@@ -226,6 +239,8 @@ before_ship = "auto"
 # or exit code. `factory stop` does not notify; `factory bench` trials never do. Leave the key out to turn it off (an empty
 # list is refused).
 # notify_cmd = ["notify-send", "factory"]
+# Structured JSON webhook notifications (http:// or https://), sent alongside notify_cmd (non-fatal):
+# notify_webhook = "https://hooks.example.com/software-factory"
 
 # The retro: after a run ends (shipped, partial or failed; not stopped), one private session with no tools reads a bounded,
 # sanitised summary of the run (events, session metrics, review documents, notes on blocked issues; of the hidden scenarios only

@@ -26,6 +26,10 @@ The orchestrator never takes an agent's word that work is done: it stages and ex
 git clone https://github.com/Joao-Pedro-MB/software-factory.git
 cd software-factory
 
+# 0. Generate a local AFK config and verify harnesses, sandbox, stacks & skills
+./bin/factory init --preset deepseek-kimi --stack python
+./bin/factory doctor
+
 # 1. Build a new product end-to-end from an idea
 ./bin/factory new "A CLI that dedupes photos by perceptual hash"
 
@@ -296,6 +300,23 @@ plan_review = "moonshot/kimi-k2.5"
 input = 0.55
 output = 2.19
 cache_read = 0.14
+
+[quality]
+require_stack = true
+require_pbt = true   # optional: enforce Hypothesis (Python), rapid (Go), or Kotest (Kotlin) property tests
+
+[skills]
+dirs = ["~/my-project-skills"]   # operator-trusted skill directories (never loaded from untrusted workspaces)
+python = ["python-afk"]          # curated starter skills: python-afk, go-afk, kotlin-afk
+review = ["my-security-checklist"]
+```
+
+Inspect and verify skills or environment readiness at any time:
+
+```bash
+./bin/factory skills list        # list custom, curated, and built-in skills
+./bin/factory skills check       # validate [skills] configuration
+./bin/factory doctor             # check sandbox, harnesses, auth, stacks, and skills
 ```
 
 ## Documentation

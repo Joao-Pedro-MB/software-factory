@@ -28,7 +28,7 @@ from typing import Iterable
 
 from . import evidence, experiments, export, fidelity, inflight, leftovers, limits, timings
 from . import gate as gate_mod
-from . import gitops, harnesses as harnesses_mod, mutate as mutate_mod, parallel_issues, safefs, services, stacks, toolbox, treecheck
+from . import gitops, harnesses as harnesses_mod, mutate as mutate_mod, parallel_issues, safefs, services, skills_config, stacks, toolbox, treecheck
 from . import llm as llm_mod
 from . import models as models_mod
 from . import sandbox as sandbox_mod
@@ -260,6 +260,8 @@ def _call(ctx, state: dict, node: str, prompt: str, schema: dict, tools: list[st
     if rm_allowed(cfg, node) and any(a.startswith("Bash(") for a in allowed):   # a bare `Bash` (`deny_list_shell`) allows it already, with its own deny rules
         allowed = [*allowed, llm_mod.RM_ALLOW]
     rules = "" if bare else (ctx.prompts / "_rules.md").read_text()
+    if not bare and (configured_skills := skills_config.render_for(cfg, node, state.get("stack") or "")):
+        rules = rules.rstrip("\n") + "\n\n" + configured_skills
     body = (ctx.prompts / f"{prompt}.md").read_text()
     text = safefs.text(Template(rules + "\n\n" + body).safe_substitute(
         idea=state["idea"], toolchain=state.get("toolchain", ""),
@@ -630,7 +632,11 @@ def _gate(ctx, state: dict, tree: str | None = None, mutation: bool = True, clea
                                             mins=quality_cfg(ctx).get("min"), path_first=ctx.host_path_first, env=ctx.host_env, **service_hook(ctx))
                 if g.ok and not clean_of and (marked := marker_problem(ws, tree, stack)):   # a tree that is red on a marker does not pay for the mutants
                     g = dataclasses.replace(g, ok=False, reason=marked)
-                elif g.ok and mutation and not clean_of and mutation_on(ctx, stack):   # after every stage is green, in the export those stages ran in
+                if g.ok and not clean_of and quality_cfg(ctx).get("require_pbt"):
+                    pbt_rep = gate_mod.check_pbt_gate(exp, stack.name)
+                    if not pbt_rep.ok:
+                        g = dataclasses.replace(g, ok=False, reason=f"property-based testing gate: {pbt_rep.reason}")
+                if g.ok and mutation and not clean_of and mutation_on(ctx, stack):   # after every stage is green, in the export those stages ran in
                     g = mutation_checked(ctx, state, stack, tree, entries, exp, g)
     finally:
         if ctx.command_sandbox is None:   # nothing is cached without the sandbox: this export was for this run only

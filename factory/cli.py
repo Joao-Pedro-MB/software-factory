@@ -22,7 +22,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import Callable
 
-from . import __version__, arbitration, bench, benchreport, change, egress, experiments, export, gates, gitops, harnesses, holdout, inhibit, lessons, limits, loginwait, parallel_issues, proposals, retro, revision, safefs, sandbox, selfcheck, sessionproof, stackcheck, stacks, stats, timings, toolbox, watch
+from . import __version__, arbitration, bench, benchreport, change, doctor, egress, experiments, export, gates, gitops, harnesses, holdout, inhibit, lessons, limits, loginwait, parallel_issues, proposals, retro, revision, safefs, sandbox, selfcheck, sessionproof, skills_config, stackcheck, stacks, stats, timings, toolbox, watch
 from .graph import END, FAILED, STOPPED, NodeError, RunStopped, reopen
 from . import llm
 from . import escalation, revise, services, tickets
@@ -380,6 +380,8 @@ def load_config(profile: str | None = None, path: Path | None = None) -> dict:
     if problem := harnesses.check_config(cfg):
         sys.exit(problem)
     if problem := parallel_issues.check_config(cfg):
+        sys.exit(problem)
+    if problem := skills_config.check_config(cfg):
         sys.exit(problem)
     cfg["judge_separation_rule"] = escalation.separation_rule(cfg)   # from the models the operator named (before the default of `holdout_support` is chosen), once: run-time code reads it
     arbitration.fill_support(cfg)   # the node of the reading of the PRD: its model, effort, budget and timeout, when the file lacks them
@@ -1441,6 +1443,21 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--once", action="store_true", help="process currently pending specs once and exit")
     w.add_argument("--profile", default=None, help="config profile to load")
     w.add_argument("--budget", type=float, default=None, help="override total_budget_usd for each queued run")
+    doc = sub.add_parser("doctor", help="verify AFK readiness (sandbox, harnesses, credentials, stacks, skills)")
+    doc.add_argument("--profile", default=None, help="config profile to check")
+    ini = sub.add_parser("init", help="generate a starter config.local.toml for AFK runs")
+    ini.add_argument("--preset", choices=doctor.PRESETS, default="deepseek-kimi", help="model/harness pairing preset")
+    ini.add_argument("--stack", choices=("python", "go", "kotlin"), default="python", help="primary language stack")
+    ini.add_argument("--harness", choices=tuple(harnesses.HARNESSES), default=None, help="override implementer harness")
+    ini.add_argument("--skills-dir", default="", help="optional directory of custom project skills")
+    ini.add_argument("--out", default="config.local.toml", help="output file path (default: config.local.toml)")
+    ini.add_argument("--force", action="store_true", help="overwrite existing output file")
+    sk = sub.add_parser("skills", help="inspect and verify built-in and operator-configured skills")
+    sksub = sk.add_subparsers(dest="skills_cmd", required=True)
+    sksub.add_parser("list", help="list all discoverable skills (custom, curated, plugin)")
+    sk_show = sksub.add_parser("show", help="print a skill's resolved path and body")
+    sk_show.add_argument("name", help="skill name")
+    sksub.add_parser("check", help="validate [skills] configuration")
     return ap
 
 
@@ -1541,6 +1558,44 @@ def _main(argv: list[str] | None = None) -> int:
         for w in warnings:
             print(w, file=sys.stderr)
         print(stats.csv_text(rows) if a.csv else stats.table_text(rows), end="" if a.csv else "\n")
+        return 0
+
+    if a.cmd == "doctor":
+        cfg = load_config(a.profile)
+        checks = doctor.run_doctor(cfg, ROOT)
+        print(doctor.format_doctor(checks))
+        return 1 if any(c.status == "fail" for c in checks) else 0
+
+    if a.cmd == "init":
+        out_path = Path(a.out)
+        if not out_path.is_absolute():
+            out_path = ROOT / out_path
+        if out_path.exists() and not a.force:
+            sys.exit(f"{out_path} already exists (pass --force to overwrite)")
+        text = doctor.generate_local_config(preset=a.preset, stack=a.stack, harness=a.harness, skills_dir=a.skills_dir)
+        safefs.atomic_write(out_path, text)
+        print(f"wrote {out_path} (preset={a.preset}, stack={a.stack}); run `bin/factory doctor` to verify")
+        return 0
+
+    if a.cmd == "skills":
+        cfg = load_config()
+        if a.skills_cmd == "check":
+            if err := skills_config.check_config(cfg, ROOT):
+                print(f"FAIL: {err}", file=sys.stderr)
+                return 1
+            print("ok: [skills] configuration is valid")
+            return 0
+        if a.skills_cmd == "show":
+            info = skills_config.resolve_skill(a.name, cfg, ROOT)
+            if info is None:
+                print(f"skill {a.name!r} not found", file=sys.stderr)
+                return 1
+            print(f"# {info.name} ({info.source}: {info.path})\n")
+            print(info.path.read_text(encoding="utf-8", errors="replace"))
+            return 0
+        found = skills_config.discover_all(cfg, ROOT)
+        for s in found:
+            print(f"{s.name:<22} {s.source:<8} {s.chars:>5} chars  {s.description}")
         return 0
 
     if a.cmd == "watch":
