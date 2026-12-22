@@ -434,16 +434,29 @@ def claude_runner(prompt: str, *, model: str, schema: dict | None, tools: list[s
                 and res.ran and not res.infra and not res.fault and res.raw_text and parse is None):
             left = max(budget - res.cost_usd, 0.0)
             if left >= 0.05:
-                repair_spec = dataclasses.replace(spec, tools=[], allowed=[], budget=left, usage_file=None)
+                repair_usage = usage_file.with_name(usage_file.stem + "-repair.json") if usage_file is not None else None
+                repair_spec = dataclasses.replace(spec, tools=[], allowed=[], budget=left, usage_file=repair_usage)
                 repair_cmd = adapter.build_cmd(repair_spec)
                 repair_text = schema_mod.repair_prompt(schema, res.error, res.raw_text)
                 if adapter.name == "hermes":
-                    repair_cmd = [*repair_cmd, "-z", repair_text]
-                    repair_text = ""
+                    if len(repair_text.encode("utf-8")) > 65536:
+                        repair_cmd = [*repair_cmd, "chat", "--query-file", "-", "--oneshot", "-Q"]
+                    else:
+                        repair_cmd = [*repair_cmd, "-z", repair_text]
+                        repair_text = ""
+                if proxy is not None:
+                    repair_cmd = egress.launcher(repair_cmd)
                 repair_log = log_path.with_name(log_path.stem + "-repair.json")
                 repair_parser = lambda out, code, b, stderr="": adapter.parse_output(out, code, b, stderr=stderr, spec=repair_spec)  # noqa: E731
-                fixed = _run(repair_cmd, repair_text, cwd=cwd, timeout=min(timeout, 120), log_path=repair_log,
-                             sandbox=sandbox, env=env, budget=left, parse=repair_parser)
+                try:
+                    fixed = _run(repair_cmd, repair_text, cwd=cwd, timeout=min(timeout, 120), log_path=repair_log,
+                                 sandbox=sandbox, env=env, budget=left, parse=repair_parser)
+                finally:
+                    if repair_usage is not None:
+                        try:
+                            repair_usage.unlink(missing_ok=True)
+                        except OSError:
+                            pass
                 if isinstance(fixed, LLMResult):
                     total_cost = min(res.cost_usd + fixed.cost_usd, budget)
                     if fixed.ok:

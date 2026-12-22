@@ -385,6 +385,36 @@ class CycleHardeningTests(unittest.TestCase):
         self.assertIn("--query-file", cmd)
         self.assertEqual(stdin_prompt, big_prompt)
 
+    def test_schema_repair_turn_preserves_egress_launcher(self):
+        from factory import egress
+        cmds: list[list[str]] = []
+
+        def fake_run(cmd, prompt, **kw):
+            cmds.append(list(cmd))
+            if len(cmds) == 1:
+                return llm.LLMResult(ok=False, error="bad json", cost_usd=0.1, ran=True, raw_text="not json")
+            return llm.LLMResult(ok=True, structured={"summary": "ok"}, cost_usd=0.05, ran=True)
+
+        fake_proxy = mock.Mock()
+        fake_proxy.stop.return_value = None
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d)
+            pol = sandbox.Policy(home=ws / "h", home_readable=(), deny_read=(), writable=(),
+                                 network=True, egress=("api.deepseek.com",))
+            with mock.patch.object(sandbox, "prepare_session_home", return_value=ws / "cfg"), \
+                 mock.patch.object(sandbox, "clear_session_home"), \
+                 mock.patch.object(egress, "begin", side_effect=lambda p, c: (fake_proxy, p, egress.launcher(c))), \
+                 mock.patch.object(llm, "_run", side_effect=fake_run):
+                res = llm.claude_runner(
+                    "Do it", model="deepseek/deepseek-chat", schema=sessiontools.DONE,
+                    tools=["Read"], allowed=[], cwd=ws, timeout=60, budget=1.0,
+                    log_path=ws / "001.json", sandbox=pol, harness="pi",
+                )
+        self.assertTrue(res.ok)
+        self.assertEqual(len(cmds), 2)
+        self.assertIn("launch", cmds[0])
+        self.assertIn("launch", cmds[1])
+
 
 if __name__ == "__main__":
     unittest.main()

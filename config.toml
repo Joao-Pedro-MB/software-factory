@@ -142,6 +142,9 @@ memory_max = "auto"
 # Opt-in: hosts a session may reach. A session then has a network namespace of its own and goes through a proxy that allows only these (a name, "host:port",
 # or "*.example.com" for subdomains; 443 when no port). Absent or empty: a session has the host's network. Needs mode = "bwrap". See docs/sandbox.md.
 # egress = ["api.anthropic.com"]
+# Opt-in: custom CA certificate bundle to mount read-only inside networked/egress sandboxes (for corporate/TLS-inspecting proxies).
+# Set to "auto" to mirror the host's SSL_CERT_FILE, or an explicit PEM path. Never bound into offline test/git sandboxes.
+# ca_cert_file = "auto"
 
 # Installs are made with the network on and agents choose what is installed. A package published within the last
 # min_release_age_days days does not resolve, so a hallucinated or squatted name gives a red gate. The date is fixed when
