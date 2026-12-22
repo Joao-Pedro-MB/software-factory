@@ -248,7 +248,7 @@ mutant)
     # (the change did not compile: the orchestrator drops it, by the `[mutation] invalid` pattern) and a failing test are both non-zero.
     declarations
     has_kotlin src/test/kotlin || { echo "no Kotlin files under src/test/kotlin: no test was run" >&2; exit 1; }
-    gw --offline test --fail-fast
+    gw --offline test --fail-fast "$@"
     ;;
 
 build)

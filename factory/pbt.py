@@ -8,7 +8,7 @@ from typing import Mapping
 _PATTERNS: dict[str, tuple[re.Pattern, ...]] = {
     "python": (
         re.compile(r"\bfrom\s+hypothesis\b|\bimport\s+hypothesis\b"),
-        re.compile(r"@given\s*\("),
+        re.compile(r"@(?:hypothesis\.)?given\s*\("),
     ),
     "go": (
         re.compile(r'"pgregory\.net/rapid"|"testing/quick"'),
@@ -19,6 +19,18 @@ _PATTERNS: dict[str, tuple[re.Pattern, ...]] = {
         re.compile(r"\bcheckAll\b|\bforAll\b|@Property\b"),
     ),
 }
+
+_PY_COMMENT_RE = re.compile(r"#[^\n]*")
+_C_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_C_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
+
+
+def _strip_comments(text: str, lang: str) -> str:
+    if lang == "python":
+        return _PY_COMMENT_RE.sub("", text)
+    if lang in ("go", "kotlin"):
+        return _C_LINE_COMMENT_RE.sub("", _C_BLOCK_COMMENT_RE.sub("", text))
+    return text
 
 _GUIDANCE: dict[str, str] = {
     "python": "Include at least one Hypothesis property-based test (`@given(...)`) covering core pure domain invariants.",
@@ -43,7 +55,8 @@ def detect_pbt(test_blobs: Mapping[str, str], language: str) -> PbtReport:
         return PbtReport(ok=True, language=lang, reason=f"no PBT check configured for language {lang!r}")
     matched: list[str] = []
     for path, text in sorted(test_blobs.items()):
-        if text and all(p.search(text) for p in pats):
+        cleaned = _strip_comments(text, lang) if text else ""
+        if cleaned and all(p.search(cleaned) for p in pats):
             matched.append(path)
     if matched:
         return PbtReport(ok=True, language=lang, matched_files=tuple(matched))

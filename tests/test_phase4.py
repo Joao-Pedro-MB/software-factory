@@ -72,14 +72,31 @@ class KotlinMutationAndPbtTests(unittest.TestCase):
     def test_kotlin_test_impact_scoping_and_pitest(self):
         src = "package com.example.billing\nclass InvoiceCalc {}"
         tests = [
-            ("src/test/kotlin/com/example/billing/InvoiceCalcTest.kt", "package com.example.billing\nclass InvoiceCalcTest {}"),
-            ("src/test/kotlin/com/example/billing/OtherTest.kt", "package com.example.billing\nclass OtherTest {}"),
-            ("src/test/kotlin/com/example/auth/AuthTest.kt", "package com.example.auth\nclass AuthTest {}"),
+            ("src/test/kotlin/com/example/billing/InvoiceCalcTest.kt",
+             "package com.example.billing\nclass InvoiceCalcTest { @Test fun t() {} }"),
+            ("src/test/kotlin/com/example/billing/OtherTest.kt",
+             "package com.example.billing\nclass OtherTest { @Test fun t() {} }"),
+            ("src/test/kotlin/com/example/billing/TestUtils.kt",
+             "package com.example.billing\nobject TestUtils { fun helper() = 1 }"),
+            ("src/test/kotlin/com/example/auth/AuthTest.kt",
+             "package com.example.auth\nclass AuthTest { @Test fun t() {} }"),
         ]
         filters = kotlin_mutation.related_test_filters("src/main/kotlin/com/example/billing/InvoiceCalc.kt", src, tests)
         self.assertEqual(filters, ["com.example.billing.InvoiceCalcTest"])
+        # Helper file without @Test is skipped and substring match does not pollute unrelated Id.kt
+        id_filters = kotlin_mutation.related_test_filters(
+            "src/main/kotlin/com/example/billing/Id.kt",
+            "package com.example.billing\nclass Id {}",
+            [("src/test/kotlin/com/example/other/InvalidIdTest.kt", "package com.example.other\nclass InvalidIdTest { @Test fun t() {} }"),
+             *tests],
+        )
+        self.assertNotIn("com.example.other.InvalidIdTest", id_filters)
+        self.assertNotIn("com.example.billing.TestUtils", id_filters)
         cmd = kotlin_mutation.scoped_gradle_cmd("./gradlew --offline test", filters)
         self.assertIn("--tests com.example.billing.InvoiceCalcTest", cmd)
+        # Non-test task or compound shell command is left untouched
+        self.assertEqual(kotlin_mutation.scoped_gradle_cmd("./gradlew check", filters), "./gradlew check")
+        self.assertEqual(kotlin_mutation.scoped_gradle_cmd("./gradlew test && echo ok", filters), "./gradlew test && echo ok")
         pit = kotlin_mutation.pitest_cmd(["src/main/kotlin/com/example/billing/InvoiceCalc.kt"],
                                          {"src/main/kotlin/com/example/billing/InvoiceCalc.kt": src})
         self.assertIn("com.example.billing.InvoiceCalc*", pit)
@@ -87,10 +104,16 @@ class KotlinMutationAndPbtTests(unittest.TestCase):
     def test_pbt_detection(self):
         py_ok = pbt.detect_pbt({"tests/test_prop.py": "from hypothesis import given\n@given(st.integers())\ndef test_x(n): pass"}, "python")
         self.assertTrue(py_ok.ok)
+        py_mod = pbt.detect_pbt({"tests/test_prop.py": "import hypothesis\n@hypothesis.given(x=1)\ndef test_x(x): pass"}, "python")
+        self.assertTrue(py_mod.ok)
+        py_comment = pbt.detect_pbt({"tests/test_c.py": "# from hypothesis import given\n# @given(x=1)\ndef test_x(): pass"}, "python")
+        self.assertFalse(py_comment.ok)
         py_miss = pbt.detect_pbt({"tests/test_unit.py": "def test_x(): assert 1 == 1"}, "python")
         self.assertFalse(py_miss.ok)
         go_ok = pbt.detect_pbt({"pkg/a_test.go": 'import "pgregory.net/rapid"\nfunc TestP(t *testing.T) { rapid.Check(t, nil) }'}, "go")
         self.assertTrue(go_ok.ok)
+        go_comment = pbt.detect_pbt({"pkg/a_test.go": '// import "pgregory.net/rapid"\n/* rapid.Check(t, nil) */'}, "go")
+        self.assertFalse(go_comment.ok)
         kt_ok = pbt.detect_pbt({"src/test/PTest.kt": "import io.kotest.property.checkAll\nsuspend fun t() { checkAll<Int> {} }"}, "kotlin")
         self.assertTrue(kt_ok.ok)
 
@@ -128,6 +151,38 @@ class DigitalTwinWebhookAndWatchTests(unittest.TestCase):
     def test_webhook_rejects_bad_scheme(self):
         res = webhook.send_webhook("file:///etc/passwd", "complete", {"slug": "x"})
         self.assertFalse(res.ok)
+        # Malformed IPv6 and non-serializable payload must never raise
+        self.assertFalse(webhook.send_webhook("http://[invalid", "complete", {"slug": "x"}).ok)
+        self.assertIsNotNone(webhook.validate_url("http://example.com:99999/hook"))
+        self.assertIsNotNone(webhook.validate_url("http://example.com/a\nb"))
+
+    def test_http_twin_stop_before_start_query_strings_methods_and_no_redirect(self):
+        # stop() before start() must not deadlock
+        unstarted = http_twin.LocalHttpTwin()
+        unstarted.stop()
+
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with http_twin.LocalHttpTwin() as twin:
+            # Query string fallback + null body + PATCH + redirect refusal
+            for spec in (
+                {"method": "GET", "path": "/oauth/cb", "status": 200, "body": {"token": "ok"}},
+                {"method": "PATCH", "path": "/items/1", "status": 204, "body": None},
+                {"method": "POST", "path": "/redir", "status": 302, "headers": {"Location": f"{twin.url}/oauth/cb"}},
+            ):
+                req = urllib.request.Request(f"{twin.url}/__stub", data=json.dumps(spec).encode(),
+                                             headers={"Content-Type": "application/json"}, method="POST")
+                with opener.open(req, timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+            with opener.open(f"{twin.url}/oauth/cb?code=abc&state=1", timeout=5) as r:
+                self.assertEqual(json.loads(r.read().decode()), {"token": "ok"})
+            patch_req = urllib.request.Request(f"{twin.url}/items/1", data=b"{}", method="PATCH")
+            with opener.open(patch_req, timeout=5) as r:
+                self.assertEqual(r.status, 204)
+                self.assertEqual(r.read(), b"")
+            # Webhook must refuse 302 redirect (no SSRF / POST->GET)
+            wres = webhook.send_webhook(f"{twin.url}/redir", "done", {"obj": object()})
+            self.assertFalse(wres.ok)
+            self.assertEqual(wres.status, 302)
 
     def test_watch_queue_processes_and_runs_gc_on_startup_and_failure(self):
         with tempfile.TemporaryDirectory() as d:

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import concurrent.futures
+import os
+import re
 import subprocess
 import tempfile
 import threading
@@ -10,6 +12,8 @@ from pathlib import Path
 from typing import Callable, Iterable, Mapping
 
 MAX_PARALLEL_ISSUES = 8
+GIT_TIMEOUT_S = 120
+_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 @dataclass(frozen=True)
@@ -40,8 +44,10 @@ def ready_batch(
 
 
 def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
     return subprocess.run(
         ["git", *args], cwd=cwd, capture_output=True, text=True, check=False,
+        timeout=GIT_TIMEOUT_S, env=env,
     )
 
 
@@ -74,25 +80,30 @@ def run_parallel_worktrees(
     if not issues:
         return []
     limit = max(1, min(int(max_parallel), MAX_PARALLEL_ISSUES))
-    merge_lock = threading.Lock()
+    git_lock = threading.Lock()
     merged_count = [0]
     outcomes: dict[str, WorktreeOutcome] = {}
 
     with tempfile.TemporaryDirectory(prefix="factory-wt-") as tmp_root:
         root = Path(tmp_root)
 
-        def run_one(issue: str) -> WorktreeOutcome:
-            wt = root / issue.replace("/", "_").replace(" ", "_")
+        def run_one(idx: int, issue: str) -> WorktreeOutcome:
+            slug = _SAFE_NAME_RE.sub("_", issue).strip("._-") or "issue"
+            wt = root / f"{idx:03d}-{slug[:64]}"
             try:
-                _add_worktree(repo, wt, "HEAD")
+                with git_lock:
+                    base_merged = merged_count[0]
+                    _add_worktree(repo, wt, "HEAD")
             except Exception as e:
+                with git_lock:
+                    _remove_worktree(repo, wt)
                 return WorktreeOutcome(issue=issue, ok=False, error=str(e))
             try:
                 worked = worker(issue, wt)
                 if not worked:
                     return WorktreeOutcome(issue=issue, ok=False, error="worker returned False")
-                with merge_lock:
-                    needs_retest = merged_count[0] > 0
+                with git_lock:
+                    needs_retest = merged_count[0] > base_merged
                     ok, err = integrate(issue, wt, needs_retest)
                     if ok:
                         merged_count[0] += 1
@@ -100,10 +111,11 @@ def run_parallel_worktrees(
             except Exception as e:
                 return WorktreeOutcome(issue=issue, ok=False, error=f"{type(e).__name__}: {e}")
             finally:
-                _remove_worktree(repo, wt)
+                with git_lock:
+                    _remove_worktree(repo, wt)
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(limit, len(issues))) as pool:
-            futs = {pool.submit(run_one, issue): issue for issue in issues}
+            futs = {pool.submit(run_one, idx, issue): issue for idx, issue in enumerate(issues)}
             for fut in concurrent.futures.as_completed(futs):
                 res = fut.result()
                 outcomes[res.issue] = res
