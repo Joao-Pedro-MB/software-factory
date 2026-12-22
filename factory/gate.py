@@ -50,8 +50,8 @@ COUNT_PATTERNS = [
     r"Tests\s+(\d+) passed",              # vitest
     r"Tests:.*?(\d+) passed",             # jest
     r"test result: ok\. (\d+) passed",    # cargo
-    r"Tests run: (\d+), Failures: 0, Errors: 0",   # Maven Surefire / JUnit
-    r"(\d+) tests? completed, 0 failed",  # Gradle JUnit summary
+    r"Tests run: (\d+), Failures: 0, Errors: 0(?!,\s*Skipped:\s*[1-9])",   # Maven Surefire / JUnit
+    r"(\d+) tests? completed, 0 failed(?!,\s*[1-9]\d*\s+skipped)",  # Gradle JUnit summary
     r"(?:^#|ℹ) pass (\d+)",               # node --test (tap / spec reporter)
     r"^Ran (\d+) tests?",                 # python unittest
     # pytest and friends: a summary line ("2 passed in 0.01s", "=== 1 failed, 3 passed ==="). Anchored to the start of
@@ -60,9 +60,9 @@ COUNT_PATTERNS = [
 ]
 
 SKIP_MARKERS = re.compile(
-    r"@pytest\.mark\.(skip|xfail)|@unittest\.(skip|expectedFailure)|unittest\.skip"
+    r"@pytest\.mark\.(skip|xfail)|pytest\.(?:skip|xfail|importorskip)\b|@unittest\.(skip|expectedFailure)|unittest\.skip"
     r"|\b(it|test|describe)\.(skip|todo)\(|\bx(it|describe|test)\(|\{\s*skip\s*:\s*true"
-    r"|\bt\.(?:skip|Skip|Skipf|SkipNow)\(|@(?:Disabled|Ignore)\b"
+    r"|\bt\.(?:skip|Skip|Skipf|SkipNow)\(|@(?:[\w.]*\.)?(?:Disabled|Ignore)\b"
 )
 
 
@@ -141,6 +141,13 @@ def contract_of(ws: Path, tree: str, stacks_allowed: bool = True, services_allow
                          f"The only keys allowed are {', '.join(allowed_keys)}")
     if "setup_cmd" in c and (not isinstance(c["setup_cmd"], str) or not c["setup_cmd"].strip()):
         raise ValueError(f"{CONTRACT}: 'setup_cmd', when present, must be a non-empty string")
+    if "test_count_regex" in c:
+        if not isinstance(c["test_count_regex"], str) or not c["test_count_regex"].strip():
+            raise ValueError(f"{CONTRACT}: 'test_count_regex', when present, must be a non-empty regex string")
+        try:
+            re.compile(c["test_count_regex"], flags=re.MULTILINE)
+        except re.error as e:
+            raise ValueError(f"{CONTRACT}: 'test_count_regex' is not a valid regex: {e}") from None
     if "stack" in c and (not isinstance(c["stack"], str) or not stacks.NAME_RE.fullmatch(c["stack"])):
         raise ValueError(f"{CONTRACT}: 'stack', when present, must be the name of a stack (lower case letters, digits, - and _)")
     if SERVICES_KEY in c and (not isinstance(c[SERVICES_KEY], list) or not all(isinstance(n, str) and stacks.NAME_RE.fullmatch(n) for n in c[SERVICES_KEY])):
@@ -949,7 +956,8 @@ def run_mutation(directory: Path, *, stack: stacks.Stack, sources: Mapping[str, 
         limit = min(timeout, max(MUTANT_FLOOR_S, int(LIMIT_FACTOR * baseline_s) + 1))
         kotlin_tests: list[tuple[str, str]] = []
         if m.language == "kotlin" and "gradle" in m.cmd.lower():
-            for tp in sorted(directory.rglob("*Test*.kt"))[:200]:
+            kt_root = directory / "src" / "test" if (directory / "src" / "test").is_dir() else directory
+            for tp in _walk_test_files(kt_root, ("*Test*.kt", "*Spec*.kt"), limit=200):
                 try:
                     kotlin_tests.append((str(tp.relative_to(directory)), tp.read_text(encoding="utf-8", errors="replace")))
                 except OSError:
@@ -972,6 +980,9 @@ def run_mutation(directory: Path, *, stack: stacks.Stack, sources: Mapping[str, 
                 if filters:
                     run_m_cmd = kotlin_mutation.scoped_gradle_cmd(m.cmd, filters)
             code, out = _run_mutant(directory, site.path, mutated, sources[site.path], run_m_cmd, limit, run_sandbox, scratch, path_first, run_env, **_hook(before))
+            if code != 0 and run_m_cmd != m.cmd and "No tests found for given includes" in out:
+                # Scoped filter matched no tests; fall back to full mutant command rather than falsely counting as noticed
+                code, out = _run_mutant(directory, site.path, mutated, sources[site.path], m.cmd, limit, run_sandbox, scratch, path_first, run_env, **_hook(before))
             if code == 124 and out.rstrip().endswith(f"timed out after {limit}s"):
                 outcome = "noticed" if limit < timeout else "unjudged"
             else:
@@ -988,17 +999,39 @@ def run_mutation(directory: Path, *, stack: stacks.Stack, sources: Mapping[str, 
                                           cap=cap, draws_out=draws_out), tool_failed)
 
 
+_PRUNE_DIRS = frozenset({
+    ".git", ".venv", "venv", "vendor", ".gradle", ".gradle-home", ".kotlin", "build", "node_modules", "__pycache__", ".tox", ".mypy_cache", ".pytest_cache",
+})
+
+
+def _walk_test_files(root: Path, patterns: tuple[str, ...], limit: int = 200) -> list[Path]:
+    """Walk `root` pruning dependency/build directories, returning up to `limit` files matching any fnmatch pattern."""
+    import fnmatch
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _PRUNE_DIRS)
+        for name in sorted(filenames):
+            if any(fnmatch.fnmatch(name, pat) for pat in patterns):
+                found.append(Path(dirpath) / name)
+                if len(found) >= limit:
+                    return found
+    return found
+
+
 def check_pbt_gate(directory: Path, language: str) -> pbt.PbtReport:
-    """Opt-in property-based testing gate over test files in `directory`."""
-    globs = {"python": "*test*.py", "go": "*_test.go", "kotlin": "*Test*.kt"}.get((language or "").lower(), "")
+    """Opt-in property-based testing gate over test files in `directory` (pruning dependency/build dirs)."""
+    patterns = {
+        "python": ("*test*.py",),
+        "go": ("*_test.go",),
+        "kotlin": ("*Test*.kt", "*Spec*.kt"),
+    }.get((language or "").lower(), ())
     blobs: dict[str, str] = {}
-    if globs:
-        for tp in sorted(directory.rglob(globs))[:200]:
-            if tp.is_file():
-                try:
-                    blobs[str(tp.relative_to(directory))] = tp.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    pass
+    if patterns:
+        for tp in _walk_test_files(directory, patterns, limit=200):
+            try:
+                blobs[str(tp.relative_to(directory))] = tp.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                pass
     return pbt.detect_pbt(blobs, language)
 
 

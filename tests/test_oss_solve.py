@@ -153,8 +153,11 @@ class SolveAndGateFixesTests(unittest.TestCase):
 
     def test_gate_counts_gradle_maven_and_catches_go_kotlin_skips(self):
         self.assertEqual(gate.count_tests("Tests run: 14, Failures: 0, Errors: 0, Skipped: 0", None), 14)
+        self.assertIsNone(gate.count_tests("Tests run: 14, Failures: 0, Errors: 0, Skipped: 2", None))
         self.assertEqual(gate.count_tests("22 tests completed, 0 failed", None), 22)
-        for skipped in ('t.Skip("later")', 't.Skipf("x=%d", 1)', "t.SkipNow()", "@Disabled", "@Ignore"):
+        self.assertIsNone(gate.count_tests("22 tests completed, 0 failed, 1 skipped", None))
+        for skipped in ('t.Skip("later")', 't.Skipf("x=%d", 1)', "t.SkipNow()", "@Disabled", "@Ignore",
+                        "@org.junit.jupiter.api.Disabled", 'pytest.skip("nope")', 'pytest.importorskip("foo")'):
             self.assertIsNotNone(gate.SKIP_MARKERS.search(skipped), f"missed skip marker: {skipped}")
 
     def test_pr_body_escapes_closing_details_and_dco_is_anchored(self):

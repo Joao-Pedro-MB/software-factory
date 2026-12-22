@@ -4079,28 +4079,50 @@ def review_call(ctx, state: dict, stack: stacks.Stack | None, exp: Path, prompt:
     harness_name = harnesses_mod.name_for(ctx.cfg, "review")
     want_panel = panel_mode is True or (panel_mode == "auto" and harness_name != harnesses_mod.DEFAULT_HARNESS)
     if want_panel and prompt == "review":
+        import dataclasses
+        import threading
         panel_ctx = f"Baseline: {vars.get('baseline', '')}\nGate:\n{str(vars.get('gate', ''))[-2000:]}"
+        cost_lock = threading.Lock()
+        panel_cost = [0.0]
 
         def _run_panelist(name: str, text: str) -> dict | None:
-            res = ctx.llm(
-                text,
-                model=(ctx.cfg.get("review_panel_models") or {}).get(name) or ctx.cfg["models"].get("review", ctx.cfg["models"]["default"]),
-                schema=harnesses_mod.skills.PANEL_REPORT_SCHEMA,
-                tools=READ + ["Bash"],
-                allowed=review_bash(stack, change_bash(state)),
-                cwd=exp,
-                timeout=min(ctx.cfg["timeouts_s"].get("review", ctx.cfg["timeouts_s"]["default"]), 300),
-                budget=min(0.50, max(ctx.cfg["total_budget_usd"] - state.get("cost_usd", 0.0), 0.10) / 4),
-                log_path=ctx.log_dir / f"{state.get('steps', 0):03d}-panel-{name}.json",
-                isolation=ctx.cfg.get("session_isolation", "project"),
-                plugin_dir=None,
-                sandbox=export.view(ctx.session_sandbox, ctx.ws) if ctx.session_sandbox else None,
-                persist=False,
-                **(dict(harness=harness_name, cfg=ctx.cfg, node="review") if harness_name != harnesses_mod.DEFAULT_HARNESS else {}),
-            )
+            panel_sb = export.view(ctx.session_sandbox, ctx.ws) if ctx.session_sandbox else None
+            panel_root: Path | None = None
+            if panel_sb is not None and panel_sb.home is not None:
+                # Distinct home.parent per panelist so concurrent prepare_session_home() calls never wipe siblings
+                panel_root = panel_sb.home.parent / f".panel-{os.getpid()}-{name}"
+                panel_sb = dataclasses.replace(panel_sb, home=panel_root / "home")
+            try:
+                res = ctx.llm(
+                    text,
+                    model=(ctx.cfg.get("review_panel_models") or {}).get(name) or ctx.cfg["models"].get("review", ctx.cfg["models"]["default"]),
+                    schema=harnesses_mod.skills.PANEL_REPORT_SCHEMA,
+                    tools=READ + ["Bash"],
+                    allowed=review_bash(stack, change_bash(state)),
+                    cwd=exp,
+                    timeout=min(ctx.cfg["timeouts_s"].get("review", ctx.cfg["timeouts_s"]["default"]), 300),
+                    budget=min(0.50, max(ctx.cfg["total_budget_usd"] - state.get("cost_usd", 0.0), 0.10) / 4),
+                    log_path=ctx.log_dir / f"{state.get('steps', 0):03d}-panel-{name}.json",
+                    isolation=ctx.cfg.get("session_isolation", "project"),
+                    plugin_dir=None,
+                    sandbox=panel_sb,
+                    persist=False,
+                    **(dict(harness=harness_name, cfg=ctx.cfg, node="review") if harness_name != harnesses_mod.DEFAULT_HARNESS else {}),
+                )
+            finally:
+                if panel_root is not None:
+                    safefs.remove_tree(panel_root)
+            c = getattr(res, "cost_usd", 0.0)
+            if isinstance(c, (int, float)) and not isinstance(c, bool) and c > 0:
+                with cost_lock:
+                    panel_cost[0] += float(c)
             return res.structured if getattr(res, "ok", False) else None
 
         reports = harnesses_mod.skills.run_review_panel(_run_panelist, ctx.plugin, context_block=panel_ctx)
+        if panel_cost[0] > 0:
+            state["cost_usd"] = round(state.get("cost_usd", 0.0) + panel_cost[0], 4)
+            by_node = state.setdefault("cost_by_node", {})
+            by_node["review_panel"] = round(by_node.get("review_panel", 0.0) + panel_cost[0], 4)
         if rendered := harnesses_mod.skills.format_panel_reports(reports):
             vars["appendix"] = (vars.get("appendix", "") + "\n\n" + rendered).strip()
     return call(ctx, state, "review", prompt, schema, READ + ["Bash", "Agent"], review_bash(stack, change_bash(state)) + ["Agent"],

@@ -10,7 +10,7 @@ _PKG_RE = re.compile(r"^\s*package\s+([A-Za-z0-9_.]+)", re.MULTILINE)
 _TEST_MARKER_RE = re.compile(
     r"@Test\b|@Property\b|\b(?:FunSpec|DescribeSpec|BehaviorSpec|StringSpec|FreeSpec|WordSpec|ExpectSpec|ShouldSpec|FeatureSpec)\b"
 )
-_CLASS_RE = re.compile(r"^\s*(?:(?:public|internal|private|open|final|abstract)\s+)*(?:class|object)\s+([A-Za-z_][A-Za-z0-9_]*)", re.MULTILINE)
+_CLASS_RE = re.compile(r"^\s*(?:(?:public|internal|private|open|final)\s+)*(?:class|object)\s+([A-Za-z_][A-Za-z0-9_]*)", re.MULTILINE)
 _SHELL_OPS_RE = re.compile(r"&&|\|\||[;|`<>]")
 
 

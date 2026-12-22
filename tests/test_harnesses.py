@@ -272,6 +272,7 @@ class SkillsAndPanelTests(unittest.TestCase):
         inlined = skills.inline_skills(prompt, plugin_dir, supports_plugins=False)
         self.assertIn("## Inlined Skill Guidance", inlined)
         self.assertIn("### Guidance: diagnose", inlined)
+        self.assertIn("### Guidance: tdd", inlined)
 
     def test_run_review_panel_parallel_and_isolated_errors(self):
         plugin_dir = Path(__file__).resolve().parent.parent / "plugin"

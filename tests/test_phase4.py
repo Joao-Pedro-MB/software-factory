@@ -278,14 +278,24 @@ class DigitalTwinWebhookAndWatchTests(unittest.TestCase):
             # 3 panelists + 1 main review session = 4 LLM calls
             self.assertEqual(len(calls), 4)
             self.assertIn("Independent Reviewer Panel Reports", calls[-1][0])
+            # Panelist costs (3 * 0.05 = 0.15) are accounted in state["cost_usd"] and cost_by_node
+            self.assertAlmostEqual(state["cost_by_node"]["review_panel"], 0.15, places=4)
+            self.assertGreaterEqual(state["cost_usd"], 0.24)
 
     def test_pbt_gate_on_directory(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d)
+            # .venv must be pruned so vendored hypothesis tests never cause false pass/fail
+            (p / ".venv").mkdir()
+            (p / ".venv" / "test_vendored.py").write_text("from hypothesis import given\n@given(x=1)\ndef test_v(x): pass\n")
+            self.assertFalse(gate.check_pbt_gate(p, "python").ok)
             (p / "test_prop.py").write_text("from hypothesis import given, strategies as st\n@given(st.integers())\ndef test_p(x): assert x == x\n")
             rep = gate.check_pbt_gate(p, "python")
             self.assertTrue(rep.ok)
             self.assertEqual(rep.matched_files, ("test_prop.py",))
+            # Kotlin *Spec.kt files are also scanned
+            (p / "PricingSpec.kt").write_text("import io.kotest.property.checkAll\nclass PricingSpec : FunSpec({ checkAll<Int> {} })\n")
+            self.assertTrue(gate.check_pbt_gate(p, "kotlin").ok)
 
     def test_digital_twin_scripts_exist_and_parse(self):
         root = Path(__file__).resolve().parent.parent / "services"

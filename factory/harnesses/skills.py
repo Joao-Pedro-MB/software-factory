@@ -66,12 +66,19 @@ def inline_skills(prompt_text: str, plugin_dir: Path | None, *, supports_plugins
     if supports_plugins or not prompt_text:
         return prompt_text
     refs = list(dict.fromkeys(_SKILL_REF_RE.findall(prompt_text)))
+    seen: set[str] = set()
+    queue = list(refs)
     sections: list[str] = []
-    for name in refs:
-        if name in _SUBAGENT_NAMES:
+    while queue:
+        name = queue.pop(0)
+        if name in seen or name in _SUBAGENT_NAMES:
             continue
+        seen.add(name)
         if body := load_skill_body(plugin_dir, name):
             sections.append(f"### Guidance: {name}\n\n{body}")
+            for sub in _SKILL_REF_RE.findall(body):
+                if sub not in seen and sub not in _SUBAGENT_NAMES:
+                    queue.append(sub)
     out = prompt_text
     if any(n in refs for n in _SUBAGENT_NAMES):
         out = out.replace(
