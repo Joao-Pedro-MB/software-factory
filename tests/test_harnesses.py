@@ -289,5 +289,81 @@ class SkillsAndPanelTests(unittest.TestCase):
         self.assertIn("shortcut-hunter: issue at foo.py:10", rendered)
 
 
+class CycleHardeningTests(unittest.TestCase):
+    def test_safe_int_float_and_retry_after(self):
+        from factory.harnesses import base as h_base
+        self.assertEqual(h_base.safe_int(True), 0)
+        self.assertEqual(h_base.safe_int(42), 42)
+        self.assertEqual(h_base.safe_int("42"), 0)
+        self.assertEqual(h_base.safe_int("nan"), 0)
+        self.assertEqual(h_base.safe_float(float("nan")), 0.0)
+        self.assertEqual(h_base.safe_float(float("inf")), 0.0)
+        self.assertEqual(h_base.safe_float(True), 0.0)
+        self.assertAlmostEqual(h_base.safe_float(1.25), 1.25)
+        self.assertEqual(harnesses.parse_retry_after("rate limited, retry in 30s please"), 30.0)
+        self.assertEqual(harnesses.parse_retry_after("please try again in 12 seconds"), 12.0)
+
+    def test_extract_json_rejects_malformed_outer_and_parses_single_line_fence(self):
+        from factory.harnesses import schema as h_schema
+        # Must NOT extract inner {"inner": 1} from malformed outer JSON
+        self.assertIsNone(h_schema.extract_json('{"outer": {"inner": 1} trailing_garbage}'))
+        # Single-line fence should work
+        self.assertEqual(h_schema.extract_json('```json {"ok": true} ```'), {"ok": True})
+
+    def test_opencode_and_pi_handle_malformed_numbers_and_stale_errors(self):
+        spec = harnesses.SessionSpec(
+            model="deepseek/deepseek-chat", effort=None, schema=sessiontools.DONE,
+            tools=["Read"], allowed=[], budget=2.0, node="implement", cfg={},
+        )
+        oc_ndjson = "\n".join([
+            json.dumps({"type": "error", "error": {"message": "transient hiccup"}}),
+            json.dumps({"type": "text", "part": {"text": '{"summary": "recovered"}'}}),
+            json.dumps({"type": "step_finish", "part": {"reason": "stop", "cost": "bad",
+                                                        "tokens": {"input": "oops", "output": True}}}),
+        ])
+        res = harnesses.get("opencode").parse_output(oc_ndjson, 0, 2.0, spec=spec)
+        self.assertTrue(res.ok)
+        self.assertEqual(res.structured, {"summary": "recovered"})
+
+        pi_ndjson = "\n".join([
+            json.dumps({"type": "error", "message": "transient"}),
+            json.dumps({"type": "message_end", "message": {
+                "role": "assistant", "stopReason": "stop",
+                "content": [{"type": "text", "text": '{"summary": "pi ok"}'}],
+                "usage": {"input": "bad", "output": 10, "cost": {"total": float("nan")}},
+            }}),
+        ])
+        res_pi = harnesses.get("pi").parse_output(pi_ndjson, 0, 2.0, spec=spec)
+        self.assertTrue(res_pi.ok)
+        self.assertEqual(res_pi.structured, {"summary": "pi ok"})
+
+    def test_sandbox_ca_cert_bound_on_network_or_egress_and_fails_closed(self):
+        with tempfile.TemporaryDirectory() as d:
+            cert = Path(d) / "proxy.pem"
+            cert.write_text("-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n")
+            ws = Path(d) / "ws"
+            ws.mkdir()
+            base_kw = {"home": None, "home_readable": (), "deny_read": (), "writable": ()}
+            # Networked policy binds CA cert and sets env vars
+            p_net = sandbox.Policy(**base_kw, network=True, ca_cert_file=cert)
+            argv = sandbox.wrap(["echo", "hi"], policy=p_net, cwd=ws)
+            self.assertIn(sandbox.CA_CERT_INSIDE, argv)
+            env_net = sandbox.env(p_net, {})
+            self.assertEqual(env_net["SSL_CERT_FILE"], sandbox.CA_CERT_INSIDE)
+            self.assertEqual(env_net["GIT_SSL_CAINFO"], sandbox.CA_CERT_INSIDE)
+            # Egress policy (network=False, egress=True) also binds CA cert
+            p_eg = sandbox.Policy(**base_kw, network=False, egress=("api.deepseek.com",), ca_cert_file=cert)
+            self.assertIn(sandbox.CA_CERT_INSIDE, sandbox.wrap(["echo", "hi"], policy=p_eg, cwd=ws))
+            self.assertEqual(sandbox.env(p_eg, {})["SSL_CERT_FILE"], sandbox.CA_CERT_INSIDE)
+            # Offline policy does NOT bind CA cert
+            p_off = sandbox.Policy(**base_kw, network=False, ca_cert_file=cert)
+            self.assertNotIn(sandbox.CA_CERT_INSIDE, sandbox.wrap(["echo", "hi"], policy=p_off, cwd=ws))
+            self.assertNotIn("SSL_CERT_FILE", sandbox.env(p_off, {}))
+            # Missing CA cert fails closed
+            p_missing = sandbox.Policy(**base_kw, network=True, ca_cert_file=Path(d) / "nope.pem")
+            with self.assertRaises(ValueError):
+                sandbox.wrap(["echo", "hi"], policy=p_missing, cwd=ws)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -376,7 +376,10 @@ def claude_runner(prompt: str, *, model: str, schema: dict | None, tools: list[s
     adapter = harnesses.get(harness)
     usage_file: Path | None = None
     if adapter.name == "hermes":
-        usage_file = log_path.with_name(log_path.stem + "-usage.json")
+        # Place usage_file inside sandbox's private home (writable under bwrap, never masked by state_dir tmpfs)
+        usage_root = sandbox.home if (sandbox is not None and sandbox.home is not None) else log_path.parent
+        usage_root.mkdir(parents=True, exist_ok=True)
+        usage_file = usage_root / f".factory-{log_path.stem}-usage.json"
     spec = harnesses.SessionSpec(
         model=model, effort=effort, schema=schema, tools=tools, allowed=allowed,
         budget=budget, isolation=isolation, plugin_dir=plugin_dir, mcp_config=mcp_config,

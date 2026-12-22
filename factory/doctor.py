@@ -62,7 +62,15 @@ def run_doctor(cfg: dict, root: Path = ROOT) -> list[Check]:
     checks.append(Check("python", "ok" if py_ok else "fail",
                         f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"))
     git_ver = _cmd_version("git")
-    checks.append(Check("git", "ok" if git_ver else "fail", git_ver or "git not found on PATH"))
+    git_ok = bool(git_ver)
+    git_warn = False
+    if git_ver:
+        import re as _re
+        if m := _re.search(r"(\d+)\.(\d+)", git_ver):
+            if (int(m.group(1)), int(m.group(2))) < (2, 38):
+                git_warn = True
+    checks.append(Check("git", "fail" if not git_ok else "warn" if git_warn else "ok",
+                        f"{git_ver} (recommend >= 2.38 for in-memory merge-tree)" if git_warn else (git_ver or "git not found on PATH")))
 
     # 2. Sandbox & host hardening
     sb_mode = (cfg.get("sandbox") or {}).get("mode", "off")
@@ -101,15 +109,23 @@ def run_doctor(cfg: dict, root: Path = ROOT) -> list[Check]:
                 checks.append(Check("auth:claude", "warn" if prob else "ok", prob or "stored Claude OAuth login valid"))
         else:
             provs = {models.provider(m) for m in _active_models(cfg) if models.provider(m)}
+            missing_provs = [p for p in sorted(provs) if not any(os.environ.get(k) for k in harnesses.PROVIDER_ENV_KEYS.get(p, ()))]
             env_hits = [k for p in provs for k in harnesses.PROVIDER_ENV_KEYS.get(p, ()) if os.environ.get(k)]
             auth_files = [str(f) for f in _HARNESS_AUTH_FILES.get(name, ()) if f.expanduser().exists()]
-            if env_hits:
+            if env_hits and not missing_provs:
                 checks.append(Check(f"auth:{name}", "ok", f"env var set ({', '.join(dict.fromkeys(env_hits))})"))
-            elif auth_files:
+            elif auth_files and sb_mode != "bwrap":
                 checks.append(Check(f"auth:{name}", "ok", f"harness auth file present ({auth_files[0]})"))
+            elif auth_files and sb_mode == "bwrap":
+                checks.append(Check(f"auth:{name}", "warn",
+                                    f"host auth file exists ({auth_files[0]}) but bwrap isolates $HOME — set env var(s) for {missing_provs or sorted(provs)}"))
             else:
                 checks.append(Check(f"auth:{name}", "warn",
-                                    f"no provider API key in env for {sorted(provs) or ['default']} and no harness auth file found"))
+                                    f"no provider API key in env for {missing_provs or sorted(provs) or ['default']}"))
+            unpriced = [m for m in sorted(_active_models(cfg)) if models.provider(m) != "anthropic" and models.price(m, cfg) is None]
+            if unpriced:
+                checks.append(Check(f"prices:{name}", "warn",
+                                    f"no [model_prices] entry for {', '.join(unpriced[:3])} (cost fallback will charge full node budget)"))
 
     # 5. Judge separation
     sep_err = escalation.separation_problem(cfg)

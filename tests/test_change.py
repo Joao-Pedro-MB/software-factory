@@ -574,10 +574,22 @@ class Intake(ChangeBase):
         self.assertIn(".gitignore", sh(ws, "diff", "--name-only", f"{self.state()['change']['intake_commit']}^", self.state()["change"]["intake_commit"]))
         self.assertTargetUntouched()
 
-    def test_a_project_whose_ignore_rules_cannot_be_overridden_stops_the_run_before_any_session(self):
+    def test_a_project_that_ignores_all_markdown_gets_exceptions_in_its_gitignore(self):
         self.tearDown()
         self.gitignore = "*.md\n"
         self.setUp()
+        ws = self.start()
+        self.assertIn("docs/IDEA.md", self.tracked())
+        self.assertIn("!/docs/**", (ws / ".gitignore").read_text())
+        self.assertTargetUntouched()
+
+    def test_a_project_whose_ignore_rules_cannot_be_overridden_stops_the_run_before_any_session(self):
+        # A nested docs/.gitignore with `*` overrides root `.gitignore` exceptions
+        (self.target / "docs").mkdir(exist_ok=True)
+        (self.target / "docs" / ".gitignore").write_text("*\n")
+        sh(self.target, "add", "-f", "docs/.gitignore")
+        sh(self.target, "commit", "-q", "-m", "ignore everything under docs/")
+        self.before = self.snapshot(self.target)
         code = self.change("add a farewell")
         self.assertEqual(code, 1)
         state = self.state()

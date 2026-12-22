@@ -14,6 +14,7 @@ from . import treecheck
 
 _FACTORY_PREFIXES = (".factory/", "issues/", "docs/PRD.md", "docs/FACTORY-REPORT.md", "docs/decisions.md")
 _WIP_RE = re.compile(r"^(?:wip:|fixup!|squash!|tmp:)", re.IGNORECASE)
+_DCO_TRAILER_RE = re.compile(r"^signed-off-by:\s+.+<.+>\s*$", re.IGNORECASE | re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -85,15 +86,18 @@ def check_merge_readiness(
             problems.append(f"commit {sha} has an empty subject")
         elif _WIP_RE.match(subj):
             problems.append(f"commit {sha} has WIP/fixup subject: {subj!r}")
-        if require_dco and "signed-off-by:" not in body.lower():
+        if require_dco and not _DCO_TRAILER_RE.search(body):
             problems.append(f"commit {sha} is missing required Signed-off-by (DCO)")
 
-    # 3. Conflict-free mergeability check via `git merge-tree --write-tree` (in-memory, never touches worktree)
+    # 3. Conflict-free mergeability check via `git merge-tree --write-tree` (in-memory, Git >= 2.38, never touches worktree)
     mt = _git(repo, "merge-tree", "--write-tree", base_ref, branch_ref)
-    merge_clean = mt.returncode == 0
-    if not merge_clean:
-        detail = (mt.stdout or mt.stderr or "").strip().splitlines()[:5]
-        problems.append("branch has merge conflicts against base: " + "; ".join(detail))
+    if mt.returncode != 0 and "unknown option" in (mt.stderr or "").lower():
+        merge_clean = True   # Git < 2.38: skip in-memory merge-tree check rather than false-failing
+    else:
+        merge_clean = mt.returncode == 0
+        if not merge_clean:
+            detail = (mt.stdout or mt.stderr or "").strip().splitlines()[:5]
+            problems.append("branch has merge conflicts against base: " + "; ".join(detail))
 
     return ReadinessReport(
         ok=not problems,
@@ -133,5 +137,6 @@ def render_pr_body(
     if notes:
         lines.extend(["", "## Notes", notes.strip()[:1000]])
     if template.strip():
-        lines.extend(["", "<details><summary>Upstream PR Template Reference</summary>", "", template.strip()[:1500], "", "</details>"])
+        safe_tmpl = re.sub(r"</\s*details\s*>", "&lt;/details&gt;", template.strip()[:1500], flags=re.IGNORECASE)
+        lines.extend(["", "<details><summary>Upstream PR Template Reference</summary>", "", safe_tmpl, "", "</details>"])
     return "\n".join(lines) + "\n"

@@ -260,13 +260,13 @@ def _call(ctx, state: dict, node: str, prompt: str, schema: dict, tools: list[st
     if rm_allowed(cfg, node) and any(a.startswith("Bash(") for a in allowed):   # a bare `Bash` (`deny_list_shell`) allows it already, with its own deny rules
         allowed = [*allowed, llm_mod.RM_ALLOW]
     rules = "" if bare else (ctx.prompts / "_rules.md").read_text()
-    if not bare and (configured_skills := skills_config.render_for(cfg, node, state.get("stack") or "")):
-        rules = rules.rstrip("\n") + "\n\n" + configured_skills
     body = (ctx.prompts / f"{prompt}.md").read_text()
     text = safefs.text(Template(rules + "\n\n" + body).safe_substitute(
         idea=state["idea"], toolchain=state.get("toolchain", ""),
         last_error=state["last_error"].get(node, "(none)"), **research_vars(state), bash_rule=experiments.bash_rule(state, node),
         **{"stack_guide": "", "stack_choice": "", "stack_kinds": "", "service_choice": "", **vars}))   # names and output can carry lone surrogates
+    if not bare and (configured_skills := skills_config.render_for(cfg, node, state.get("stack") or "")):
+        text = safefs.text(configured_skills.rstrip("\n") + "\n\n" + text)
     if appendix:
         text = safefs.text(text.rstrip("\n") + appendix)
 

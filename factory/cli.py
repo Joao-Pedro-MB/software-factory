@@ -1441,6 +1441,8 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("queue_dir", help="directory containing .md/.txt idea spec files")
     w.add_argument("--poll", type=float, default=10.0, help="seconds between directory scans (default 10)")
     w.add_argument("--once", action="store_true", help="process currently pending specs once and exit")
+    w.add_argument("--retry-failed", action="store_true", help="re-run specs previously recorded as failed")
+    w.add_argument("--rerun-changed", action="store_true", help="re-run specs whose file contents changed since last run")
     w.add_argument("--profile", default=None, help="config profile to load")
     w.add_argument("--budget", type=float, default=None, help="override total_budget_usd for each queued run")
     doc = sub.add_parser("doctor", help="verify AFK readiness (sandbox, harnesses, credentials, stacks, skills)")
@@ -1636,16 +1638,30 @@ def _main(argv: list[str] | None = None) -> int:
         cfg = load_config(a.profile)
         if a.budget:
             cfg["total_budget_usd"] = a.budget
+        hook_url = ((cfg.get("gates") or {}).get("notify_webhook") or "") if isinstance(cfg.get("gates"), dict) else ""
 
         def _run_spec(spec_path: Path) -> bool:
             idea = spec_path.read_text(encoding="utf-8").strip()
             slug = slugify(spec_path.stem or idea, 30)
             ws_dir = Path(cfg["builds_dir"]).expanduser() / slug
             ws_dir.mkdir(parents=True, exist_ok=True)
-            st = {"slug": slug, "idea": idea, "profile": a.profile, "cost_usd": 0.0, "budget_usd": cfg["total_budget_usd"]}
+            st_file = sandbox.run_dir(cfg, ws_dir.resolve()) / "state.json"
+            if st_file.is_file():
+                try:
+                    st = json.loads(st_file.read_text(encoding="utf-8"))
+                    if st.get("node") == FAILED:
+                        reopen(st)
+                except (OSError, ValueError):
+                    st = {"slug": slug, "idea": idea, "profile": a.profile, "cost_usd": 0.0, "budget_usd": cfg["total_budget_usd"]}
+            else:
+                st = {"slug": slug, "idea": idea, "profile": a.profile, "cost_usd": 0.0, "budget_usd": cfg["total_budget_usd"]}
             return run(ws_dir.resolve(), st, dict(cfg)) == 0
 
-        summary = watch.watch_queue(Path(a.queue_dir), _run_spec, poll_s=a.poll, once=a.once, gc_fn=lambda: start_gc(cfg))
+        summary = watch.watch_queue(
+            Path(a.queue_dir), _run_spec, poll_s=a.poll, once=a.once,
+            retry_failed=a.retry_failed, rerun_changed=a.rerun_changed,
+            gc_fn=lambda: start_gc(cfg), webhook_url=hook_url,
+        )
         print(f"watch: {len(summary.processed)} processed, {len(summary.succeeded)} succeeded, {len(summary.failed)} failed (gc runs: {summary.gc_runs})")
         return 0 if not summary.failed else 1
 

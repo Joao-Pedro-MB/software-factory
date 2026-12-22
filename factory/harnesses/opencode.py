@@ -5,7 +5,7 @@ import json
 
 from . import guards as guards_mod
 from . import schema as schema_mod
-from .base import Harness, SessionSpec, capability_profile, compute_cost, parse_retry_after
+from .base import Harness, SessionSpec, capability_profile, compute_cost, parse_retry_after, safe_float, safe_int
 
 _EFFORT_TO_VARIANT = {"low": "low", "medium": "medium", "high": "high", "max": "high"}
 
@@ -103,29 +103,30 @@ class OpenCodeHarness(Harness):
             part = ev.get("part") if isinstance(ev.get("part"), dict) else ev
             if ev_type in ("text", "message") and isinstance(part.get("text"), str):
                 texts.append(part["text"])
+                error_text = ""   # a subsequent assistant text means an earlier transient error recovered
             elif ev_type == "step_finish":
                 turns += 1
                 if isinstance(part.get("reason"), str):
                     finish_reason = part["reason"]
-                if isinstance(part.get("cost"), (int, float)) and not isinstance(part.get("cost"), bool):
-                    reported_cost += float(part["cost"])
+                reported_cost += safe_float(part.get("cost"))
                 tok = part.get("tokens")
                 if isinstance(tok, dict):
-                    tokens["tokens_in"] += int(tok.get("input") or 0)
-                    tokens["tokens_out"] += int(tok.get("output") or 0)
+                    tokens["tokens_in"] += safe_int(tok.get("input"))
+                    tokens["tokens_out"] += safe_int(tok.get("output"))
                     cache = tok.get("cache") if isinstance(tok.get("cache"), dict) else {}
-                    tokens["cache_read"] += int(cache.get("read") or 0)
-                    tokens["cache_write"] += int(cache.get("write") or 0)
+                    tokens["cache_read"] += safe_int(cache.get("read"))
+                    tokens["cache_write"] += safe_int(cache.get("write"))
                 if isinstance(part.get("model"), str) and part["model"] not in used_models:
                     used_models.append(part["model"])
             elif ev_type == "error":
                 err = ev.get("error")
                 if isinstance(err, dict):
-                    error_text = str(err.get("message") or err.get("name") or err)
-                    st = err.get("statusCode") or err.get("status")
+                    nested = err.get("data") if isinstance(err.get("data"), dict) else {}
+                    error_text = str(err.get("message") or nested.get("message") or err.get("name") or err)
+                    st = err.get("statusCode") or err.get("status") or nested.get("statusCode") or nested.get("status")
                     if isinstance(st, int) and not isinstance(st, bool):
                         error_status = st
-                    ra_ms = err.get("retryAfterMs")
+                    ra_ms = err.get("retryAfterMs") or nested.get("retryAfterMs")
                     if isinstance(ra_ms, (int, float)) and not isinstance(ra_ms, bool) and ra_ms > 0:
                         retry_after_ms = float(ra_ms)
                 elif isinstance(err, str):
@@ -134,7 +135,8 @@ class OpenCodeHarness(Harness):
         meta = {k: v for k, v in tokens.items() if v > 0}
         if turns:
             meta["turns"] = turns
-        idle_err = (returncode != 0 or bool(error_text)) and not turns and not texts and not meta
+        has_tokens = any(tokens[k] > 0 for k in tokens)
+        idle_err = (returncode != 0 or bool(error_text)) and not has_tokens and not texts
         charge = 0.0 if idle_err else compute_cost(reported_cost, meta, model, budget, cfg)[0]
         combined_err = f"{error_text}\n{stderr}".strip()
         retry_after = (retry_after_ms / 1000.0) if retry_after_ms is not None else parse_retry_after(combined_err)
@@ -152,7 +154,7 @@ class OpenCodeHarness(Harness):
             return llm.LLMResult(
                 ok=False, cost_usd=charge, error=why, ran=bool(turns or texts),
                 infra=infra, models=tuple(used_models[:llm.MAX_MODELS]), meta=meta,
-                idle=returncode in (0, 1) and not turns and not texts,
+                idle=not has_tokens and not texts and returncode >= 0,
                 fault=fault, retry_after_s=retry_after,
             )
 

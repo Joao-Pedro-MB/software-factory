@@ -22,6 +22,7 @@ MAX_ISSUE_CHARS = 8000
 MAX_REF_CHARS = 6000
 MAX_TOTAL_REQUEST_CHARS = 24_000
 _ISSUE_URL_RE = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/(\d+)(?:[/?#].*)?$")
+_GITLAB_ISSUE_URL_RE = re.compile(r"^https://([^/]+)/(.+?)/-/issues/(\d+)(?:[/?#].*)?$")
 
 
 @dataclass(frozen=True)
@@ -133,6 +134,79 @@ def open_github_pr(
     return pr.stdout.strip()
 
 
+def detect_forge(repo: Path) -> str:
+    """Return `"gitlab"` if `origin` points to a GitLab host, else `"github"`."""
+    r = subprocess.run(["git", "remote", "get-url", "origin"], cwd=repo, capture_output=True, text=True, check=False)
+    url = (r.stdout or "").lower()
+    return "gitlab" if "gitlab" in url else "github"
+
+
+def fetch_issue(issue_ref: str, repo: Path) -> IssueData:
+    """Fetch a GitHub or GitLab issue (`#123` or full URL) via `gh` or `glab`."""
+    ref = issue_ref.strip()
+    if m := _GITLAB_ISSUE_URL_RE.match(ref):
+        return _fetch_gitlab_issue(m.group(3), repo, repo_slug=m.group(2))
+    if _ISSUE_URL_RE.match(ref) or detect_forge(repo) == "github":
+        return fetch_github_issue(ref, repo)
+    num = ref.lstrip("#")
+    if not num.isdigit():
+        raise ValueError(f"unsupported issue reference {issue_ref!r}")
+    return _fetch_gitlab_issue(num, repo)
+
+
+def _fetch_gitlab_issue(num: str, repo: Path, repo_slug: str = "") -> IssueData:
+    cmd = ["glab", "issue", "view", num, "--output", "json"]
+    if repo_slug:
+        cmd += ["--repo", repo_slug]
+    r = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, timeout=30)
+    if r.returncode != 0:
+        raise RuntimeError(f"glab issue view failed: {(r.stderr or r.stdout).strip()[:300]}")
+    data = json.loads(r.stdout)
+    title = safefs.text(str(data.get("title") or "")).strip()[:200]
+    body = safefs.text(str(data.get("description") or data.get("body") or "")).strip()[:MAX_ISSUE_CHARS]
+    labels = tuple(safefs.text(str(lb)).strip() for lb in (data.get("labels") or []) if isinstance(lb, str))[:10]
+    return IssueData(ref=f"#{num}", title=title, body=body, labels=labels)
+
+
+def open_pr_or_mr(
+    repo: Path,
+    *,
+    branch: str,
+    base: str | None,
+    title: str,
+    body: str,
+    draft: bool = True,
+    remote: str = "origin",
+) -> str:
+    """Push `branch` and open a GitHub PR (`gh`) or GitLab MR (`glab`) based on the repository remote."""
+    if detect_forge(repo) == "gitlab":
+        push = subprocess.run(["git", "push", "-u", remote, branch], cwd=repo, capture_output=True, text=True, timeout=60)
+        if push.returncode != 0:
+            raise RuntimeError(f"git push failed: {(push.stderr or push.stdout).strip()[:300]}")
+        cmd = ["glab", "mr", "create", "--source-branch", branch, "--title", (f"Draft: {title}" if draft else title)[:120],
+               "--description", body, "--yes"]
+        if base:
+            cmd += ["--target-branch", base]
+        mr = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, timeout=60)
+        if mr.returncode != 0:
+            raise RuntimeError(f"glab mr create failed: {(mr.stderr or mr.stdout).strip()[:300]}")
+        return mr.stdout.strip()
+    return open_github_pr(repo, branch=branch, base=base, title=title, body=body, draft=draft, remote=remote)
+
+
+def _extract_test_evidence(ws: Path, state: dict) -> str:
+    """Extract concise verification evidence from the workspace report or gate state."""
+    report = ws / "docs" / "FACTORY-REPORT.md"
+    if report.is_file():
+        try:
+            text = safefs.text(report.read_text(encoding="utf-8", errors="replace"))
+            return text[:1800]
+        except OSError:
+            pass
+    count = state.get("committed_test_count")
+    return f"Orchestrator gate passed (committed_test_count={count})" if count else ""
+
+
 def run_solve(
     cfg: dict,
     repo: Path,
@@ -150,10 +224,10 @@ def run_solve(
     dry_run: bool = False,
     run_fn: Callable | None = None,
 ) -> dict:
-    """Orchestrate end-to-end ticket-to-PR execution. Returns a summary dict."""
+    """Orchestrate end-to-end ticket-to-PR/MR execution. Returns a summary dict."""
     repo = Path(repo).expanduser().resolve()
     profile = repo_conventions.inspect_repo(repo)
-    issue = fetch_github_issue(issue_ref, repo) if issue_ref else None
+    issue = fetch_issue(issue_ref, repo) if issue_ref else None
     refs = read_references(ref_files)
     full_request = compose_request(request=request, issue=issue, refs=refs, profile=profile)
     if not full_request:
@@ -169,29 +243,34 @@ def run_solve(
             "request_preview": full_request[:1200],
         }
 
+    if problem := change.sandbox_problem(cfg):
+        raise RuntimeError(problem)
     if run_fn is None:
         raise ValueError("run_fn is required when dry_run is False")
 
     ws, state = change.prepare(
-        cfg, full_request, str(repo), slug=slug, profile=profile_name, budget=budget,
+        cfg, full_request, str(repo), rev=base_branch, slug=slug, profile=profile_name, budget=budget,
         test_cmd=test_cmd, to_owner=True,
     )
     cfg["total_budget_usd"] = state["budget_usd"]
     rc = run_fn(ws.resolve(), state, cfg)
 
-    delivered = (state.get("change") or {}).get("delivered_branch") or f"factory/{state['slug']}"
-    base_sha = (state.get("change") or {}).get("target_commit") or "HEAD"
+    ch = state.get("change") or {}
+    raw_ref = (ch.get("delivered") or {}).get("ref") or ch.get("dest_ref") or f"refs/heads/factory/{state['slug']}"
+    delivered = raw_ref.removeprefix("refs/heads/")
+    base_sha = ch.get("target_rev") or "HEAD"
     readiness = pr_ready.check_merge_readiness(repo, base_sha, delivered, require_dco=profile.require_dco)
     title = (f"{issue.title}" if issue else request.strip().splitlines()[0] if request.strip() else state["slug"])[:120]
     body = pr_ready.render_pr_body(
-        summary=state.get("final_summary") or f"Autonomous solution for {title}.",
+        summary=f"Autonomous solution for {title}.",
         issue_ref=issue.ref if issue else "",
+        test_evidence=_extract_test_evidence(ws, state),
         files_changed=readiness.files_changed,
         template=profile.pr_template,
     )
     pr_url = ""
     if open_pr and rc == 0 and readiness.ok:
-        pr_url = open_github_pr(repo, branch=delivered, base=base_branch, title=title, body=body, draft=draft)
+        pr_url = open_pr_or_mr(repo, branch=delivered, base=base_branch, title=title, body=body, draft=draft)
 
     return {
         "exit_code": rc,

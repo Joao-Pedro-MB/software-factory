@@ -150,6 +150,11 @@ class Policy:
     stack_run: bool = False          # a command or a session of a build that has a stack: the operator's own variables that load code or change what a tool
                                      # runs (`stacks.env_dropped`) are not passed on, with or without a service, and a build without a service gets none of
                                      # the orchestrator's service variables either. Off: the environment is what it always was
+    ca_cert_file: Path | None = None   # optional host CA bundle PEM file bound read-only into networked sandboxes (`/run/factory-ca.pem`) for corporate TLS proxies
+
+
+CA_CERT_INSIDE = "/run/factory-ca.pem"
+_CA_ENV_VARS = ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "PIP_CERT", "NODE_EXTRA_CA_CERTS", "GIT_SSL_CAINFO")
 
 
 KEYCTL_NR = {"x86_64": 250, "aarch64": 219}   # the keyctl syscall number per machine type
@@ -275,6 +280,11 @@ def wrap(cmd: list[str], *, cwd: Path, policy: Policy, extra_writable: tuple[Pat
         argv += ["--ro-bind", str(src), dest]
     if policy.network and DNS_DIR.exists():
         argv += ["--ro-bind", str(DNS_DIR), str(DNS_DIR)]
+    if (policy.network or policy.egress) and policy.ca_cert_file is not None:
+        src = policy.ca_cert_file.resolve()
+        if not src.is_file():
+            raise ValueError("ca_cert_file does not exist or is not a regular file")
+        argv += ["--ro-bind", str(src), CA_CERT_INSIDE]
     for m in _existing(policy.mask):   # not where the home mount, /tmp or /run already hide it; everything bound later is layered over it
         if m.is_dir() and not any(_covers(h, m) for h in (real_home, Path("/tmp"), Path("/run"))):
             argv += ["--tmpfs", str(m)]
@@ -664,6 +674,9 @@ def env(policy: Policy, base: dict[str, str], *, keep: tuple[str, ...] = ()) -> 
         first = str(policy.toolbox_bin)
         out["PATH"] = ":".join([first, *(e for e in out.get("PATH", "").split(":") if e and e != first)])
     out.update(PYTHONNOUSERSITE="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null")
+    if (policy.network or policy.egress) and policy.ca_cert_file is not None:
+        for var in _CA_ENV_VARS:
+            out[var] = CA_CERT_INSIDE
     out.update((k, v) for k, v in policy.extra_env if not k.startswith("DOCKER_"))   # last: nothing in the caller's environment loosens it, and no stack's `env` brings Docker back
     return out
 
@@ -732,9 +745,27 @@ def policies(cfg: dict, ws: Path) -> tuple[Policy | None, Policy | None]:
         cache.append((home / rel, rel))
     mask = (state_dir,)   # every build's run directory, homes, exports and setup home (this build's and any other's): wherever state_dir is
     memory = memory_limit(sb)
-    return (Policy(home, tuple(readable), tuple(deny), tuple(writable), True, mask=mask, memory_max=memory, egress=hosts),
+    ca_cert = _ca_cert_path(sb.get("ca_cert_file"))
+    return (Policy(home, tuple(readable), tuple(deny), tuple(writable), True, mask=mask, memory_max=memory, egress=hosts, ca_cert_file=ca_cert),
             Policy(None, tuple(readable), tuple(deny), tuple(writable), bool(sb.get("command_network", False)),
-                   home_cache=tuple(cache), mask=mask, memory_max=memory))
+                   home_cache=tuple(cache), mask=mask, memory_max=memory, ca_cert_file=ca_cert))
+
+
+def _ca_cert_path(raw: object) -> Path | None:
+    """Resolve optional `[sandbox] ca_cert_file`: `"auto"` reads host `SSL_CERT_FILE` when it is an existing file;
+    a path string must point to an existing regular file."""
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str):
+        raise ValueError("ca_cert_file must be a file path or \"auto\"")
+    if raw == "auto":
+        env_ca = os.environ.get("SSL_CERT_FILE", "").strip()
+        p = Path(env_ca) if env_ca else None
+        return p.resolve() if p is not None and p.is_file() else None
+    p = Path(raw).expanduser()
+    if not p.is_file():
+        raise ValueError(f"ca_cert_file does not exist or is not a file: {raw!r}")
+    return p.resolve()
 
 
 def git_policy(command: Policy) -> Policy:

@@ -157,6 +157,66 @@ class SolveAndGateFixesTests(unittest.TestCase):
         for skipped in ('t.Skip("later")', 't.Skipf("x=%d", 1)', "t.SkipNow()", "@Disabled", "@Ignore"):
             self.assertIsNotNone(gate.SKIP_MARKERS.search(skipped), f"missed skip marker: {skipped}")
 
+    def test_pr_body_escapes_closing_details_and_dco_is_anchored(self):
+        body = pr_ready.render_pr_body(
+            summary="Fix", issue_ref="1", test_evidence="ok",
+            files_changed=("a.py",), template="hello </details> world",
+        )
+        self.assertIn("&lt;/details&gt;", body)
+        self.assertIsNone(pr_ready._DCO_TRAILER_RE.search("Note: Signed-off-by: Fake <f@e.com>"))
+        self.assertIsNotNone(pr_ready._DCO_TRAILER_RE.search("fix: x\n\nSigned-off-by: Dev <dev@example.com>"))
+
+    def test_repo_conventions_detects_go_work_monorepo_and_makefile(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d) / "mono"
+            repo.mkdir()
+            (repo / "go.work").write_text("go 1.23\n")
+            (repo / "services" / "api").mkdir(parents=True)
+            (repo / "services" / "api" / "pyproject.toml").write_text("[project]\nname='api'\n")
+            (repo / "Makefile").write_text("test:\n\tpytest -q\n")
+            conv = repo_conventions.inspect_repo(repo)
+            self.assertEqual(conv.language, "go")
+            self.assertIn("pytest -q", conv.test_cmds)
+            prompt = repo_conventions.format_for_prompt(conv)
+            self.assertIn("untrusted repo metadata", prompt)
+
+    def test_solve_detects_gitlab_forge_and_watch_isolates_system_exit(self):
+        from factory import watch
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d) / "gl"
+            repo.mkdir()
+            _init_repo(repo)
+            subprocess.run(["git", "remote", "add", "origin", "https://gitlab.com/org/proj.git"], cwd=repo, check=True)
+            self.assertEqual(solve.detect_forge(repo), "gitlab")
+            subprocess.run(["git", "remote", "set-url", "origin", "https://github.com/org/proj.git"], cwd=repo, check=True)
+            self.assertEqual(solve.detect_forge(repo), "github")
+
+            q = Path(d) / "queue"
+            q.mkdir()
+            (q / "01-bad.md").write_text("bad spec\n")
+            (q / "02-good.md").write_text("good spec\n")
+            ran: list[str] = []
+
+            def fake_runner(spec_path: Path) -> bool:
+                ran.append(spec_path.name)
+                if spec_path.name == "01-bad.md":
+                    raise SystemExit(2)
+                return True
+
+            with mock.patch("builtins.print"):
+                stats = watch.watch_queue(q, fake_runner, once=True)
+            self.assertEqual((len(stats.processed), len(stats.succeeded), len(stats.failed)), (2, 1, 1))
+            self.assertEqual(ran, ["01-bad.md", "02-good.md"])
+            m = watch._load_done(q)
+            self.assertEqual(m["01-bad.md"]["status"], "failed")
+            self.assertEqual(m["02-good.md"]["status"], "ok")
+            # Re-run with --retry-failed retries only 01-bad.md
+            ran.clear()
+            with mock.patch("builtins.print"):
+                stats2 = watch.watch_queue(q, lambda p: (ran.append(p.name) or True), once=True, retry_failed=True)
+            self.assertEqual(len(stats2.processed), 1)
+            self.assertEqual(ran, ["01-bad.md"])
+
 
 if __name__ == "__main__":
     unittest.main()

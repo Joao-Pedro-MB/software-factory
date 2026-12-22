@@ -476,7 +476,9 @@ def intake(ctx, state):
     nodes.put(ws, ws / "docs" / "IDEA.md", f"# Idea\n\n{state['idea']}\n")
     if _ignored(ws):
         try:
-            safefs.write(ws, ".gitignore", "\n# the factory's own paths (a change run)\n!/docs/\n!/issues/\n!/.factory/\n!/.factory/base/**/\n", append=True)
+            safefs.write(ws, ".gitignore",
+                         "\n# the factory's own paths (a change run)\n!/docs/\n!/docs/**\n!/issues/\n!/issues/**\n!/.factory/\n!/.factory/contract.json\n!/.factory/base/\n!/.factory/base/**\n",
+                         append=True)
         except (OSError, ValueError):
             raise MachineStopped("the project's ignore rules hide the paths the factory writes, and its .gitignore cannot be added to") from None
         if hidden := _ignored(ws):

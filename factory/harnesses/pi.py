@@ -5,7 +5,7 @@ import json
 
 from . import guards as guards_mod
 from . import schema as schema_mod
-from .base import Harness, SessionSpec, capability_profile, compute_cost, parse_retry_after
+from .base import Harness, SessionSpec, capability_profile, compute_cost, parse_retry_after, safe_float, safe_int
 
 _PROFILE_TOOLS = {
     "none": "",
@@ -104,21 +104,25 @@ class PiHarness(Harness):
                     content = msg.get("content")
                     if isinstance(content, str):
                         texts.append(content)
+                        if content.strip():
+                            error_text = ""
                     elif isinstance(content, list):
                         for block in content:
                             if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
                                 texts.append(block["text"])
+                                if block["text"].strip():
+                                    error_text = ""
                     usage = msg.get("usage")
                     if isinstance(usage, dict):
-                        tokens["tokens_in"] += int(usage.get("input") or usage.get("inputTokens") or 0)
-                        tokens["tokens_out"] += int(usage.get("output") or usage.get("outputTokens") or 0)
-                        tokens["cache_read"] += int(usage.get("cacheRead") or 0)
-                        tokens["cache_write"] += int(usage.get("cacheWrite") or 0)
+                        tokens["tokens_in"] += safe_int(usage.get("input") or usage.get("inputTokens"))
+                        tokens["tokens_out"] += safe_int(usage.get("output") or usage.get("outputTokens"))
+                        tokens["cache_read"] += safe_int(usage.get("cacheRead"))
+                        tokens["cache_write"] += safe_int(usage.get("cacheWrite"))
                         cost_obj = usage.get("cost")
-                        if isinstance(cost_obj, dict) and isinstance(cost_obj.get("total"), (int, float)):
-                            reported_cost += float(cost_obj["total"])
-                        elif isinstance(cost_obj, (int, float)) and not isinstance(cost_obj, bool):
-                            reported_cost += float(cost_obj)
+                        if isinstance(cost_obj, dict):
+                            reported_cost += safe_float(cost_obj.get("total"))
+                        else:
+                            reported_cost += safe_float(cost_obj)
                     if msg.get("stopReason") == "error" and isinstance(msg.get("errorMessage"), str):
                         error_text = msg["errorMessage"]
             elif ev_type == "error":
@@ -140,7 +144,7 @@ class PiHarness(Harness):
             return llm.LLMResult(
                 ok=False, cost_usd=charge, error=why, ran=bool(turns or texts),
                 infra=infra, models=tuple(used_models[:llm.MAX_MODELS]), meta=meta,
-                idle=returncode in (0, 1) and not turns and not texts,
+                idle=not has_tokens and not texts and returncode >= 0,
                 fault=fault, retry_after_s=retry_after,
             )
 

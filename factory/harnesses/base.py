@@ -51,7 +51,8 @@ ALL_PROVIDER_ENV_KEYS: tuple[str, ...] = tuple(dict.fromkeys(
 ))
 
 _RETRY_AFTER_RE = re.compile(
-    r"(?:retry[-_ ]?after|x-ratelimit-reset(?:-requests|-tokens)?)\s*[:=]\s*(\d+(?:\.\d+)?)\s*(ms|s|m)?",
+    r"(?:retry[-_ ]?after|x-ratelimit-reset(?:-requests|-tokens)?)\s*[:=]\s*(\d+(?:\.\d+)?)\s*(ms|s|m)?"
+    r"|(?:retry|try again)\s+in\s+(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds|m|min|minutes)?\b",
     re.IGNORECASE,
 )
 
@@ -92,21 +93,40 @@ def egress_hosts_for(model: str = "") -> tuple[str, ...]:
 
 
 def parse_retry_after(text: str) -> float | None:
-    """Extract a `Retry-After` or `x-ratelimit-reset-*` delay in seconds from error text/stderr, or None."""
+    """Extract a `Retry-After`, `x-ratelimit-reset-*`, or `retry in Ns` delay in seconds from error text/stderr, or None."""
     if not text:
         return None
     m = _RETRY_AFTER_RE.search(text)
     if not m:
         return None
-    val = float(m.group(1))
-    unit = (m.group(2) or "s").lower()
+    num_s = m.group(1) or m.group(3)
+    unit = (m.group(2) or m.group(4) or "s").lower()
+    val = float(num_s)
     if unit == "ms":
         val /= 1000.0
-    elif unit == "m":
+    elif unit in ("m", "min", "minutes"):
         val *= 60.0
     if not math.isfinite(val) or val < 0 or val > 7 * 86400:
         return None
     return val
+
+
+def safe_int(value: object) -> int:
+    """Bounded non-negative int from untrusted JSON token fields; 0 on invalid/bool/non-finite."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    if isinstance(value, float) and not math.isfinite(value):
+        return 0
+    n = int(value)
+    return n if 0 <= n <= 10 ** 12 else 0
+
+
+def safe_float(value: object) -> float:
+    """Finite non-negative float from untrusted JSON cost fields; 0.0 on invalid/bool/NaN/Inf."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0
+    f = float(value)
+    return f if math.isfinite(f) and f >= 0 else 0.0
 
 
 def compute_cost(reported: object, meta: dict, model: str, budget: float, cfg: dict | None = None) -> tuple[float, bool]:

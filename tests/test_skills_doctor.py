@@ -93,6 +93,34 @@ class DoctorAndInitTests(unittest.TestCase):
             self.assertEqual(cli._main(["skills", "list"]), 0)
             self.assertEqual(cli._main(["skills", "show", "python-afk"]), 0)
 
+    def test_nodes_render_does_not_expand_template_vars_in_skills(self):
+        from factory import llm, nodes
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d) / "ws"
+            ws.mkdir()
+            sdir = Path(d) / "skills"
+            sdir.mkdir()
+            (sdir / "literal.md").write_text("Keep literal $idea and $toolchain intact.\n")
+            cfg = cli.load_config()
+            cfg["skills"] = {"dirs": [str(sdir)], "default": ["literal"]}
+            captured: list[str] = []
+
+            def fake_llm(prompt, **kw):
+                captured.append(prompt)
+                return llm.LLMResult(ok=True, structured={"summary": "ok"}, cost_usd=0.0, ran=True)
+
+            ctx = mock.Mock(
+                cfg=cfg, ws=ws, _confine=ws, log_dir=ws / ".factory" / "logs",
+                prompts=Path(__file__).resolve().parent.parent / "prompts",
+                plugin=None, plugin_stack=None, llm=fake_llm, session_sandbox=None,
+                log=lambda *a: None, event=None,
+            )
+            state = {"idea": "REPLACED_IDEA", "toolchain": "REPLACED_TC", "stack": "python",
+                     "cost_usd": 0.0, "steps": 1, "last_error": {}, "research_done": False}
+            nodes._call(ctx, state, "implement", prompt="implement", schema={}, tools=["Read"], allowed=[])
+            self.assertEqual(len(captured), 1)
+            self.assertIn("Keep literal $idea and $toolchain intact.", captured[0])
+
 
 if __name__ == "__main__":
     unittest.main()

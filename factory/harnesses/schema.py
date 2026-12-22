@@ -5,7 +5,7 @@ import json
 import re
 from typing import Any
 
-_FENCE_RE = re.compile(r"```(?:json|JSON)?\s*\n(.*?)\n```", re.DOTALL)
+_FENCE_RE = re.compile(r"```(?:json|JSON)?[ \t]*\n?(.*?)\n?[ \t]*```", re.DOTALL)
 
 
 def validate_schema(value: Any, schema: dict | None, path: str = "$") -> str | None:
@@ -89,7 +89,9 @@ def extract_json(text: str) -> dict | None:
             break
         try:
             obj, end = decoder.raw_decode(stripped, idx)
-            if isinstance(obj, dict) and not stripped[end:].strip().startswith("}"):
+            tail = stripped[end:].lstrip()
+            prefix = stripped[:idx].rstrip()
+            if isinstance(obj, dict) and not tail.startswith(("}", "]", ",")) and not prefix.endswith('":'):
                 return obj
         except ValueError:
             pass
