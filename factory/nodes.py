@@ -4680,7 +4680,7 @@ def review(ctx, state):
             new_own[name] = named[:MAX_SHOWN_IDS * 5]
         if frozen and f.get("revises") and (granted := finding_revises(f, done_names, record, base_grant(state))):
             new_granted[name] = {"revises": granted, "tests": [line(t) for t in (f.get("tests") or []) if isinstance(t, str)][:MAX_FROZEN_CASES]}
-        evid, cited = evidence_revises(f, done_names, record) if frozen and not isinstance(f, VerdictFinding) and not f.get("revises") else ([], [])
+        evid, cited = evidence_revises(f, done_names, record, base=base_grant(state)) if frozen and not isinstance(f, VerdictFinding) and not f.get("revises") else ([], [])
         if evid:   # the finding names no tests of its own, its evidence cites the file of one that is frozen: the same grant, recorded as the evidence's
             new_granted[name] = {"revises": evid, "tests": cited, "by": "evidence"}
         put(ctx.ws, ctx.ws / "issues" / name,
@@ -5216,7 +5216,7 @@ def amend_attempt(ctx, state: dict, pending: list[tuple[str, dict]], names: list
         claim = state.get("conflicts", {}).get(old) if isinstance(state.get("conflicts"), dict) else None
         srevs, sfiles = ([], []) if old in changed_issues else evidence_revises(
             {"evidence": " ".join(one_block(x, MAX_CONFLICT_EVIDENCE) for x in (claim.get("explanation"), claim.get("evidence"))) if isinstance(claim, dict) else "",
-             "detail": f"{left.get(old, '')} {plan['summary']}"}, done_now, standing_record)
+             "detail": f"{left.get(old, '')} {plan['summary']}"}, done_now, standing_record, base=base_grant(state))
         put(ctx.ws, ctx.ws / "issues" / name,
             amended_issue_text(text, again, title, old, revs, [c for c in plan["changes"] if old in c["issues"]], rnd, named_ids) if old in changed_issues
             else standing_issue_text(text, again, title, old, left.get(old, ""), plan["summary"], rnd, srevs))

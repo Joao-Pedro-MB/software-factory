@@ -88,7 +88,7 @@ def _walk_to(root: Path, parts: list[bytes], *, create: bool = False) -> int:
     Unsafe. The caller closes the fd."""
     if create:
         os.makedirs(root, exist_ok=True)
-    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    fd = _open_root(root)
     try:
         for p in parts:
             try:

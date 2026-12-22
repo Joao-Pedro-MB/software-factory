@@ -351,6 +351,23 @@ class DigitalTwinWebhookAndWatchTests(unittest.TestCase):
         self.assertIsNotNone(services.gc_doubt({"pid": "123", "expires": "9999999999", "pidstart": ""}, alive=lambda p: "100"))
         self.assertIsNotNone(services.gc_doubt({"pid": "123", "expires": "9999999999", "pidstart": services.UNREADABLE}, alive=lambda p: "100"))
 
+        # frozen.evidence_revises preserves "base" when base=True
+        from factory import frozen, safefs
+        rec = {"tests/test_a.py::test_one": {"from": "base"}}
+        revs, files = frozen.evidence_revises({"evidence": "see tests/test_a.py:12", "detail": ""}, [], rec, base=True)
+        self.assertEqual(revs, ["base"])
+        self.assertEqual(files, ["tests/test_a.py"])
+        # safefs recovers when root dir was chmod 000
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "ws"
+            root.mkdir()
+            (root / "a.txt").write_text("hello")
+            root.chmod(0o000)
+            try:
+                self.assertEqual(safefs.read(root, "a.txt"), b"hello")
+            finally:
+                root.chmod(0o700)
+
 
 if __name__ == "__main__":
     unittest.main()

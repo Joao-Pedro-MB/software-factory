@@ -152,7 +152,7 @@ def finding_revises(f: dict, done_names: Iterable[str], record: dict[str, dict] 
 CITE_RE = re.compile(r"(?<![\w./-])((?:[\w.-]+/)*[\w.-]+\.\w{1,8}):[1-9]\d{0,5}\b")   # `path:line`
 
 
-def evidence_revises(f: dict, done_names: Iterable[str], frozen: dict[str, dict] | None) -> tuple[list[str], list[str]]:
+def evidence_revises(f: dict, done_names: Iterable[str], frozen: dict[str, dict] | None, *, base: bool = False) -> tuple[list[str], list[str]]:
     """The `revises` a finding's evidence earns by citing, as `path:line`, a file that declares frozen tests: (the done issues (or `scaffold`) that
     froze a test in a cited file, the cited files). The grant is per file (a line cannot be tied to one test), and goes through `review_revises`
     like any other: nobody but a done issue or the scaffold can be revised, and an unknown origin grants nothing."""
@@ -160,7 +160,7 @@ def evidence_revises(f: dict, done_names: Iterable[str], frozen: dict[str, dict]
         return [], []
     text = " ".join(f[k] for k in ("evidence", "detail") if isinstance(f.get(k), str))
     files = [x for x in dict.fromkeys(m.group(1) for m in CITE_RE.finditer(text[:20000])) if any(gate_mod.file_of(i) == x for i in frozen)][:MAX_REVISES]
-    revs = review_revises(sorted(named_origins(frozen, files)), done_names)
+    revs = review_revises(sorted(named_origins(frozen, files)), done_names, base=base)
     return (revs, files) if revs else ([], [])
 
 

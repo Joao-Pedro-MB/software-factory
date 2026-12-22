@@ -68,13 +68,14 @@ def _kill_group(proc: subprocess.Popen) -> None:
     except (ProcessLookupError, PermissionError):
         proc.kill()
     try:
-        proc.communicate(timeout=5)
-    except subprocess.TimeoutExpired:   # something outside the group still holds a pipe; do not wait for it
-        for f in (proc.stdout, proc.stderr, proc.stdin):
-            try:
-                f and f.close()
-            except OSError:
-                pass
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+    for f in (proc.stdin, proc.stdout, proc.stderr):
+        try:
+            f and f.close()
+        except OSError:
+            pass
 
 
 def clear_index_lock(ws: Path) -> None:
@@ -737,7 +738,9 @@ def tree_taking(ws: Path, base: str, entries: list[TreeChange], scratch: Path) -
     are not touched, and nothing is read from its working tree. The objects must exist (they come from a tree of this repository)."""
     scratch.mkdir(parents=True, exist_ok=True, mode=0o700)
     index = scratch / f".index-taking-{os.getpid()}"
+    index_lock = index.with_name(index.name + ".lock")
     safefs.remove_tree(index)
+    safefs.remove_tree(index_lock)
     extra, root = {"GIT_INDEX_FILE": str(index)}, (scratch,)
     try:
         git(ws, "read-tree", base, env=extra, writable=root)
@@ -747,6 +750,7 @@ def tree_taking(ws: Path, base: str, entries: list[TreeChange], scratch: Path) -
         return git(ws, "write-tree", env=extra, writable=root)
     finally:
         safefs.remove_tree(index)
+        safefs.remove_tree(index_lock)
 
 
 @orchestrated
@@ -928,7 +932,9 @@ def export_tree(ws: Path, tree: str, dest: Path) -> None:
     dest = Path(os.path.abspath(dest))
     dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     index = dest.parent / f".index-{dest.name}"
+    index_lock = index.with_name(index.name + ".lock")
     safefs.remove_tree(index)
+    safefs.remove_tree(index_lock)
     dest.mkdir()   # FileExistsError when it exists
     try:
         extra, root = {"GIT_INDEX_FILE": str(index)}, (dest.parent,)   # the only git calls that may write the export root
@@ -936,6 +942,7 @@ def export_tree(ws: Path, tree: str, dest: Path) -> None:
         git(ws, "checkout-index", "-a", f"--prefix={dest}/", env=extra, writable=root)
     finally:
         safefs.remove_tree(index)
+        safefs.remove_tree(index_lock)
     (dest / ".git").mkdir()
 
 
