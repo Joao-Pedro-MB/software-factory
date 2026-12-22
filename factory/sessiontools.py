@@ -17,7 +17,9 @@ CODE = WRITE + ["Bash", "WebSearch", "WebFetch"]
 # Bash the coding agents may run unattended. Anything else is denied (and logged).
 CODE_BASH = [
     "Bash(python3 *)", "Bash(python *)", "Bash(.venv/bin/*)", "Bash(pip *)", "Bash(uv *)", "Bash(pytest*)",
-    "Bash(node *)", "Bash(npm *)", "Bash(npx *)", "Bash(cargo *)", "Bash(go *)",
+    "Bash(ruff *)", "Bash(mypy *)",
+    "Bash(node *)", "Bash(npm *)", "Bash(npx *)", "Bash(cargo *)", "Bash(go *)", "Bash(golangci-lint *)",
+    "Bash(./gradlew *)", "Bash(gradle *)", "Bash(mvn *)", "Bash(java *)", "Bash(make *)",
     "Bash(printf *)", "Bash(echo *)", "Bash(ls*)", "Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(wc *)", "Bash(mkdir *)",
     "Bash(touch *)", "Bash(cp *)", "Bash(mv *)", "Bash(grep *)", "Bash(find *)", "Bash(chmod +x *)",
     "Bash(git status*)", "Bash(git diff*)", "Bash(git log*)", "Bash(git show*)",

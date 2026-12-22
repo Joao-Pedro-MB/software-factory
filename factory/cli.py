@@ -22,7 +22,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import Callable
 
-from . import __version__, arbitration, bench, benchreport, change, doctor, egress, experiments, export, gates, gitops, harnesses, holdout, inhibit, lessons, limits, loginwait, parallel_issues, proposals, retro, revision, safefs, sandbox, selfcheck, sessionproof, skills_config, stackcheck, stacks, stats, timings, toolbox, watch
+from . import __version__, arbitration, bench, benchreport, change, doctor, egress, experiments, export, gates, gitops, harnesses, holdout, inhibit, lessons, limits, loginwait, parallel_issues, proposals, retro, revision, safefs, sandbox, selfcheck, sessionproof, skills_config, solve, stackcheck, stacks, stats, timings, toolbox, watch
 from .graph import END, FAILED, STOPPED, NodeError, RunStopped, reopen
 from . import llm
 from . import escalation, revise, services, tickets
@@ -1458,6 +1458,19 @@ def build_parser() -> argparse.ArgumentParser:
     sk_show = sksub.add_parser("show", help="print a skill's resolved path and body")
     sk_show.add_argument("name", help="skill name")
     sksub.add_parser("check", help="validate [skills] configuration")
+    slv = sub.add_parser("solve", help="end-to-end AFK ticket-to-PR solver for any local git repository")
+    slv.add_argument("path", nargs="?", default=".", help="path to the target git repository (default: .)")
+    slv.add_argument("--issue", default="", help="GitHub issue number (#123) or full issue URL")
+    slv.add_argument("--request", default="", help="feature/bug description or @path/to/spec.md")
+    slv.add_argument("--ref", action="append", default=[], help="local reference file (repeatable)")
+    slv.add_argument("--slug", default=None, help="branch/run slug")
+    slv.add_argument("--profile", default=None, help="config profile to load")
+    slv.add_argument("--budget", type=float, default=None, help="override change_budget_usd")
+    slv.add_argument("--test-cmd", default=None, help="explicit test command override")
+    slv.add_argument("--open-pr", action="store_true", help="push clean branch and open GitHub PR when complete & merge-ready")
+    slv.add_argument("--ready", action="store_true", help="with --open-pr: open as ready-for-review instead of draft")
+    slv.add_argument("--base", default=None, help="target base branch for --open-pr")
+    slv.add_argument("--dry-run", action="store_true", help="inspect repo conventions, fetch issue/refs, and print plan without running agents")
     return ap
 
 
@@ -1559,6 +1572,27 @@ def _main(argv: list[str] | None = None) -> int:
             print(w, file=sys.stderr)
         print(stats.csv_text(rows) if a.csv else stats.table_text(rows), end="" if a.csv else "\n")
         return 0
+
+    if a.cmd == "solve":
+        cfg = load_config(a.profile)
+        req_text = Path(a.request[1:]).expanduser().read_text() if a.request.startswith("@") else a.request
+        res = solve.run_solve(
+            cfg, Path(a.path), request=req_text, issue_ref=a.issue, ref_files=a.ref,
+            slug=a.slug, profile_name=a.profile, budget=a.budget, test_cmd=a.test_cmd,
+            open_pr=a.open_pr, draft=not a.ready, base_branch=a.base, dry_run=a.dry_run, run_fn=run,
+        )
+        if res.get("dry_run"):
+            print(f"solve dry-run on {res['repo']} (request: {res['request_chars']} chars)")
+            print(res["request_preview"])
+            return 0
+        rd = res["readiness"]
+        print(f"solve: branch={res['branch']} merge_ready={rd.ok} files={len(rd.files_changed)} (+{rd.insertions}/-{rd.deletions})")
+        if not rd.ok:
+            for prob in rd.problems:
+                print(f"  readiness problem: {prob}")
+        if res["pr_url"]:
+            print(f"  PR opened: {res['pr_url']}")
+        return int(res["exit_code"])
 
     if a.cmd == "doctor":
         cfg = load_config(a.profile)

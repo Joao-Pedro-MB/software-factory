@@ -1,0 +1,137 @@
+"""Merge-ready PR/MR verification gate and template-aware PR description generator.
+
+Runs purely via read-only git plumbing (including `git merge-tree --write-tree` for conflict checks
+without touching the working tree or index)."""
+from __future__ import annotations
+
+import re
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable
+
+from . import treecheck
+
+_FACTORY_PREFIXES = (".factory/", "issues/", "docs/PRD.md", "docs/FACTORY-REPORT.md", "docs/decisions.md")
+_WIP_RE = re.compile(r"^(?:wip:|fixup!|squash!|tmp:)", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class ReadinessReport:
+    ok: bool
+    files_changed: tuple[str, ...] = ()
+    insertions: int = 0
+    deletions: int = 0
+    commits: int = 0
+    merge_clean: bool = True
+    problems: tuple[str, ...] = ()
+
+
+def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, check=False)
+
+
+def check_merge_readiness(
+    repo: Path,
+    base_ref: str,
+    branch_ref: str,
+    *,
+    require_dco: bool = False,
+    max_files: int = 100,
+    max_lines: int = 5000,
+) -> ReadinessReport:
+    """Verify that `branch_ref` relative to `base_ref` is clean, minimal, conflict-free, and ready for a PR/MR."""
+    repo = Path(repo)
+    problems: list[str] = []
+
+    # 1. Diff numstat & leaked-path check
+    stat = _git(repo, "diff", "--numstat", f"{base_ref}..{branch_ref}")
+    if stat.returncode != 0:
+        return ReadinessReport(ok=False, problems=(f"git diff failed: {stat.stderr.strip()}",))
+
+    files: list[str] = []
+    ins, dels = 0, 0
+    for row in stat.stdout.splitlines():
+        parts = row.split("\t")
+        if len(parts) < 3:
+            continue
+        a, d, path = parts[0], parts[1], parts[2]
+        files.append(path)
+        if a.isdigit():
+            ins += int(a)
+        if d.isdigit():
+            dels += int(d)
+        if path.startswith(_FACTORY_PREFIXES) or any(treecheck.protected_name(seg, False) for seg in path.split("/")):
+            problems.append(f"leaked factory/protected path in diff: {path}")
+
+    if not files:
+        problems.append("branch has zero changed files relative to base")
+    if len(files) > max_files:
+        problems.append(f"diff touches {len(files)} files (limit {max_files})")
+    if ins + dels > max_lines:
+        problems.append(f"diff changes {ins + dels} lines (limit {max_lines})")
+
+    # 2. Commit hygiene check
+    log = _git(repo, "log", "--no-merges", "--format=%H%x1f%s%x1f%b%x1e", f"{base_ref}..{branch_ref}")
+    records = [r.strip() for r in log.stdout.split("\x1e") if r.strip()] if log.returncode == 0 else []
+    if not records:
+        problems.append("no commits found between base and branch")
+    for rec in records:
+        parts = rec.split("\x1f")
+        sha = parts[0][:8] if parts else "?"
+        subj = parts[1].strip() if len(parts) > 1 else ""
+        body = parts[2] if len(parts) > 2 else ""
+        if not subj:
+            problems.append(f"commit {sha} has an empty subject")
+        elif _WIP_RE.match(subj):
+            problems.append(f"commit {sha} has WIP/fixup subject: {subj!r}")
+        if require_dco and "signed-off-by:" not in body.lower():
+            problems.append(f"commit {sha} is missing required Signed-off-by (DCO)")
+
+    # 3. Conflict-free mergeability check via `git merge-tree --write-tree` (in-memory, never touches worktree)
+    mt = _git(repo, "merge-tree", "--write-tree", base_ref, branch_ref)
+    merge_clean = mt.returncode == 0
+    if not merge_clean:
+        detail = (mt.stdout or mt.stderr or "").strip().splitlines()[:5]
+        problems.append("branch has merge conflicts against base: " + "; ".join(detail))
+
+    return ReadinessReport(
+        ok=not problems,
+        files_changed=tuple(files),
+        insertions=ins,
+        deletions=dels,
+        commits=len(records),
+        merge_clean=merge_clean,
+        problems=tuple(problems),
+    )
+
+
+def render_pr_body(
+    *,
+    summary: str,
+    issue_ref: str = "",
+    test_evidence: str = "",
+    files_changed: Iterable[str] = (),
+    template: str = "",
+    notes: str = "",
+) -> str:
+    """Render a clean, reviewer-ready PR/MR description (with linked issue, test evidence, and diff summary)."""
+    lines: list[str] = ["## Summary", summary.strip() or "(autonomous change)"]
+    if issue_ref:
+        ref = issue_ref.strip()
+        if ref.isdigit():
+            ref = f"#{ref}"
+        lines.extend(["", f"Closes {ref}"])
+    if test_evidence:
+        lines.extend(["", "## Verification", "```", test_evidence.strip()[:2500], "```"])
+    files = list(files_changed)
+    if files:
+        shown = files[:25]
+        lines.extend(["", f"## Changed Files ({len(files)})", *(f"- `{f}`" for f in shown)])
+        if len(files) > len(shown):
+            lines.append(f"- ... and {len(files) - len(shown)} more")
+    if notes:
+        lines.extend(["", "## Notes", notes.strip()[:1000]])
+    if template.strip():
+        lines.extend(["", "<details><summary>Upstream PR Template Reference</summary>", "", template.strip()[:1500], "", "</details>"])
+    return "\n".join(lines) + "\n"

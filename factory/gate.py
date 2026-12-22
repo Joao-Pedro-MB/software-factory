@@ -50,6 +50,8 @@ COUNT_PATTERNS = [
     r"Tests\s+(\d+) passed",              # vitest
     r"Tests:.*?(\d+) passed",             # jest
     r"test result: ok\. (\d+) passed",    # cargo
+    r"Tests run: (\d+), Failures: 0, Errors: 0",   # Maven Surefire / JUnit
+    r"(\d+) tests? completed, 0 failed",  # Gradle JUnit summary
     r"(?:^#|ℹ) pass (\d+)",               # node --test (tap / spec reporter)
     r"^Ran (\d+) tests?",                 # python unittest
     # pytest and friends: a summary line ("2 passed in 0.01s", "=== 1 failed, 3 passed ==="). Anchored to the start of
@@ -59,7 +61,8 @@ COUNT_PATTERNS = [
 
 SKIP_MARKERS = re.compile(
     r"@pytest\.mark\.(skip|xfail)|@unittest\.(skip|expectedFailure)|unittest\.skip"
-    r"|\b(it|test|describe)\.(skip|todo)\(|\bx(it|describe|test)\(|\{\s*skip\s*:\s*true|\bt\.skip\("
+    r"|\b(it|test|describe)\.(skip|todo)\(|\bx(it|describe|test)\(|\{\s*skip\s*:\s*true"
+    r"|\bt\.(?:skip|Skip|Skipf|SkipNow)\(|@(?:Disabled|Ignore)\b"
 )
 
 
