@@ -305,6 +305,52 @@ class DigitalTwinWebhookAndWatchTests(unittest.TestCase):
             r = subprocess.run(["sh", "-n", str(script)], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_report_handles_damaged_non_list_fields_and_graph_checkpoints_failed_on_interrupt(self):
+        from factory import graph, report
+        # Damaged non-list fields must not raise TypeError
+        self.assertEqual(report.run_metrics_lines({"sessions": None}), [])
+        lines = report.run_metrics_lines({
+            "sessions": [{"node": "implement", "models": 123, "ok": True, "cost_usd": 0.1}],
+            "escalated_reasks": [{"ids": None, "model": "opus", "count": 1, "kind": "refused"}],
+        })
+        self.assertTrue(any("implement" in ln for ln in lines))
+
+        # Graph.run must checkpoint FAILED even if _verdict is interrupted
+        checkpoints: list[str] = []
+
+        def boom(ctx, state):
+            raise graph.NodeError("broken")
+
+        g = graph.Graph(nodes={"start": boom}, start="start")
+        ctx = unittest.mock.Mock(
+            cfg={"max_node_retries": 0, "max_steps": 5},
+            checkpoint=lambda s: checkpoints.append(s["node"]),
+            log=lambda *a: None,
+            event=None,
+        )
+        state = {"node": "start", "steps": 0, "retries": {}, "infra_retries": {}, "last_error": {}, "history": []}
+        with unittest.mock.patch.object(g, "_verdict", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                g.run(ctx, state)
+        self.assertIn(graph.FAILED, checkpoints)
+
+    def test_preflight_skips_claude_login_for_non_claude_and_escalation_ignores_zero_cost(self):
+        from factory import escalation, sandbox, services, sessionrecords
+        # Non-Claude harness must NOT trigger Claude login preflight
+        pol = sandbox.Policy(home=None, home_readable=(), deny_read=(), writable=(), network=True)
+        ctx = unittest.mock.Mock(session_sandbox=pol, cfg={"harness": "opencode", "timeouts_s": {"default": 60}})
+        with unittest.mock.patch.object(sandbox, "require_login") as req:
+            sessionrecords.preflight(ctx, "implement")
+        req.assert_not_called()
+
+        # $0.0 failed outage sessions must not poison dearest_session
+        st = {"sessions": [{"node": "implement", "cost_usd": 0.0, "ok": False}]}
+        self.assertIsNone(escalation.dearest_session(st, "implement"))
+
+        # services.gc_doubt refuses containers with empty or UNREADABLE pidstart
+        self.assertIsNotNone(services.gc_doubt({"pid": "123", "expires": "9999999999", "pidstart": ""}, alive=lambda p: "100"))
+        self.assertIsNotNone(services.gc_doubt({"pid": "123", "expires": "9999999999", "pidstart": services.UNREADABLE}, alive=lambda p: "100"))
+
 
 if __name__ == "__main__":
     unittest.main()

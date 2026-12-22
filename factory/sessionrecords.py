@@ -55,8 +55,12 @@ def preflight(ctx, node: str, *then: str) -> None:
     `then`: the kinds of the sessions the node runs after the first without a checkpoint between them (a lapse in the middle would run
     the node, and what it paid for, again): the login must outlast the sum of all their timeouts, and the margin once."""
     if (policy := ctx.session_sandbox) is not None:
+        from . import harnesses
+        claude_nodes = [kind for kind in (node, *then) if harnesses.for_node(ctx.cfg, kind).needs_claude_login]
+        if not claude_nodes:
+            return
         timeouts = ctx.cfg["timeouts_s"]
-        need = sum(timeouts.get(kind, timeouts["default"]) for kind in (node, *then)) + sandbox_mod.LOGIN_MARGIN_S
+        need = sum(timeouts.get(kind, timeouts["default"]) for kind in claude_nodes) + sandbox_mod.LOGIN_MARGIN_S
         sandbox_mod.require_login(llm_mod.session_env(policy), valid_for=need)
 
 

@@ -208,10 +208,13 @@ class Graph:
                 self._shadow(ctx, state, node, nxt)
             state.pop("gate_passed", None)   # set by the review an operator's edit asked for: good for this one crossing
             ctx.checkpoint(state)
-        if state["node"] in TERMINAL:
-            self._verdict(ctx, state)
-        timings.tick(ctx, state)
-        ctx.checkpoint(state)
+        try:
+            if state["node"] in TERMINAL:
+                ctx.checkpoint(state)   # persist terminal state (e.g. FAILED) before notify/retro can be interrupted
+                self._verdict(ctx, state)
+        finally:
+            timings.tick(ctx, state)
+            ctx.checkpoint(state)
         return state
 
     @staticmethod

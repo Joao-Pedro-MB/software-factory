@@ -257,7 +257,7 @@ def escalation_lines(state: dict) -> list[str]:
     asks = [r for r in (state.get("escalated_reasks") if isinstance(state.get("escalated_reasks"), list) else []) if isinstance(r, dict)]
     if asks:
         n = sum(r["count"] for r in asks if isinstance(r.get("count"), int) and not isinstance(r.get("count"), bool))
-        shown = "; ".join(f"{', '.join(line(i) for i in r.get('ids', []) if isinstance(i, str)) or 'no ids'} (on {line(r.get('model'))}, asked after a refusal "
+        shown = "; ".join(f"{', '.join(line(i) for i in (r.get('ids') if isinstance(r.get('ids'), list) else []) if isinstance(i, str)) or 'no ids'} (on {line(r.get('model'))}, asked after a refusal "
                           f"{'before a run' if r.get('kind') == 'refused' else 'after a run'})" for r in asks[:MAX_SHOWN_IDS])
         out += ["", f"Escalated arbiter second asks: {len(asks)} ask{'s' if len(asks) != 1 else ''} about {n} refused correction{'s' if n != 1 else ''}, run on the next model up: {shown}"
                 + (f"; {len(asks) - MAX_SHOWN_IDS} more asks" if len(asks) > MAX_SHOWN_IDS else "")]
@@ -267,7 +267,8 @@ def escalation_lines(state: dict) -> list[str]:
 def run_metrics_lines(state: dict) -> list[str]:
     """The report's Run metrics section from the session records and the time split; nothing when there are none
     (a state from before they were kept). Names and numbers come from the state, bounded where they were recorded."""
-    sessions = [r for r in state.get("sessions", []) if isinstance(r, dict)]
+    raw_sessions = state.get("sessions")
+    sessions = [r for r in (raw_sessions if isinstance(raw_sessions, list) else []) if isinstance(r, dict)]
     if not sessions:
         return []
 
@@ -288,7 +289,7 @@ def run_metrics_lines(state: dict) -> list[str]:
                    f"{int(sum(num(r, 'turns') for r in recs))} turns · {sum(num(r, 'seconds') for r in recs):.0f}s · "
                    f"tokens in {tokens['tokens_in']}, out {tokens['tokens_out']}, "
                    f"cache read {tokens['cache_read']}, cache write {tokens['cache_write']}")
-    models = sorted({line(m) for r in sessions for m in (r.get("models") or []) if isinstance(m, str)})
+    models = sorted({line(m) for r in sessions for m in (r.get("models") if isinstance(r.get("models"), list) else []) if isinstance(m, str)})
     if models:
         out += ["", f"Models used: {', '.join(models)}"]
     out += escalation_lines(state) + egress_mod.report_lines(state)

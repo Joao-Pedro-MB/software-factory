@@ -93,7 +93,10 @@ def leftover_files(ctx, state: dict, issue_text: str, tree: str, stack: "stacks.
                               stack.neutral_paths if stack and stack.neutral_paths else None,
                               known=[p for v in (state.get("leftovers") or {}).values() if isinstance(v, list) for p in v if isinstance(p, str)],
                               root_source=bool(stack and stack.mutation))   # a stack with a mutation check says where its source lives, and the root is none of it
-    except (RuntimeError, OSError, re.error, NodeError):
+    except (RuntimeError, OSError, re.error, NodeError) as e:
+        from .sandbox import EnvironmentFailed
+        if isinstance(e, EnvironmentFailed):
+            raise
         return []
 
 
@@ -102,7 +105,8 @@ def leftover_session_fits(ctx, state: dict, others: int) -> bool:
     issues still open, and budget left for it and for them at twice the average cost of an implement session so far. Not then: the files are listed, nothing is asked."""
     runs = state.get("implement_runs", 0)
     session = float(state.get("cost_by_node", {}).get("implement", 0) or 0) / max(runs, 1)
-    return runs + 1 + others <= ctx.cfg["max_implement_runs"] and ctx.cfg["total_budget_usd"] - state.get("cost_usd", 0.0) >= (2 * (others + 1) + 4) * session   # and four sessions of what follows (review, ship)
+    need = max((2 * (others + 1) + 4) * session, (2 if others == 0 else 3) * 0.10)
+    return runs + 1 + others <= ctx.cfg["max_implement_runs"] and ctx.cfg["total_budget_usd"] - state.get("cost_usd", 0.0) >= need   # and four sessions of what follows (review, ship)
 
 
 def leftover_list(ctx, state: dict) -> list[str]:
@@ -112,5 +116,8 @@ def leftover_list(ctx, state: dict) -> list[str]:
         return []
     try:
         return leftovers.still(ctx.ws, gitops.head(ctx.ws), [p for v in rows.values() if isinstance(v, list) for p in v if isinstance(p, str)])
-    except (RuntimeError, OSError, NodeError):
+    except (RuntimeError, OSError, NodeError) as e:
+        from .sandbox import EnvironmentFailed
+        if isinstance(e, EnvironmentFailed):
+            raise
         return []

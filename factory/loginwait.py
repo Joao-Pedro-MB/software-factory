@@ -116,22 +116,22 @@ def renewing(cfg: dict, *, wait_s: float | None = None, log: Callable[[str], Non
     except OSError:
         fd = None
     got = True
-    if fd is not None:
-        end = time.monotonic() + wait_s
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError as e:
-                if e.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):   # not held: there are no locks here, and a renewal must not wait for ever for one
-                    (log or (lambda m: print(m, file=sys.stderr)))(
-                        f"  note: the filesystem of {path} does not support file locks ({e.strerror or e}): renewing the login without one")
-                    break
-                if time.monotonic() >= end:
-                    got = False
-                    break
-                time.sleep(LOCK_POLL_S)
     try:
+        if fd is not None:
+            end = time.monotonic() + wait_s
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as e:
+                    if e.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):   # not held: there are no locks here, and a renewal must not wait for ever for one
+                        (log or (lambda m: print(m, file=sys.stderr)))(
+                            f"  note: the filesystem of {path} does not support file locks ({e.strerror or e}): renewing the login without one")
+                        break
+                    if time.monotonic() >= end:
+                        got = False
+                        break
+                    time.sleep(LOCK_POLL_S)
         yield got
     finally:
         if fd is not None:

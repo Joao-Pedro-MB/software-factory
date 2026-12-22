@@ -42,18 +42,26 @@ def run_tool(directory: Path, *, stack: stacks.Stack, sources: Mapping[str, str]
     files = changed_files(sources, added)
     if tool is None or not files:
         return None
-    started = time.monotonic()
-    cap = min(timeout, tool.timeout_s)
-    code, out = gate.run_cmd(command(tool, files), directory, cap, sandbox, label="mutation tool run", path_first=path_first, env=env,
-                             **gate._hook(before))
-    if sandbox is None:   # in place: whatever the tool wrote to the sources is undone, as after the built-in changes
-        for path, text in sources.items():
-            (directory / path).write_text(text, encoding="utf-8", newline="")
-    counts = list(re.finditer(tool.pattern, out, re.MULTILINE))
     def give_up(why: str) -> None:
         if fallback is not None:
             fallback(f"the stack's mutation tool `{tool.cmd.split()[0][:60]}` gave no usable result ({why}); the built-in mutator was used")
         return None
+
+    started = time.monotonic()
+    cap = min(timeout, tool.timeout_s)
+    cmd_str = command(tool, files)
+    try:
+        code, out = gate.run_cmd(cmd_str, directory, cap, sandbox, label="mutation tool run", path_first=path_first, env=env,
+                                 **gate._hook(before))
+    except OSError as e:
+        return give_up(f"OS error launching tool: {e.strerror or type(e).__name__}")
+    finally:
+        if sandbox is None:   # in place: whatever the tool wrote to the sources is undone, as after the built-in changes
+            for path, text in sources.items():
+                dst = directory / path
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_text(text, encoding="utf-8", newline="")
+    counts = list(re.finditer(tool.pattern, out, re.MULTILINE))
     if len(counts) != 1:   # no line, or two (whatever a test printed could be the second): not a count to rest a verdict on
         return give_up(f"exit {code}, {'no count line' if not counts else 'more than one count line'}")
     if not gate.read_ok(out, tool.pattern, counts):   # a cut output that may have had more count lines: not a count to rest a verdict on either

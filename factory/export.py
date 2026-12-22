@@ -169,7 +169,10 @@ def verify_setup(dest: Path, entries: Iterable[treecheck.Entry], outputs: Sequen
         st = os.lstat(os.path.join(base, path))
         entry = listing.get(path)
         if entry is None and path not in children:
-            problems.append(f"setup created {_shown(path)} outside the stack's setup outputs")   # a new directory is named once
+            if stat.S_ISDIR(st.st_mode) and any(o.startswith(path + b"/") for o in outs):
+                walk(path)
+            else:
+                problems.append(f"setup created {_shown(path)} outside the stack's setup outputs")   # a new directory is named once
         elif path in children:   # a directory of the tree
             if stat.S_ISDIR(st.st_mode):
                 walk(path)
@@ -201,15 +204,20 @@ def built(ctx: "Ctx", exp: Path, prepare: str, before=None) -> Built:
     sandbox_on = ctx.command_sandbox is not None
     dest = exp.parent / (exp.name + "-r") if sandbox_on else exp
     policy = ctx.command_sandbox
-    if policy is not None:   # not `view`: what the preparation writes has to stay in the copy
-        policy = dataclasses.replace(policy, git_dir=ctx.ws / ".git", deny_read=(*policy.deny_read, ctx.ws))
-        dispose(dest)
-        copy = subprocess.run(["cp", "-a", "--reflink=auto", "--", str(exp), str(dest)], capture_output=True, text=True, timeout=600)
-        if copy.returncode != 0:
+    try:
+        if policy is not None:   # not `view`: what the preparation writes has to stay in the copy
+            policy = dataclasses.replace(policy, git_dir=ctx.ws / ".git", deny_read=(*policy.deny_read, ctx.ws))
             dispose(dest)
-            return Built(exp, f"the set-up export could not be copied: {copy.stderr.strip()[-300:]}")
-    code, out = gate.run_cmd(prepare, dest, ctx.cfg["test_timeout_s"], policy, label="run preparation", path_first=ctx.host_path_first,
-                             env=ctx.host_env, **({} if before is None else {"before": before}))
+            copy = subprocess.run(["cp", "-a", "--reflink=auto", "--", str(exp), str(dest)], capture_output=True, text=True, timeout=600)
+            if copy.returncode != 0:
+                dispose(dest)
+                return Built(exp, f"the set-up export could not be copied: {copy.stderr.strip()[-300:]}")
+        code, out = gate.run_cmd(prepare, dest, ctx.cfg["test_timeout_s"], policy, label="run preparation", path_first=ctx.host_path_first,
+                                 env=ctx.host_env, **({} if before is None else {"before": before}))
+    except BaseException:
+        if sandbox_on:
+            dispose(dest)
+        raise
     if code != 0:
         if sandbox_on:
             dispose(dest)

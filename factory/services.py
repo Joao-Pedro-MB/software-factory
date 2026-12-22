@@ -611,6 +611,8 @@ class Running:
     def _replace(self) -> None:
         """A new container in place of this one: the same object and the same socket directory (the sandboxes of the context were built with its
         bind), and the labels the first had, `expires` too. A failure here is the factory's."""
+        with contextlib.suppress(OSError):
+            os.utime(self.host_dir, None)   # refresh mtime so a concurrent services.gc() does not delete host_dir mid-replacement
         docker(["rm", "-f", "-v", self.name], timeout=30)
         self.name = container_name(self.labels.get("run", "x"), self.purpose)
         self.broken = False
@@ -795,6 +797,8 @@ def gc_doubt(row: dict, alive=None, pidns=None) -> str | None:
     here = current_pidns() if pidns is None else pidns
     if row.get("pidns") and here and row["pidns"] != here:
         return f"its owner (pid {pid}) runs in another PID namespace ({row['pidns']}, this process is in {here})"
+    if not row.get("pidstart") or row["pidstart"] == UNREADABLE:
+        return f"its owner (pid {pid}) start time was not recorded"
     if alive(pid) == UNREADABLE:
         return f"/proc/{pid} cannot be read here"
     return None

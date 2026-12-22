@@ -169,10 +169,11 @@ def support_default(cfg: dict) -> str | None:
     named is chosen. Only models of the lineages the separated roles already name are candidates, so the choice does not change what `auto` sees. None for an all-Claude
     configuration (the old default stands), and when no model qualifies (the checks of `load_config` then say why)."""
     models = cfg.get("models") if isinstance(cfg.get("models"), dict) else {}
-    if not any((p := models_mod.provider(v)) is not None and p != "anthropic" for v in models.values() if isinstance(v, str)):
+    lineages = separation_families(cfg)
+    if not any((p := models_mod.provider(v)) is not None and p != "anthropic" for v in models.values() if isinstance(v, str)) \
+            and not any(f != "claude" for f in lineages):
         return None
     rule = cfg.get("judge_separation_rule") or separation_rule(cfg)
-    lineages = separation_families(cfg)
     esc = cfg.get("escalation") if isinstance(cfg.get("escalation"), dict) else {}
     table = cfg.get("fallback_models") if isinstance(cfg.get("fallback_models"), dict) else {}
     seen = [m for m in dict.fromkeys([*models.values(), *(n for v in esc.values() for n in _names(v)), *(n for v in table.values() for n in _names(v))])
@@ -211,7 +212,7 @@ def priced_at(state_model: object, cost: float, model: str | None, cfg: dict | N
 
 def session_costs(state: dict, node: str, model: str | None = None, cfg: dict | None = None) -> list[float]:
     """The costs of the sessions of `node` in this run (the session records), each priced at `model` when given. Every number is data from a file."""
-    ok = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and 0 <= v < float("inf")
+    ok = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and 0 < v < float("inf")
     records = state.get("sessions")
     return [priced_at(r.get("model"), r["cost_usd"], model, cfg) for r in records if isinstance(r, dict) and r.get("node") == node and ok(r.get("cost_usd"))] \
         if isinstance(records, list) else []
@@ -222,7 +223,7 @@ def dearest_session(state: dict, node: str, model: str | None = None, cfg: dict 
     an escalated attempt on a dearer model does not make a cheap one dear, a cheap one does not make a dear one cheap): from the session records; a
     state without any (from before them, or whose list was cut) has what the node cost altogether, which is at least as much; None when the run has not
     paid for this node."""
-    ok = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and 0 <= v < float("inf")
+    ok = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and 0 < v < float("inf")
     if costs := session_costs(state, node, model, cfg):
         return max(costs)
     by_node = state.get("cost_by_node")
