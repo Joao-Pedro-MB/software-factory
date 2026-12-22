@@ -22,7 +22,7 @@ import ipaddress
 import json
 import os
 import re
-import select
+import selectors
 import shutil
 import signal
 import socket
@@ -142,7 +142,10 @@ class Allow:
     def match(self, host: str, port: int) -> str:
         """"exact" or "wildcard" for a name the list allows at that port, else "". The NAME asked for is compared: an IP literal only ever matches an entry
         that is that literal."""
-        host = host.lower().strip("[]") if _ip(host) else host.lower().rstrip(".")
+        if (ip := _ip(host)) is not None:
+            host = str(ip)
+        else:
+            host = host.lower().rstrip(".")
         if (host, port) in self.exact:
             return "exact"
         if _ip(host) is None and any(p == port and host.endswith(s) and len(host) > len(s) for s, p in self.suffix):
@@ -318,11 +321,14 @@ class Proxy:
         if up is None:
             await self._answer(w, "502 Bad Gateway", "could not connect")
             return
-        self.tunnels += 1
-        self._write_log()
-        w.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
-        await w.drain()
-        await tunnel(r, w, *up)
+        try:
+            self.tunnels += 1
+            self._write_log()
+            w.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            await w.drain()
+            await tunnel(r, w, *up)
+        finally:
+            _close(up[1])
 
     # -- the server
     async def serve(self, ready: Callable | None = None) -> None:
@@ -490,8 +496,11 @@ class Session:
         try:
             proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
                                     env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")})
-            ok = bool(select.select([proc.stdout], [], [], START_TIMEOUT_S)[0]) and proc.stdout.readline().strip() == READY.encode()
-        except OSError:
+            with selectors.DefaultSelector() as sel:
+                sel.register(proc.stdout, selectors.EVENT_READ)
+                ready = bool(sel.select(START_TIMEOUT_S))
+            ok = ready and proc.stdout.readline().strip() == READY.encode()
+        except (OSError, ValueError):
             ok = False
         if not ok:
             s = cls(proc, sockdir, logdir) if proc else None

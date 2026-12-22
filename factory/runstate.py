@@ -43,13 +43,14 @@ class RunState(TypedDict, total=False):
 
 
 @contextlib.contextmanager
-def scoped_gitops(policy=None, *, required: bool = False, identity: tuple[str, str] | None = None):
-    """Temporarily configure `gitops` module-level state and restore it on exit (safe for concurrent/bench trials)."""
+def scoped_gitops(policy=None, *, required: bool = False, identity: tuple[str, str] | None = None, note=None):
+    """Temporarily configure `gitops` module-level state and restore it on exit."""
     prev_policy = gitops._policy
     prev_required = gitops._required
     prev_identity = gitops._identity
+    prev_note = sandbox._note
     try:
-        gitops.configure(policy, required=required)
+        gitops.configure(policy, required=required, note=prev_note if note is None else note)
         if identity is not None:
             gitops._identity = identity
         yield
@@ -57,6 +58,7 @@ def scoped_gitops(policy=None, *, required: bool = False, identity: tuple[str, s
         gitops._policy = prev_policy
         gitops._required = prev_required
         gitops._identity = prev_identity
+        sandbox.set_wrapper_note(prev_note)
 
 
 @contextlib.contextmanager

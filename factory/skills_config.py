@@ -84,7 +84,7 @@ def resolve_skill(name: str, cfg: dict | None, root: Path = ROOT) -> SkillInfo |
                 try:
                     raw = candidate.read_text(encoding="utf-8")
                 except (OSError, UnicodeDecodeError):
-                    return None
+                    continue
                 body = harness_skills.strip_frontmatter(raw)
                 return SkillInfo(
                     name=name,
@@ -128,13 +128,13 @@ def discover_all(cfg: dict | None, root: Path = ROOT) -> list[SkillInfo]:
     return [seen[k] for k in sorted(seen)]
 
 
-def selected_names(cfg: dict | None, node: str, stack: str = "") -> list[str]:
-    """Ordered, deduplicated skill names active for `(node, stack)` from `[skills]`."""
+def selected_names(cfg: dict | None, node: str, stack: str = "", prompt: str = "") -> list[str]:
+    """Ordered, deduplicated skill names active for `(node, stack, prompt)` from `[skills]`."""
     table = (cfg or {}).get("skills")
     if not isinstance(table, dict):
         return []
     names: list[str] = []
-    for key in ("default", stack, node):
+    for key in ("default", stack, node, prompt):
         if not key:
             continue
         items = table.get(key)
@@ -145,10 +145,10 @@ def selected_names(cfg: dict | None, node: str, stack: str = "") -> list[str]:
     return names[:MAX_SKILLS_PER_NODE]
 
 
-def render_for(cfg: dict | None, node: str, stack: str = "", root: Path = ROOT) -> str:
-    """Render all configured `[skills]` for `(node, stack)` as a bounded static prompt section.
+def render_for(cfg: dict | None, node: str, stack: str = "", root: Path = ROOT, prompt: str = "") -> str:
+    """Render all configured `[skills]` for `(node, stack, prompt)` as a bounded static prompt section.
     Returns `""` when no skills are configured for this node/stack."""
-    names = selected_names(cfg, node, stack)
+    names = selected_names(cfg, node, stack, prompt=prompt)
     if not names:
         return ""
     table = (cfg or {}).get("skills") or {}

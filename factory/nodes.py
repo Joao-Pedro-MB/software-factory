@@ -265,7 +265,7 @@ def _call(ctx, state: dict, node: str, prompt: str, schema: dict, tools: list[st
         idea=state["idea"], toolchain=state.get("toolchain", ""),
         last_error=state["last_error"].get(node, "(none)"), **research_vars(state), bash_rule=experiments.bash_rule(state, node),
         **{"stack_guide": "", "stack_choice": "", "stack_kinds": "", "service_choice": "", **vars}))   # names and output can carry lone surrogates
-    if not bare and (configured_skills := skills_config.render_for(cfg, node, state.get("stack") or "")):
+    if not bare and (configured_skills := skills_config.render_for(cfg, node, state.get("stack") or "", prompt=prompt)):
         text = safefs.text(configured_skills.rstrip("\n") + "\n\n" + text)
     if appendix:
         text = safefs.text(text.rstrip("\n") + appendix)

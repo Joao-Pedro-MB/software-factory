@@ -201,11 +201,12 @@ def sleep_until(ctx, deadline: float, clock, stop=None) -> None:
     """Sleep until the wall clock reads `deadline`, with `ctx.sleep` in pieces of at most `PIECE_S`: a machine that was suspended finds
     the deadline passed when it wakes. The sum of the pieces is also bounded by what was asked, so a clock that does not move cannot hold
     the run. `stop`: a function looked at before each piece; when it says True the wait ends there."""
+    sleep = getattr(ctx, "sleep", None) or time.sleep
     rest = deadline - clock()
     slept = 0.0
     while rest - slept > 0 and clock() < deadline and not (stop is not None and stop()):
         piece = min(PIECE_S, rest - slept)
-        ctx.sleep(piece)
+        sleep(piece)
         slept += piece
 
 
@@ -270,7 +271,7 @@ def wait_out(ctx, state: dict, node: str, *, fresh: bool, model: str = "", retry
         until, kind = lw.pop("until", None), lw.pop("kind", None)
         lw.pop("reset", None)
         now = clock()
-        if until is not None and bound > 0 and until - now <= MAX_AHEAD_S:
+        if until is not None and bound > 0 and until - now <= MAX_AHEAD_S + RESET_MARGIN_S:
             until = min(until, now + bound)   # a state edited, or a bound lowered since: no longer than the bound itself
             lw["until"], lw["kind"] = until, kind
             with timings.waiting(ctx, state, "usage_limit"):

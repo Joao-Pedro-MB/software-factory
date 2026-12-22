@@ -15,11 +15,29 @@ from factory import cli, gate, gates, gitops, http_twin, kotlin_mutation, llm, m
 class RunStateAndScopingTests(unittest.TestCase):
     def test_scoped_gitops_and_model_notes_restore(self):
         orig_policy, orig_req = gitops._policy, gitops._required
-        with runstate.scoped_gitops(policy="fake-policy", required=True):
-            self.assertEqual(gitops._policy, "fake-policy")
-            self.assertTrue(gitops._required)
-        self.assertEqual(gitops._policy, orig_policy)
-        self.assertEqual(gitops._required, orig_req)
+        from factory import egress, limits, sandbox
+        orig_note = sandbox._note
+        sentinel = lambda msg: None  # noqa: E731
+        sandbox.set_wrapper_note(sentinel)
+        try:
+            with runstate.scoped_gitops(policy="fake-policy", required=True):
+                self.assertEqual(gitops._policy, "fake-policy")
+                self.assertTrue(gitops._required)
+                self.assertIs(sandbox._note, sentinel)
+            self.assertEqual(gitops._policy, orig_policy)
+            self.assertEqual(gitops._required, orig_req)
+            self.assertIs(sandbox._note, sentinel)
+        finally:
+            sandbox.set_wrapper_note(orig_note)
+
+        # IPv6 canonicalization in egress.Allow
+        allow = egress.Allow(["[2001:0db8::1]:443"])
+        self.assertEqual(allow.match("[2001:db8::1]", 443), "exact")
+        self.assertEqual(allow.match("2001:0db8:0000::1", 443), "exact")
+
+        # limits.sleep_until works without ctx.sleep attribute
+        t = [100.0]
+        limits.sleep_until(object(), 100.0, clock=lambda: t[0])
 
         models._notes.append("outer")
         try:

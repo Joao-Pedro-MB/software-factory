@@ -121,6 +121,18 @@ class DoctorAndInitTests(unittest.TestCase):
             self.assertEqual(len(captured), 1)
             self.assertIn("Keep literal $idea and $toolchain intact.", captured[0])
 
+    def test_prd_change_prompt_skills_render_and_bad_utf8_falls_back(self):
+        with tempfile.TemporaryDirectory() as d:
+            bad_dir = Path(d) / "bad"
+            bad_dir.mkdir()
+            (bad_dir / "python-afk.md").write_bytes(b"\xff\xfeinvalid utf8")
+            cfg = {"skills": {"dirs": [str(bad_dir)], "prd_change": ["python-afk"]}}
+            info = skills_config.resolve_skill("python-afk", cfg)
+            self.assertIsNotNone(info)
+            self.assertEqual(info.source, "curated")
+            rendered = skills_config.render_for(cfg, "prd", "python", prompt="prd_change")
+            self.assertIn("### Skill: python-afk", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()
