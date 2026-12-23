@@ -36,10 +36,10 @@ cd software-factory
 # 2. Implement a feature, bug fix, or refactor in an existing repo (writes a clean factory/<slug> branch)
 ./bin/factory change --slug leap-day "the date parser rejects 29 February in leap years" /path/to/repo
 
-# 3. Solve a GitHub issue + local reference specs end-to-end and open a merge-ready PR
+# 3. Solve a GitHub/GitLab issue + local reference specs end-to-end and open a merge-ready PR/MR (auto DCO sign-off when required)
 ./bin/factory solve /path/to/repo --issue https://github.com/org/repo/issues/123 --ref ./design.md --open-pr
 
-# 4. Supervise a queue directory of .md/.txt specs unattended (with startup/recovery GC & optional webhooks)
+# 4. Supervise a queue directory of .md/.txt specs unattended (with flock locking, --retry-failed, --rerun-changed, GC & webhooks)
 ./bin/factory watch ./incoming-specs --poll 30
 ```
 

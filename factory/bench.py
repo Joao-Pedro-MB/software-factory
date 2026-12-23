@@ -719,8 +719,8 @@ def run_sweep(cfg: dict, idea_names: list[str] | None, trials: int, profile: str
     stacks is one sweep of each, compared with `bench report --against`). `changes` (case names, `[]` for every case; `benchchange`) sweeps ticket cases
     in the place of ideas: each trial is a queue of change runs, graded by the owner's checkers; the budget is per ticket."""
     refuse_unsafe(cfg)
-    if trials < 1:
-        raise BenchError("--trials must be at least 1")
+    if not 1 <= trials <= MAX_TRIALS:
+        raise BenchError(f"--trials must be between 1 and {MAX_TRIALS} (got {trials})")
     kind = "change" if changes is not None else None
     if kind:
         from . import benchchange
@@ -737,9 +737,17 @@ def run_sweep(cfg: dict, idea_names: list[str] | None, trials: int, profile: str
     if kind:
         benchchange.check_cases(cfg, ideas)
     vnames = list(dict.fromkeys(variant_names or [BASE_VARIANT]))
+    if len(ideas) > MAX_IDEAS:
+        raise BenchError(f"too many ideas ({len(ideas)} > {MAX_IDEAS})")
+    if len(vnames) > MAX_VARIANTS:
+        raise BenchError(f"too many variants ({len(vnames)} > {MAX_VARIANTS})")
     loaded = load_variants(cfg, vnames)
     budget = float(cfg.get("change_budget_usd", 10.0)) if kind else float(cfg["total_budget_usd"])   # a ticket case's budget is per ticket
     limit = max_spend if max_spend is not None else float(cfg.get("bench_max_spend_usd", 50.0))
+    if not math.isfinite(budget) or budget < 0 or budget > MAX_USD:
+        raise BenchError(f"invalid per-trial budget: {budget!r}")
+    if not math.isfinite(limit) or limit < 0:
+        raise BenchError(f"--max-spend must be a finite non-negative number (got {limit!r})")
     total = benchchange.ceiling(ideas, trials, len(vnames), budget) if kind else ceiling(len(ideas), trials, len(vnames), budget)
     per = f" x {len(vnames)} variants" if len(vnames) > 1 else ""
     out(benchchange.ceiling_line(ideas, trials, len(vnames), total, limit) if kind else
