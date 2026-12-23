@@ -133,6 +133,24 @@ class DoctorAndInitTests(unittest.TestCase):
             rendered = skills_config.render_for(cfg, "prd", "python", prompt="prd_change")
             self.assertIn("### Skill: python-afk", rendered)
 
+    def test_cli_validates_slug_budget_poll_and_escapes_skills_dir(self):
+        with tempfile.TemporaryDirectory() as d:
+            # factory init creates nested parent dirs and escapes quotes in skills_dir
+            nested = Path(d) / "sub" / "dir" / "config.local.toml"
+            rc = cli._main(["init", "--out", str(nested), "--skills-dir", 'my "quoted" skills'])
+            self.assertEqual(rc, 0)
+            import tomllib
+            parsed = tomllib.loads(nested.read_text())
+            self.assertEqual(parsed["skills"]["dirs"], ['my "quoted" skills'])
+            # factory new rejects path-traversal slug and non-positive budget
+            with self.assertRaises(SystemExit):
+                cli._main(["new", "--slug", "../../escape", "build a cli"])
+            with self.assertRaises(SystemExit):
+                cli._main(["new", "--budget", "0", "build a cli"])
+            # factory watch rejects negative poll
+            with self.assertRaises(SystemExit):
+                cli._main(["watch", d, "--poll", "-1", "--once"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -173,8 +173,9 @@ def generate_local_config(*, preset: str = "deepseek-kimi", stack: str = "python
         raise ValueError(f"unknown preset {preset!r} (have: {', '.join(PRESETS)})")
     if stack not in ("python", "go", "kotlin"):
         raise ValueError(f"unknown stack {stack!r} (have: python, go, kotlin)")
+    import json
     stack_skill = f"{stack}-afk"
-    dirs_line = f'dirs = ["{skills_dir}"]' if skills_dir else '# dirs = ["~/my-project-skills"]'
+    dirs_line = f"dirs = [{json.dumps(skills_dir)}]" if skills_dir else '# dirs = ["~/my-project-skills"]'
 
     if preset == "claude":
         h = harness or "claude"

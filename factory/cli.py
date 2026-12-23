@@ -5,7 +5,9 @@ import argparse
 import dataclasses
 import errno
 import fcntl
+import hashlib
 import json
+import math
 import os
 import platform
 import secrets
@@ -1501,15 +1503,24 @@ def _main(argv: list[str] | None = None) -> int:
         if chosen:   # refused before a workspace exists, like --stack: configured, offered by the stack, and its image here
             if problem := new_services_problem(cfg, chosen, a.stack):
                 sys.exit(problem)
-        idea = Path(a.idea[1:]).expanduser().read_text() if a.idea.startswith("@") else a.idea
+        try:
+            idea = Path(a.idea[1:]).expanduser().read_text() if a.idea.startswith("@") else a.idea
+        except (OSError, UnicodeDecodeError) as e:
+            sys.exit(f"cannot read idea file: {e}")
+        if not idea.strip():
+            sys.exit("factory new: idea must not be empty")
+        if a.slug is not None and not change.SLUG_RE.fullmatch(a.slug):
+            sys.exit(f"invalid --slug {a.slug!r} (use letters, digits, hyphens, underscores)")
         slug = a.slug or slugify(idea, 30)
         if slug.startswith(bench.PREFIX):
             sys.exit(f"a slug may not begin with {bench.PREFIX!r}: that is how `factory bench` names its trials")
         ws = Path(cfg["builds_dir"]).expanduser() / slug
-        if ws.exists() and any(ws.iterdir()):
+        if ws.exists() and (not ws.is_dir() or any(ws.iterdir())):
             sys.exit(f"{ws} already exists — pick another --slug, or `factory resume {slug}`")
         ws.mkdir(parents=True, exist_ok=True)
-        if a.budget:
+        if a.budget is not None:
+            if not math.isfinite(a.budget) or a.budget <= 0:
+                sys.exit(f"--budget must be a positive number (got {a.budget!r})")
             cfg["total_budget_usd"] = a.budget
         state = {"slug": slug, "idea": idea.strip(), "profile": a.profile, "cost_usd": 0.0,
                  "budget_usd": cfg["total_budget_usd"]}
@@ -1577,12 +1588,15 @@ def _main(argv: list[str] | None = None) -> int:
 
     if a.cmd == "solve":
         cfg = load_config(a.profile)
-        req_text = Path(a.request[1:]).expanduser().read_text() if a.request.startswith("@") else a.request
-        res = solve.run_solve(
-            cfg, Path(a.path), request=req_text, issue_ref=a.issue, ref_files=a.ref,
-            slug=a.slug, profile_name=a.profile, budget=a.budget, test_cmd=a.test_cmd,
-            open_pr=a.open_pr, draft=not a.ready, base_branch=a.base, dry_run=a.dry_run, run_fn=run,
-        )
+        try:
+            req_text = Path(a.request[1:]).expanduser().read_text() if a.request.startswith("@") else a.request
+            res = solve.run_solve(
+                cfg, Path(a.path), request=req_text, issue_ref=a.issue, ref_files=a.ref,
+                slug=a.slug, profile_name=a.profile, budget=a.budget, test_cmd=a.test_cmd,
+                open_pr=a.open_pr, draft=not a.ready, base_branch=a.base, dry_run=a.dry_run, run_fn=run,
+            )
+        except (change.Refused, ValueError, RuntimeError, OSError, UnicodeDecodeError) as e:
+            sys.exit(f"solve: {e}")
         if res.get("dry_run"):
             print(f"solve dry-run on {res['repo']} (request: {res['request_chars']} chars)")
             print(res["request_preview"])
@@ -1609,6 +1623,7 @@ def _main(argv: list[str] | None = None) -> int:
         if out_path.exists() and not a.force:
             sys.exit(f"{out_path} already exists (pass --force to overwrite)")
         text = doctor.generate_local_config(preset=a.preset, stack=a.stack, harness=a.harness, skills_dir=a.skills_dir)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
         safefs.atomic_write(out_path, text)
         print(f"wrote {out_path} (preset={a.preset}, stack={a.stack}); run `bin/factory doctor` to verify")
         return 0
@@ -1636,26 +1651,40 @@ def _main(argv: list[str] | None = None) -> int:
 
     if a.cmd == "watch":
         cfg = load_config(a.profile)
-        if a.budget:
+        if a.budget is not None:
+            if not math.isfinite(a.budget) or a.budget <= 0:
+                sys.exit(f"--budget must be a positive number (got {a.budget!r})")
             cfg["total_budget_usd"] = a.budget
+        if not math.isfinite(a.poll) or a.poll < 0:
+            sys.exit(f"--poll must be a non-negative number (got {a.poll!r})")
         hook_url = ((cfg.get("gates") or {}).get("notify_webhook") or "") if isinstance(cfg.get("gates"), dict) else ""
+        run_cfg = {**cfg, "gates": {}}   # unattended watch runs never pause at interactive gates
 
         def _run_spec(spec_path: Path) -> bool:
             idea = spec_path.read_text(encoding="utf-8").strip()
             slug = slugify(spec_path.stem or idea, 30)
             ws_dir = Path(cfg["builds_dir"]).expanduser() / slug
-            ws_dir.mkdir(parents=True, exist_ok=True)
             st_file = sandbox.run_dir(cfg, ws_dir.resolve()) / "state.json"
+            st: dict | None = None
             if st_file.is_file():
                 try:
-                    st = json.loads(st_file.read_text(encoding="utf-8"))
-                    if st.get("node") == FAILED:
-                        reopen(st)
+                    prev = json.loads(st_file.read_text(encoding="utf-8"))
+                    if prev.get("idea") == idea and prev.get("node") != END:
+                        st = prev
+                        if st.get("node") == FAILED:
+                            reopen(st)
+                    else:
+                        # Edited spec (--rerun-changed) or colliding stem: allocate a distinct slug
+                        tag = hashlib.sha256(f"{spec_path.name}\0{idea}".encode()).hexdigest()[:8]
+                        slug = f"{slug[:21]}-{tag}"
+                        ws_dir = Path(cfg["builds_dir"]).expanduser() / slug
                 except (OSError, ValueError):
-                    st = {"slug": slug, "idea": idea, "profile": a.profile, "cost_usd": 0.0, "budget_usd": cfg["total_budget_usd"]}
-            else:
+                    st = None
+            ws_dir.mkdir(parents=True, exist_ok=True)
+            if st is None:
                 st = {"slug": slug, "idea": idea, "profile": a.profile, "cost_usd": 0.0, "budget_usd": cfg["total_budget_usd"]}
-            return run(ws_dir.resolve(), st, dict(cfg)) == 0
+            st.pop("gates", None)
+            return run(ws_dir.resolve(), st, dict(run_cfg)) == 0
 
         summary = watch.watch_queue(
             Path(a.queue_dir), _run_spec, poll_s=a.poll, once=a.once,

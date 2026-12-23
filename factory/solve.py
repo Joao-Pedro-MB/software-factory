@@ -256,12 +256,16 @@ def run_solve(
     rc = run_fn(ws.resolve(), state, cfg)
 
     ch = state.get("change") or {}
+    has_delivered = bool((ch.get("delivered") or {}).get("ref"))
     raw_ref = (ch.get("delivered") or {}).get("ref") or ch.get("dest_ref") or f"refs/heads/factory/{state['slug']}"
     delivered = raw_ref.removeprefix("refs/heads/")
     base_sha = ch.get("target_rev") or "HEAD"
-    if rc == 0 and profile.require_dco:
-        pr_ready.apply_dco_signoff(repo, base_sha, delivered)
-    readiness = pr_ready.check_merge_readiness(repo, base_sha, delivered, require_dco=profile.require_dco)
+    if has_delivered:
+        if rc == 0 and profile.require_dco:
+            pr_ready.apply_dco_signoff(repo, base_sha, delivered)
+        readiness = pr_ready.check_merge_readiness(repo, base_sha, delivered, require_dco=profile.require_dco)
+    else:
+        readiness = pr_ready.ReadinessReport(ok=False, problems=("run did not deliver a branch",))
     title = (f"{issue.title}" if issue else request.strip().splitlines()[0] if request.strip() else state["slug"])[:120]
     body = pr_ready.render_pr_body(
         summary=f"Autonomous solution for {title}.",
