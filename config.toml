@@ -211,7 +211,7 @@ retro = "claude-sonnet-5-5"     # the retro session (see [retro]); the cheap pro
 # Skills are loaded strictly from operator-trusted directories (never from the untrusted build workspace) and
 # injected into the static prompt prefix across all four harnesses (`claude`, `opencode`, `hermes`, `pi`).
 # Curated starter skills ship in `skills/`: `python-afk`, `go-afk`, `kotlin-afk`.
-# [skills]
+[skills]
 # dirs = ["~/my-project-skills"]
 # default = ["my-company-standards"]
 # python = ["python-afk"]

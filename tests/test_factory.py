@@ -16924,13 +16924,14 @@ class StacksOffChangesNothing(Base):
             self.assertEqual(self.llm.allowed[node], nodes.CODE_BASH)
 
     def test_the_prompts_of_a_run_are_the_same_whether_or_not_the_quality_table_is_there(self):
+        norm = lambda t: re.sub(r"in \d+\.\d+s", "in 0.000s", re.sub(r"\b[0-9a-f]{40}\b", "SHA", t))
         self.run_factory(happy_script())
-        plain = [(n, re.sub(r"\b[0-9a-f]{40}\b", "SHA", t)) for n, t in self.llm.prompts]
+        plain = [(n, norm(t)) for n, t in self.llm.prompts]
         self.setUp()
         self.cfg["quality"] = {"stacks": [], "require_stack": False, "min": {"coverage": 70}}
         self.cfg["stacks_dir"] = "nowhere"
         self.run_factory(happy_script())
-        self.assertEqual([(n, re.sub(r"\b[0-9a-f]{40}\b", "SHA", t)) for n, t in self.llm.prompts], plain)
+        self.assertEqual([(n, norm(t)) for n, t in self.llm.prompts], plain)
 
     def test_a_contract_with_a_stack_is_red_when_none_is_allowed(self):
         gitops.init(self.ws)
