@@ -1055,7 +1055,7 @@ def finish_solve(cfg: dict, ws: Path, state: dict) -> int:
     prompts, plugin = session_dirs(cfg)
     ctx = Ctx(ws=ws, cfg=cfg, llm=claude_runner, prompts=prompts, plugin=plugin)
     with Lock(ctx.run_dir, ws):
-        res = solve.finish(ws, state, rc)
+        res = solve.finish(ws, state, rc, save=ctx.checkpoint)
         ctx.checkpoint(state)
     rd = res["readiness"]
     print(f"solve: branch={res['branch'] or '(none)'} merge_ready={not res['problems']}" + (f" files={len(rd.files_changed)} (+{rd.insertions}/-{rd.deletions})" if rd else ""))
@@ -1182,7 +1182,11 @@ def deliver_command(cfg: dict, ws: Path, state: dict, ref: str | None) -> int:
     with Lock(ctx.run_dir, ws):
         if "timings" in state:
             timings.begin(ctx, state)   # what the delivery runs (a gate, the scenarios) is measured as a segment of its own: the time since the last one is not
-        ok, text = change.redeliver(cfg, ws, state, ref=ref)
+        was_renamed, ok = bool(solve.renamed(state)), True
+        if not (text := solve.deliver_renamed(state, ref)):
+            ok, text = change.redeliver(cfg, ws, state, ref=ref)
+            if ok and was_renamed:
+                text += "\n  its commits carry the run's own names, not the ticket's: the renamed ones are not there"
         ctx.checkpoint(state)   # a refusal is recorded too: `factory status` says what was refused and why
     print(text)
     if not ok and isinstance(state.get("change", {}).get("delivery_refused"), dict):
@@ -1513,6 +1517,8 @@ def build_parser() -> argparse.ArgumentParser:
     slv.add_argument("--open-pr", action="store_true", help="push clean branch and open GitHub PR when complete & merge-ready")
     slv.add_argument("--ready", action="store_true", help="with --open-pr: open as ready-for-review instead of draft")
     slv.add_argument("--base", default=None, help="target base branch for --open-pr")
+    slv.add_argument("--closed-ok", action="store_true", help="solve the issue even though it is closed")
+    slv.add_argument("--ai-rules-read", action="store_true", help="with --open-pr: you have read the project's rules about AI-written contributions")
     slv.add_argument("--dry-run", action="store_true", help="inspect repo conventions, fetch issue/refs, and print plan without running agents")
     return ap
 
@@ -1635,12 +1641,15 @@ def _main(argv: list[str] | None = None) -> int:
                 cfg, Path(a.path), request=req_text, issue_ref=a.issue, ref_files=a.ref,
                 slug=a.slug, profile_name=a.profile, budget=a.budget, test_cmd=a.test_cmd,
                 open_pr=a.open_pr, draft=not a.ready, base_branch=a.base, bug=a.bug, red_baseline=a.red_baseline, dry_run=a.dry_run,
+                closed_ok=a.closed_ok, ai_rules_read=a.ai_rules_read,
             )
         except (change.Refused, ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as e:
             sys.exit(f"solve: {e}")
         if got["dry_run"]:
             print(f"solve dry-run on {got['repo']} (request: {got['request_chars']} chars, {'a bug: it will be reproduced first' if got['bug'] else 'a feature or a change'})")
             print(got["request_preview"])
+            for why in got["refusals"]:
+                print(f"\na run would be refused: {why}")
             return 0
         ws, state = got["ws"], got["state"]
         cfg["total_budget_usd"] = state["budget_usd"]

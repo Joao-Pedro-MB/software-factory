@@ -9,14 +9,80 @@ import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 from . import safefs, treecheck
+from .repo_conventions import AI_TERM
 
 _FACTORY_PREFIXES = (".factory/", "issues/", "docs/PRD.md", "docs/FACTORY-REPORT.md", "docs/decisions.md")
 _LOCKFILES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock", "Cargo.lock", "go.sum", "Gemfile.lock", "composer.lock", "gradle.lockfile"}
 _WIP_RE = re.compile(r"^(?:wip:|fixup!|squash!|tmp:)", re.IGNORECASE)
 _DCO_TRAILER_RE = re.compile(r"^signed-off-by:\s+.+<.+>\s*$", re.IGNORECASE | re.MULTILINE)
+_AI = f"(?:{AI_TERM})"
+# Plain statements that no AI was used. A question, a condition or a request to disclose is none.
+_DENIAL_RE = re.compile("|".join((
+    rf"\b(?:I|we)\b[^.]{{0,30}}?(?:\bnot|n['’]t|\bnever)\s+(?:\w+\s+)?us(?:e|ed|ing)\b[^.]{{0,40}}?{_AI}",
+    rf"\bno\s+(?:\w+\s+){{0,2}}?{_AI}[^.]{{0,40}}?\b(?:used|involved|employed)\b",
+    rf"{_AI}[^.]{{0,30}}?(?:\b(?:was|were|has been|have been)\s+(?:not|never)|\b(?:wasn|weren)['’]t)\s+(?:used|involved|employed)\b",
+    rf"(?:\bnot|n['’]t|\bnever)\s+(?:been\s+)?(?:generated|written|created|produced|assisted|made)\s+(?:by|with|using)\s+(?:\w+\s+){{0,2}}?{_AI}",
+    rf"\b(?:without|no|contains no)\s+(?:the\s+)?(?:(?:use|help)\s+of\s+|assistance\s+(?:of|from)\s+)?(?:any\s+)?{_AI}",
+    rf"{_AI}[- ]free\b|\bnot\s+{_AI}[- ](?:generated|assisted|written)",
+    r"\b(?:wrote|written)\b[^.]{0,60}?\b(?:myself|by hand|by a human|by me)\b|\bhuman[- ](?:written|authored)\b")), re.IGNORECASE)
+_ASKS_RE = re.compile(r"\?|\by(?:es)?\s*/\s*no?\b|\b(?:if|whether|disclos\w*|describe|indicate|specify|which|please)\b", re.IGNORECASE)
+
+_CLOSING = r"(?i:\b(?:clos(?:e[sd]?|ing)|fix(?:e[sd]|ing)?|resolv(?:e[sd]?|ing)|implement(?:s|ed|ing)?)\b)"
+_REF = r"(?:https?://[^\s)\]>`'\"]+?/(?:issues|pull|merge_requests|work_items)/\d+|(?:[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)?#\d+|\bGH-\d+)"
+_CLOSES_RE = re.compile(rf"{_CLOSING}(?:[\s:*_\[(]|<(?:[^<>\n]{{0,60}}>)?)*(?:(?i:issues?|bugs?)\s+)?{_REF}(?:\]?\s*(?:,|and\b|&)[\s\[]*{_REF})*")
+_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])@[A-Za-z0-9][A-Za-z0-9_-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*[A-Za-z0-9_])?")
+# Only at the left margin: a fence inside a list item ends with the item, whatever comes after it.
+_FENCE_RE = re.compile(r"^(`{3,})[^`\n]*\n(?:.*?\n)?? {0,3}\1`*[ \t]*$|^(~{3,})[^\n]*\n(?:.*?\n)?? {0,3}\2~*[ \t]*$", re.MULTILINE | re.DOTALL)
+_SPAN_RE = re.compile(r"(?<!`)(`+)(?!`)[^\n]+?(?<!`)\1(?!`)")
+_PEOPLE = r"(?:signed-off|debugged|diagnosed|fixed|found|proposed|inspired|reviewed|acked|tested|reported|suggested|helped|approved|requested|merged|assisted|generated|co-authored|co-developed|(?:reported|reviewed)-and-tested)-by"
+_TRAILER_LINE_RE = re.compile(rf"^[ \t>*-]*(?:(?:{_PEOPLE}|change-id)[ \t]*:.*|(?:[a-z][a-z-]*-by|cc)[ \t]*:.*@.*)(?:\n|$)", re.IGNORECASE | re.MULTILINE)
+_ENTITIES = ((re.compile(r"&(?:#0*35|#x0*23|num);", re.IGNORECASE), "#"), (re.compile(r"&(?:#0*64|#x0*40|commat);", re.IGNORECASE), "@"),
+             (re.compile(r"&(?:#0*160|#x0*a0|nbsp);", re.IGNORECASE), " "))
+_QUICK_RE = re.compile(r"^([ \t]*)/(?=[a-z_]+\b(?!/))", re.MULTILINE | re.IGNORECASE)   # a line `/close` is a command to GitLab
+
+
+def _spelled(ref: str) -> str:
+    """A reference in words that no forge reads as one."""
+    return re.sub(r"/(\d+)$", r" \1", ref.replace("#", " no. " if ref[0] != "#" else "no. ").replace("GH-", "GH "))
+
+
+def _unclosed(text: str) -> str:
+    """`text` with the reference after a closing word spelled out: safe wherever it stands, code or not."""
+    return _CLOSES_RE.sub(lambda m: re.sub(_REF, lambda r: _spelled(r[0]), m[0]), text)
+
+
+def _between(rx: re.Pattern, text: str, code, prose) -> str:
+    """`text` with `code` applied to what `rx` matches and `prose` to what lies between."""
+    out, at = [], 0
+    for m in rx.finditer(text):
+        out += [prose(text[at:m.start()]), code(m[0])]
+        at = m.end()
+    return "".join([*out, prose(text[at:])])
+
+
+def inert(text: str, *, commit: bool = False) -> str:
+    """Others' words on a forge: no closing word closes anything, no `@name` notifies anybody, no trailer credits anybody. What would act is put
+    in backticks, which shows in the text; a mention in code is left as it is, and a closing word's reference in code is spelled out, so that nothing closes
+    even where a forge reads the Markdown otherwise. `commit`: a commit message is not Markdown, so that is done everywhere in it."""
+    text = _TRAILER_LINE_RE.sub("", text)
+    for rx, char in _ENTITIES:
+        text = rx.sub(char, text)
+    if commit:
+        text = _unclosed(text)
+
+    def words(prose: str) -> str:
+        prose = re.sub("~{3,}", "~~", prose.replace("`", "'"))   # a backtick or a fence without its pair would pair with what comes after it
+        prose = _CLOSES_RE.sub(lambda m: re.sub(_REF, lambda r: f"`{r[0]}`", m[0]), prose)
+        return _MENTION_RE.sub(lambda m: f"`{m[0]}`", prose)
+
+    def block(prose: str) -> str:
+        prose = re.sub(r"\\+([@#])", r"\1", prose.replace("\\`", "'"))   # a backslash would take the backtick that is put before the name
+        prose = _between(_SPAN_RE, prose, _unclosed, words)
+        return prose if commit else _QUICK_RE.sub(r"\1\\/", prose)
+    return _between(_FENCE_RE, text, _unclosed, block)
 
 
 @dataclass(frozen=True)
@@ -86,6 +152,39 @@ def apply_dco_signoff(repo: Path, base_ref: str, branch_ref: str, signoff: str |
         if upd.returncode != 0:
             return False
     return True
+
+
+def rewrite_messages(repo: Path, base_ref: str, branch_ref: str, new_message: Callable[[str, str], str]) -> str:
+    """Give the commits of `base_ref..branch_ref` the messages `new_message(sha, message)` returns: the same trees, authors, committers and dates, by
+    plumbing alone. The new tip, or "" when nothing changes, the commits are not one line (a merge), or a step fails: then the branch is as it was.
+    The ref moves only from the tip that was read (compare and swap)."""
+    def run(*args: str, stdin: str | None = None, env: dict | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", *args], cwd=repo, input=stdin, env=env, capture_output=True, text=True, errors="surrogateescape", check=False)
+    full_ref = branch_ref if branch_ref.startswith("refs/") else f"refs/heads/{branch_ref}"
+    log = run("log", "--topo-order", "--reverse", "-z", "--date=raw", "--format=%H%x00%P%x00%T%x00%an%x00%ae%x00%ad%x00%cn%x00%ce%x00%cd%x00%B",
+              f"{base_ref}..{full_ref}")
+    fields = log.stdout.split("\0")
+    if log.returncode != 0 or len(fields) < 10:
+        return ""
+    was, parent = "", ""
+    for at in range(0, len(fields) - 9, 10):
+        sha, parents, tree, an, ae, ad, cn, ce, cd, msg = fields[at:at + 10]
+        if len(parents.split()) != 1 or (was and parents != was):
+            return ""
+        new = new_message(sha, msg.rstrip("\n"))
+        if parent in ("", was) and new == msg.rstrip("\n"):
+            parent = sha   # nothing below it changed
+        else:
+            env = {**os.environ, "GIT_AUTHOR_NAME": an, "GIT_AUTHOR_EMAIL": ae, "GIT_AUTHOR_DATE": ad,
+                   "GIT_COMMITTER_NAME": cn, "GIT_COMMITTER_EMAIL": ce, "GIT_COMMITTER_DATE": cd}
+            r = run("commit-tree", "--no-gpg-sign", tree, "-p", parent or parents, "-F", "-", stdin=new + "\n", env=env)
+            if r.returncode != 0:
+                return ""
+            parent = r.stdout.strip()
+        was = sha
+    if parent == was or run("update-ref", full_ref, parent, was).returncode != 0:
+        return ""
+    return parent
 
 
 def check_merge_readiness(
@@ -173,6 +272,19 @@ def check_merge_readiness(
     )
 
 
+def _without_ai_denials(template: str) -> tuple[str, bool]:
+    """The template without the items by which its author would state that no AI was used, and whether any was left out. An item is a line and the
+    lines that go on with it."""
+    items: list[list[str]] = []
+    for line in template.splitlines():
+        if items and line.strip() and items[-1][-1].strip() and not re.match(r"\s*(?:[-*+>#|<]|\d+[.)])", line) and not items[-1][-1].lstrip().startswith("#"):
+            items[-1].append(line)
+        else:
+            items.append([line])
+    kept = [item for item in items if not any(_DENIAL_RE.search(s) and not _ASKS_RE.search(s) for s in re.split(r"(?<=[.!?])\s+", " ".join(item)))]
+    return "\n".join(line for item in kept for line in item), len(kept) < len(items)
+
+
 def render_pr_body(
     *,
     summary: str,
@@ -183,14 +295,16 @@ def render_pr_body(
     notes: str = "",
 ) -> str:
     """Render a clean, reviewer-ready PR/MR description (with linked issue, test evidence, and diff summary)."""
-    lines: list[str] = ["## Summary", summary.strip() or "(autonomous change)"]
+    lines: list[str] = ["## Summary", inert(summary.strip()) or "(autonomous change)"]
+    checked = "the automated checks listed under Verification" if test_evidence else "no automated check is recorded"
+    lines.extend(["", f"_This change was prepared with an AI coding tool. What was checked: {checked}._"])
     if issue_ref:
         ref = issue_ref.strip()
         if ref.isdigit():
             ref = f"#{ref}"
         lines.extend(["", f"Closes {ref}"])
     if test_evidence:
-        lines.extend(["", "## Verification", "", test_evidence.strip()[:2500]])
+        lines.extend(["", "## Verification", "", inert(test_evidence.strip()[:2500])])
     files = list(files_changed)
     if files:
         shown = files[:25]
@@ -198,8 +312,14 @@ def render_pr_body(
         if len(files) > len(shown):
             lines.append(f"- ... and {len(files) - len(shown)} more")
     if notes:
-        lines.extend(["", "## Notes", notes.strip()[:1000]])
+        lines.extend(["", "## Notes", inert(notes.strip()[:1000])])
     if template.strip():
-        safe_tmpl = re.sub(r"</\s*details\s*>", "&lt;/details&gt;", template.strip()[:1500], flags=re.IGNORECASE)
-        lines.extend(["", "<details><summary>Upstream PR Template Reference</summary>", "", safe_tmpl, "", "</details>"])
+        kept, left_out = _without_ai_denials(template.strip())
+        kept = re.sub(r"^(\s*[-*+]\s*)\[[xX]\]", r"\1[ ]", kept[:1500], flags=re.MULTILINE)
+        safe_tmpl = re.sub(r"</\s*details\s*>", "&lt;/details&gt;", kept, flags=re.IGNORECASE)
+        safe_tmpl = inert(safe_tmpl)
+        said = "This is the project's template, not filled in: nobody has answered it."
+        if left_out:
+            said += " Some of its lines, about AI not having been used, were left out."
+        lines.extend(["", "<details><summary>The project's pull request template (not filled in)</summary>", "", said, "", safe_tmpl, "", "</details>"])
     return "\n".join(lines) + "\n"

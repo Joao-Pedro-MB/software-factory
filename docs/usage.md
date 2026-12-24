@@ -87,6 +87,8 @@ The command is refused, before anything is read from the project or spent, when:
 - `PATH` is not a plain git checkout: a linked worktree, a submodule and a repository whose git directory is elsewhere are refused, because they share
   objects, refs and hooks with another repository;
 - `--from` names no commit;
+- the project is a shallow clone, or a partial one (`git clone --filter`): fetch the history with `git fetch --unshallow`, or clone again without
+  `--filter`;
 - the slug is not allowed, or names a workspace, a run directory or a hidden-scenario store that exists;
 - the commit holds a submodule or nested repository, a file over 100 MiB or a path past the depth or length limit (the paths are named);
 - the commit holds source code under a top-level `issues/` directory (the factory uses that name; other files there are set aside);
@@ -95,7 +97,7 @@ The command is refused, before anything is read from the project or spent, when:
 ### What a run does
 
 1. **Clone.** The work happens in a clone of the project at one commit, `<builds_dir>/<slug>`, on the branch `work/<slug>`. The clone shares no object with
-   the project (`--no-hardlinks`), has no `origin`, runs no hook and reads no configuration of the project or the user's.
+   the project (`--no-hardlinks`), has no `origin`, runs no hook and reads no configuration of the project or the user's (but see the commit identity below).
 2. **Intake** (no session; commit `chore(factory): change intake`). Files of the project at a path the factory writes are moved to `.factory/base/<path>`
    (see "Files set aside"). `CLAUDE.md`, `AGENTS.md`, `.claude/`, `.mcp.json` and the files and directories of other coding-agent CLIs (`.opencode/`, `.pi/`, `.hermes/`, `.agents/`, `.cursor/`, `opencode.json`, `opencode.jsonc`, `GEMINI.md`, `.cursorrules`, `AGENTS.override.md`, `.hermes.md`, `HERMES.md`; they come back on the clean branch), bytecode and links that leave the tree are removed from the work tree, so
    a session never loads a foreign instruction file. A `CONVENTIONS.md` of the project stays (see "Files set aside"). The request is written as `docs/IDEA.md`. The factory's run files and build directories (`.venv`,
@@ -117,6 +119,10 @@ The command is refused, before anything is read from the project or spent, when:
    If the contract has a `run_cmd` that is a plain command prefix (up to six plain words, no shell operator, quote or glob, no shell or command runner
    as the program, an interpreter followed by `-m name` or a script), the sessions that change and review the project may run the program with it
    (`Bash(<prefix>)` and `Bash(<prefix> *)`) and are told so. They run in the sandbox, whose only writable place is the workspace.
+   The tests run without network (the setup has it): when a red baseline shows a failed connection or download, the message says so, and `--test-cmd` can
+   leave those tests out. A command that runs out of its time (`test_timeout_s` for the tests, `setup_timeout_s` for the setup, top-level keys of
+   `config.toml` or `config.local.toml`, 600 seconds by default) is reported as stopped, never as failing tests: raise the setting or give a narrower
+   `--test-cmd`. That holds for `--red-baseline` and `--bug` too.
 4. **The change spec.** The PRD is written with `prompts/prd_change.md`. It starts with two lines, `Kind: feature|fix|refactor|chore` and
    `Changes: <ids or names> | none`. For a project the factory built, `Changes:` names criterion ids of its earlier PRD (`.factory/base/docs/PRD.md`)
    that the request alters, and each must exist. For any other project it names, by a short phrase and no id, the documented behaviours the request
@@ -152,7 +158,8 @@ The command is refused, before anything is read from the project or spent, when:
     no commit differing from the owner's tree at a factory path, no new tree-check problem). The project's own test command runs on its tree, and the
     hidden scenarios run once more on it, because that tree is what the owner gets. The report, `docs/FACTORY-REPORT.md` on the work branch, has a
     section "The change" (the commit, the kind, what it alters, the tests before and after, what the intake set aside, the test command, where the change
-    goes and the command to fetch it by hand). If the final gate is red the run fails (`factory resume <slug> --retry` after the cause is fixed).
+    goes and the command to fetch it by hand). If the final gate is red the step is run again, up to `max_node_retries` times, and then the run fails
+    (`factory resume <slug> --retry` after the cause is fixed). When it was red and then green on the same tree, the report names an unstable test.
     Otherwise the delivery follows.
 
 ### Bugs
@@ -187,6 +194,26 @@ project's conventions (its test and lint commands, its commit style) added to th
 with a line in the request that says how much was left out (for the description also printed). An issue URL of another repository than `origin` stays `owner/repo#5` in the pull request. At the end the branch is checked for merging: factory files that leaked, `wip`
 commits, sign-offs where the project asks for them (added under your name, and said), and conflicts with the base as it is then. The lines of lockfiles (`package-lock.json`,
 `uv.lock`, `go.sum` and the like) do not count towards the size limit of the diff.
+
+The delivered commits are renamed from the ticket: the subject is the issue's title (or, when the change has several issues, each one's title), in the project's
+style (`fix:`/`feat:`, `area:` when the changed files share one that recent subjects use, or plain), at most 72 characters; trees, authors and dates stay.
+
+Before anything is spent, `solve` prints the sentences of the project's files that speak of AI-written contributions (contributing file, pull request template,
+`AGENTS.md`, the README's contributing section, `AI_POLICY.md` and the like); with `--open-pr` it then stops unless you pass `--ai-rules-read`. It does not judge
+what they mean. A closed issue is refused unless `--closed-ok`; an assignee or a linked pull request is a warning. The issue's last five comments go in with their
+authors; images are not read. `--dry-run` also lists what the run would refuse of the repository (submodules, a shallow clone, a linked worktree, an oversized
+file, source under `issues/`, a branch named `factory`).
+
+The issue is read from, and the pull request goes to, the repository the issue's URL names; with a bare number or `--request`, the remote `upstream` when
+there is one, else `origin`. `solve` names it to `gh`/`glab` in every call and prints it before anything is spent. With `upstream`, `origin` must be its
+fork (the same name): the branch is pushed to `origin`. For an issue URL with no remote for its repository `--open-pr` stops and names the `git remote add`
+to run.
+
+Words of the ticket and of the sessions cannot act on the forge: a reference after a closing word and an `@name` are put in backticks (in a commit message
+such a reference is spelled `no. 12`), trailers are left out. The only closing line is the one for your issue.
+
+The pull request says that the change was prepared with an AI coding tool and what was checked. The project's template is quoted as not filled in, without lines
+by which an author would state that no AI was used.
 
 `--open-pr` contacts `origin`: at the start, so that a remote that cannot be reached, or commits of the base that its branch lacks, cost nothing, and at the end, to push the branch and open a draft (`--ready`: not a
 draft). It opens nothing when the run is partial, when the branch conflicts with the remote's base, or when the pull request would also publish commits of yours that you
@@ -240,6 +267,12 @@ delivered before, as a fast-forward.
 in your repository) and `merge:` (`git merge factory/<slug>`, from the branch you want it on; your checkout is untouched until you do). Nothing is
 delivered, and the status says why, when the change makes no difference outside the factory's own files, when the clean branch is not sound or red, or
 with `--no-deliver`.
+
+The commits are made under the `user.name` and `user.email` that git has in your repository (its own configuration, else the global one), read once when
+the run starts.
+
+A project that tracks files under `build/` but no source code there has the whole directory ignored: a new file in it is not part of the change, and the
+run's log names it.
 
 Uncommitted work in the project is not part of the run. The run starts from the named commit. `factory change` says so once when it starts (how many
 paths, and that none of that work is in the change or the tests), and the report repeats it.

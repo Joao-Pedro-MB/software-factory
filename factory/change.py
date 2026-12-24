@@ -8,6 +8,7 @@ nodes that are only a change run's.
 """
 from __future__ import annotations
 
+import collections
 import contextlib
 import copy
 import json
@@ -130,7 +131,8 @@ MAX_OWN_SHOWN = 5           # of the project's own files with a protected name, 
 MAX_OLD_STATE = 16 * 1024 * 1024
 OLD_RUN_KEYS = ("stack", "stack_def", "stack_files", "services", "service_images", "service_specs")   # copied from a finished run (kind A)
 IGNORED = (".factory/logs/", ".factory/state.json", ".factory/lock", ".factory/holdout/", ".factory/errors.log", ".factory/events.jsonl",
-           "/.venv/", "/node_modules/", "/dist/", "/build/", "/target/", "/.env", "/.gradle-home/", "/.gradle/", "__pycache__/", "*.pyc", "*.pyo")
+           "/.venv/", "/node_modules/", "/dist/", "/build/", "/target/", "/.env", "/.gradle-home/", "/.gradle/", "__pycache__/", "*.pyc", "*.pyo",
+           "/.gocache/", "/.gopath/", "/.kotlin/", ".pytest_cache/", ".mypy_cache/", ".ruff_cache/", "/.tox/", "/.nox/", "/.coverage")
 TRACKABLE = ("docs/IDEA.md", "docs/PRD.md", "docs/SURVEY.md", "docs/decisions.md", "docs/research.md", "docs/open-plan-problems.md",
              "docs/FACTORY-REPORT.md", "docs/review-1.md", "issues/001-x.md", ".factory/contract.json", ".factory/base/docs/PRD.md", ".factory/base/issues/001-x.md",
              DIAGNOSIS_DOC, f"{REPRO_DIR}/tests/x.py.txt")
@@ -397,6 +399,11 @@ def _state(cfg: dict, ws: Path, top: Path, target_rev: str, request: str, slug: 
                        "branch": work, "first_story": first_story(ws, kind, target_rev), "intake_commit": None,
                        "holdouts": bool(cfg.get("use_holdouts")), "planned": {"removed": len(remove), "moved": len(move)},
                        "red_baseline": red_baseline, "narrowed": test_cmd, "deliver": bool(to_owner)}
+    # read once, before any session, and kept: the delivered commits are built again to the same ids. The clone's config is what a refresh's merge is made with
+    state["change"]["identity"] = list(gitops.repo_identity(top))
+    for key, value in zip(("user.name", "user.email"), state["change"]["identity"], strict=True):
+        if gitops.host_git(ws, "config", key, value)[0]:   # on the host, as the clone's own config is: no session has run in it, and the policy of a queue's last run still holds
+            raise RuntimeError(f"git config {key} failed in the new clone")
     if kind == "A-lite":   # no old run state: the tree's own contract says the stack, if it has one
         if named := contract_stack_of(cfg, ws, target_rev):
             state["stack"] = named
@@ -843,7 +850,26 @@ def render_survey(ctx, state: dict, contract: dict) -> str:
 def _genuine(g) -> bool:
     """A red gate that says the project's tests ran and some failed: the count was read, the setup worked, the command exited non-zero. Anything else
     (a setup that failed, no count, zero tests, a contract the gate refused) is a contract that may be wrong, and the survey is tried again."""
-    return not g.setup_failed and (g.tests_failed and g.count > 0 or g.stage == "test")   # a stack's gate names the stage that was red
+    return not g.setup_failed and not g.timed_out and (g.tests_failed and g.count > 0 or g.stage == "test")   # a stack's gate names the stage that was red
+
+
+_LOCAL_HOST = r"(?:localhost|127\.|0\.0\.0\.0|\[?::1\b|\[::\])"
+# what an output says when something asked for the network; a refused connection counts only where the line names a host that is not this machine
+_NETWORK = re.compile(r"Temporary failure in name resolution|Name or service not known|Could not resolve host|nodename nor servname provided|Network is unreachable|ENETUNREACH"
+                      rf"|getaddrinfo (?:ENOTFOUND|EAI_AGAIN) (?!{_LOCAL_HOST})"
+                      rf"|dial tcp(?:: lookup)? (?!{_LOCAL_HOST})[\w\[]"
+                      rf"|ECONNREFUSED (?!{_LOCAL_HOST})[\w\[]"
+                      rf"|host='(?!{_LOCAL_HOST})[^'\n]{{1,200}}'[^\n]{{0,400}}Connection refused"
+                      rf"|Could not (?:GET|HEAD) 'https?://(?!{_LOCAL_HOST})|Could not transfer artifact"
+                      rf"|Failed to (?:download|fetch)[^\n]{{0,100}}https?://(?!{_LOCAL_HOST})")
+
+
+def offline_note(g) -> str:
+    """A sentence for the message of a red baseline whose output shows that something wanted the network ("" otherwise). It changes no verdict."""
+    if g.setup_failed or not _NETWORK.search(g.output or g.output_tail):   # the setup has the network
+        return ""
+    return (" The project's tests run without network here, and the output shows a connection or a download that failed: "
+            "the operator can leave the tests that need it out with `--test-cmd`.")
 
 
 def _made_survey(ws: Path, ch: dict) -> bool:
@@ -870,6 +896,37 @@ def _adopted(ws: Path, ch: dict) -> None:
         ch.update(test_paths=found["test_paths"], has_tests=found["has_tests"])
 
 
+_HERE = r"[\"']?(?:\$PWD|\$\{PWD\}|\$\(pwd\))[\"']?/|\./"
+_OUT_VAR = re.compile(r"(?:^|[\s;&|\"'])(?:GO(?:TMPDIR|PATH|BIN)|\w*(?:CACHE|cache)(?:_DIR|_HOME|_PATH)?|GRADLE_USER_HOME|CARGO_(?:TARGET_DIR|HOME)|COVERAGE_FILE|TMPDIR|-Dmaven\.repo\.local)="
+                      rf"[\"']?((?:{_HERE}|(?=\.\w))[\w./-]+)")
+_OUT_FILE = re.compile(rf"\bgo (?:build|test)\b[^&|;]*?\s-o[ =][\"']?((?:{_HERE})?[\w./-]+)")
+
+
+def output_paths(contract: dict, tracked: Iterable[str]) -> list[str]:
+    """What the contract's own commands write into the project (`GOCACHE=$PWD/.gocache`, `go build -o .bin/kv`, `go mod vendor`), as ignore patterns. A session
+    runs those commands in the work tree, so without this a Go change held a thousand files of a build cache. Exactly the path a command names, nothing beside
+    it, and never one the project tracks files at; a new directory with the name of a built program is the change's own."""
+    text = "\n".join(contract[k] for k in ("setup_cmd", "test_cmd", "run_cmd") if isinstance(contract.get(k), str))
+    kept = {"/".join(parts[:n]) for t in tracked for parts in [t.split("/")] for n in range(1, len(parts) + 1)}
+    out: list[str] = []
+    for rx in (_OUT_VAR, _OUT_FILE):
+        for m in rx.finditer(text):
+            path = "/".join(x for x in re.sub(f"^(?:{_HERE})", "", m.group(1)).split("/") if x not in ("", "."))
+            if not path or m.group(1).startswith("/") or ".." in path.split("/") or path in kept or is_source_path(path) or f"/{path}" in out:
+                continue
+            if any(f"/{'/'.join(path.split('/')[:n])}/" in IGNORED for n in range(1, path.count("/") + 2)):
+                continue   # ignored already, and a `!` line would take that back
+            if rx is _OUT_VAR:
+                out.append(f"/{path}")
+            elif m.group(1).endswith("/"):   # `-o bin/`: programs, by the names of their packages; a new file with an extension there is the change's own
+                out += [f"/{path}/*", f"!/{path}/*.*", f"!/{path}/*/"]
+            else:
+                out += [f"/{path}", f"!/{path}/"]
+    if re.search(r"\bgo (?:mod|work) vendor\b", text) and "vendor" not in kept:
+        out.append("/vendor/")
+    return out
+
+
 def _conclude(ctx, state: dict, g, *, commit: bool) -> str:
     """The baseline rule (2.3) once the survey's tree has been judged. Green: commit and record. Red and genuine with `--red-baseline`: the same,
     the contract pinned red. Red and genuine otherwise: tried once more, then the run stops before any PRD is paid for. Red and suspect: tried again
@@ -881,12 +938,14 @@ def _conclude(ctx, state: dict, g, *, commit: bool) -> str:
             nodes.discard(ctx)
         if _genuine(g) and ch.get("red_baseline"):
             base_red = True
+        elif g.timed_out and state.get("retries", {}).get("survey", 0) >= 1:
+            raise RunStopped(f"at {ch['target_rev'][:12]} {g.reason}.{offline_note(g)}")
         elif _genuine(g) and state.get("retries", {}).get("survey", 0) >= 1:
             raise RunStopped(f"the project's own tests fail at {ch['target_rev'][:12]} ({nodes.first_line(g.reason)[:200]}); fix them first, or run again "
-                             "with `--red-baseline` if the request is to fix them, or `--test-cmd` to name the suite yourself")
+                             "with `--red-baseline` if the request is to fix them, or `--test-cmd` to name the suite yourself." + offline_note(g))
         else:
             raise NodeError(f"the contract the survey wrote is red on the project as it is, and the project's own tests must be green before anything "
-                            f"changes (or the command is wrong; the operator can name the suite with `--test-cmd`):\n{g.summary()}")
+                            f"changes (or the command is wrong; the operator can name the suite with `--test-cmd`).{offline_note(g)}\n{g.summary()}")
     if commit:
         # the survey's two answers go in the message, so that a kill before the checkpoint can adopt them (`_adopted`)
         message = f"{SURVEY_SUBJECT}\n\ntest_paths: {json.dumps(ch.get('test_paths'))}\nhas_tests: {json.dumps(bool(ch.get('has_tests')))}\n"
@@ -902,6 +961,10 @@ def _conclude(ctx, state: dict, g, *, commit: bool) -> str:
     ch.update(survey_commit=head, base_tree=gitops.head_tree(ws), base_tests=g.count, base_red=base_red)
     try:
         contract = _read_contract(ctx, bool(state.get("stack")))
+        if outputs := output_paths(contract, (os.fsdecode(e.path) for e in gitops.tree_entries(ws, ch["base_tree"]) if e.mode != treecheck.DIR)):
+            for pattern in outputs:
+                gitops.exclude(ws, pattern)
+            ctx.log("  not part of the change, because the project's own commands write it: " + ", ".join(p for p in outputs if p[0] != "!")[:300])
         ch["bash_extra"] = bash_extra_of(contract)
         ch["test_cmd"] = contract["test_cmd"].strip() if bash_entry(contract.get("test_cmd")) else None   # what the prompts name as the way to run the tests (`test_text`)
         ch["run_cmd"] = contract["run_cmd"].strip() if isinstance(contract.get("run_cmd"), str) and not run_cmd_problem(contract["run_cmd"]) else None
@@ -965,8 +1028,10 @@ def survey(ctx, state):
             if state.get("stack"):   # the contract of a project with a stack is the stack's: say why it is red, and stop (no session writes another)
                 tail = safefs.text(g.output_tail.strip()[-1200:])
                 nodes.discard(ctx)
+                if g.timed_out:
+                    raise RunStopped(f"at {ch['target_rev'][:12]} (stack {state['stack']}) {g.reason}.{offline_note(g)}" + (f"\n{tail}" if tail else ""))
                 raise RunStopped(f"the project's own tests are red at {ch['target_rev'][:12]} (stack {state['stack']}): {nodes.first_line(g.reason)[:300]}"
-                                 + (f"\n{tail}" if tail else "") + "\nFix them first, or run again with `--red-baseline` if the request is to fix them")
+                                 + offline_note(g) + (f"\n{tail}" if tail else "") + "\nFix them first, or run again with `--red-baseline` if the request is to fix them")
             nodes.discard(ctx)   # the old contract is not green here: the session below may repair it
     notes = ""
     if narrowed:
@@ -1070,7 +1135,7 @@ def _broke_loading(state: dict, output: str, failure: str) -> bool:
 
 def _reached_a_test(g) -> bool:
     """A red gate whose test command ran the tests: the count was read, or the command exited non-zero and says nothing of a build that broke before any test."""
-    return _genuine(g) or (g.command_failed and not g.setup_failed and not _NEVER_RAN.search(g.output_tail))
+    return _genuine(g) or (g.command_failed and not g.setup_failed and not g.timed_out and not _NEVER_RAN.search(g.output_tail))
 
 
 class _Passes(NodeError):
@@ -1100,6 +1165,8 @@ def _repro_red(ctx, state: dict, failure: str) -> None:
     NodeError, with what a session can act on, when they do not."""
     for _ in range(2):   # a test that fails once and passes once would call any change a fix
         g = nodes.gate(ctx, state, mutation=False)
+        if g.timed_out:
+            raise NodeError(f"the test run with the reproduction in place was not finished, so nothing is proved: {g.reason}")
         if g.ok:
             raise _Passes("the reproduction passes on the project as it is, so it does not show the bug (or it does not fail every time, or the test command does "
                             "not run the file): write a test that fails every time because of the reported behaviour")
@@ -1305,8 +1372,8 @@ def note_repro(state: dict, tree: str, problem: str) -> None:
 
 KINDS_OF_CHANGE = ("feature", "fix", "refactor", "chore")   # `chore`: configuration, dependencies, CI or documentation, with no behaviour to test
 KINDS_NO_TEST = ("refactor", "chore")   # the approved kinds under which an issue that covers criteria may be exempt from the test-first check
-MAX_CHANGES = 10             # entries of a `Changes:` line
-MAX_CHANGE_ENTRY = 80        # characters of one
+MAX_CHANGES = 20             # entries of a `Changes:` line
+MAX_CHANGE_ENTRY = 160       # characters of one
 SHORTCUT_MAX = 5             # a change PRD with at most this many criteria gets its one issue from the orchestrator, with no session
 RED_RULE_RE = re.compile(r"exits 0 with at least (\d+) tests?\b")
 CANNOT = "the request could not be made into checkable criteria"
@@ -1337,7 +1404,10 @@ def parse_header(text: str, base_ids: Iterable[str] | None, phrases: bool = Fals
     if any(not e for e in entries) or len(set(entries)) != len(entries):
         return kind, [], "Changes: has an empty or repeated entry"
     if len(entries) > MAX_CHANGES or any(len(e) > MAX_CHANGE_ENTRY for e in entries):
-        return kind, [], f"Changes: lists at most {MAX_CHANGES} entries of at most {MAX_CHANGE_ENTRY} characters; name the ones the request alters"
+        long = [e for e in entries if len(e) > MAX_CHANGE_ENTRY]
+        return kind, [], (f"Changes: takes at most {MAX_CHANGES} entries of at most {MAX_CHANGE_ENTRY} characters, separated by commas; yours has {len(entries)}"
+                          + (f", and {len(long)} too long, the first of {len(long[0])} characters (`{safefs.text(long[0])[:60]}…`)" if long else "")
+                          + ". Give each documented behaviour that the request alters a name of a few words, one name for behaviours that belong together, and no explanation")
     if base_ids is not None:
         known = set(base_ids)
         if unknown := [e for e in entries if e not in known and not (phrases and not ID_RE.fullmatch(e))]:   # kind B revision: an id is the earlier change's, any other entry a phrase
@@ -1436,7 +1506,8 @@ def prd(ctx, state):
         base = " The project's own earlier PRD is `.factory/base/docs/PRD.md`: its criteria say what the project was built to do."
     else:
         form, rule = "<short name>, <short name>", ("a short name for each documented behaviour of the project (in its README or `docs/SURVEY.md`) that this "
-                                                     "request makes false or that would have to be reworded after the change, separated by commas, no criterion ids; "
+                                                     "request makes false or that would have to be reworded after the change, separated by commas, no criterion ids "
+                                                     f"(a name of a few words with no comma in it, such as `output of list`; at most {MAX_CHANGES // 2} names, no explanations); "
                                                      "`none` when there is none. An option, a command or an output added beside them, which leaves them as they are "
                                                      "when it is not used, alters none of them.")
         base = ""
@@ -1979,13 +2050,33 @@ def reserved_asks(texts: dict[str, str], counting: set[str], criteria_only: bool
             "(the factory writes them) and keep the rest.")
 
 
+MAX_NEW_UNKNOWN = 200   # new files that look like a tool's own, in one directory the project did not have
+
+
+def flood_checked(ctx, state: dict, g):
+    """A green attempt that adds hundreds of files with no extension, or of any kind under a dot directory, in one new top-level directory is red: that is what
+    a tool left (a cache, a download) and no ignore pattern here knew. Fixtures, translations and source code have extensions. The attempt after it is told."""
+    base = (state.get("change") or {}).get("base_tree")
+    if not g.ok or not g.tree or not isinstance(base, str):
+        return g
+    new = collections.Counter(top for c in gitops.changes_between(ctx.ws, base, g.tree) if c.status == "A" and "/" in c.path
+                              and ((top := c.path.split("/", 1)[0]).startswith(".") or "." not in c.path.rsplit("/", 1)[-1]))
+    if not any(n > MAX_NEW_UNKNOWN for n in new.values()):
+        return g
+    had = {os.fsdecode(e.path).split("/", 1)[0] for e in gitops.tree_entries(ctx.ws, base)}
+    if name := next((d for d, n in new.most_common() if n > MAX_NEW_UNKNOWN and d not in had), ""):
+        return nodes.dataclasses.replace(g, ok=False, reason=f"{new[name]} new files under `{safefs.text(name)[:80]}/`, a directory the project did not have, look like what a tool "
+                                         "left behind and not a part of this change. Remove them before you finish, or have the tool write outside the project (`/tmp`)")
+    return g
+
+
 def kept_tests_checked(ctx, state: dict, issue: Path, issue_text: str, g):
     """The check of a stackless change: the project's own test files (`test_paths`) that the attempt modified or deleted, against `base_tree`. When
     there are none nothing is run. Otherwise the test command runs once on the attempt's tree with those files put back as the project had them
     (adding tests to such a file is a modification, and the added tests are not there in that run, so it passes: it is not what this check is
     for); red means the code no longer keeps what those tests check, and the attempt is red with stage `kept_tests`, unless the issue says
     `revises: [base]` (and `base_grant`). Either way the files are returned, for `state["test_edits"]` and the review. `(result, files)`."""
-    ch = state["change"]
+    ch, g = state["change"], flood_checked(ctx, state, g)
     if g.ok and g.count < state.get("committed_test_count", 0):   # the gate of an issue that `revises: [base]` has no floor: this is it
         return _fewer_tests(ctx, state, issue, issue_text, g)
     base = ch.get("base_tree")
@@ -2060,6 +2151,8 @@ def _still_pass(r, cmd: str) -> int | None:
     out = r.output or ""
     if r.ok:
         return r.count
+    if r.timed_out:
+        return None
     if _STOPS_EARLY.search(cmd) or re.search(r"stopping after \d+ failures", out):
         return None
     for rx in _RED_TOTALS:
@@ -2379,6 +2472,7 @@ def report_lines(state: dict, ws: Path, test_cmd: str, count: int, ref: str) -> 
              f"- Project: {_line(Path(ch['target']).name, 80)} at {str(ch['target_rev'])[:12]} (kind {ch['kind']}; work branch {ch['branch']} of {ws})",
              *[f"- This change is {t}" for t in changes_lines(state)],
              *([f"- Note: {dirty_notice(state)}"] if dirty_notice(state) else []),
+             *[f"- {t}" for t in unstable_lines(state)],
              f"- The project's tests: {ch.get('base_tests', 'n/a')} at the base, {count} now",
              f"- Files set aside by the intake: {planned.get('removed', 0)} removed from the work tree (a protected name, bytecode, a link out of the tree), "
              f"{planned.get('moved', 0)} moved to {BASE_DIR}/ (the project's own files at the factory's paths); all of them are as they were on the clean branch",
@@ -2549,6 +2643,24 @@ def _record(ctx, state: dict, tip: str, tree: str, head_tree: str) -> str:
     return sha
 
 
+_FAILING = re.compile(r"^(?:FAIL: |ERROR: |FAILED |--- FAIL: )[^\n]{1,200}", re.M)
+
+
+def _failing_line(output: str) -> str:
+    """The first line of `output` that names a failed test, "" when the runner's lines are not known."""
+    found = _FAILING.search(output or "")
+    return _line(found.group(0), 200) if found else ""
+
+
+def unstable_lines(state: dict) -> list[str]:
+    """What the report says when the final gate was red and then green on one tree."""
+    red = (state.get("change") or {}).get("ship_red")
+    if not isinstance(red, dict):
+        return []
+    return ["Unstable test: the project's tests were red at ship and green when run again on the same tree"
+            + (f" ({_line(red['test'], 200)})" if red.get("test") else "") + ". A test of the project, or the machine, did not give the same result both times."]
+
+
 def ship(ctx, state):
     """The last node of a change run, no session: the gate on HEAD and the hidden scenarios as the product's ship judges them, the outcome
     from `nodes.partial_reasons`, the clean branch (`deliver.clean_branch`, `deliver.verify_clean`) and the project's test command on its tree
@@ -2563,8 +2675,12 @@ def ship(ctx, state):
     head = gitops.head(ws)
     head_tree = gitops.head_tree(ws)
     g = nodes.gate(ctx, state, head_tree)
-    if not g.ok:
+    if not g.ok:   # the graph runs the node again: a green run of this same tree then means the red one was chance
+        if (g.tests_failed or g.command_failed or g.stage == "test") and not g.timed_out and not g.setup_failed:
+            ch["ship_red"] = {"tree": head_tree, "test": _failing_line(g.output)}
         raise NodeError(f"the final gate is red:\n{g.summary()}")
+    if (ch.get("ship_red") or {}).get("tree") != head_tree:
+        ch.pop("ship_red", None)   # of another tree: what is green now is not what was red
     results = nodes.run_holdouts(ctx, state, "ship")
     ignored: list[str] = []
     statuses = nodes.head_issues(ctx, ctx.log, ignored)

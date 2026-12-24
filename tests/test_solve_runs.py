@@ -68,7 +68,7 @@ class OpensThePullRequest(SolveBase):
         self.assertIn("The project's tests pass", body)
         self.assertIn("2 tests, 1 before", body)
         self.assertIn("adds bye for", body)
-        self.assertNotIn("@someone", body)   # nobody is notified by what a session wrote
+        self.assertIn("`@someone`", body)   # nobody is notified by what a session wrote
         for private in ("$", "budget", "claude", "hidden"):
             self.assertNotIn(private, body.lower())
         self.assertIn(URL, self.out)
@@ -151,6 +151,79 @@ class OpensThePullRequest(SolveBase):
         self.assertEqual(self.llm.calls, [])
 
 
+class ForeignProject(SolveBase):
+    def test_the_delivered_commits_are_named_by_the_ticket(self):
+        issue = solve.IssueData(ref="#3", title="Say goodbye too.", body="please")
+        with mock.patch.object(solve, "fetch_issue", return_value=issue):
+            self.assertEqual(self.solve("--issue", "3", request=""), 0, self.out + self.err)
+        log = sh(self.target, "log", "--format=%B", "main..factory/farewell")
+        self.assertIn("Say goodbye too\n", log + "\n")
+        self.assertNotIn("001-", log)
+        tip = sh(self.target, "rev-parse", "factory/farewell")
+        self.assertEqual(self.state()["change"]["delivered"]["sha"], tip)
+        self.assertEqual(self.main("deliver", "farewell"), 0, self.out + self.err)
+        self.assertEqual(sh(self.target, "rev-parse", "factory/farewell"), tip)
+
+    def test_a_deleted_branch_or_another_name_gets_the_renamed_commits(self):
+        self.assertEqual(self.solve(), 0, self.out + self.err)
+        tip = sh(self.target, "rev-parse", "factory/farewell")
+        sh(self.target, "branch", "-q", "-D", "factory/farewell")
+        self.assertEqual(self.main("deliver", "farewell"), 0, self.out + self.err)
+        self.assertEqual(sh(self.target, "rev-parse", "factory/farewell"), tip)
+        self.assertEqual(self.main("deliver", "farewell", "--as", "factory/other"), 0, self.out + self.err)
+        self.assertEqual(sh(self.target, "rev-parse", "factory/other"), tip)
+
+    def test_a_kill_at_the_push_leaves_the_state_saying_where_the_branch_is(self):
+        def killed(*a, **k):
+            raise KeyboardInterrupt
+        with mock.patch.object(solve, "_push_and_open", killed):
+            try:
+                self.solve("--open-pr")
+            except KeyboardInterrupt:
+                pass
+        self.assertEqual(self.state()["change"]["delivered"]["sha"], sh(self.target, "rev-parse", "factory/farewell"))
+
+    def test_commits_that_could_not_be_renamed_are_not_published(self):
+        with mock.patch.object(solve.pr_ready, "rewrite_messages", return_value=""):
+            self.assertEqual(self.solve("--open-pr"), 2, self.out + self.err)
+        self.assertEqual(self.asked(), [])
+        self.assertIn("could not be rewritten", self.out)
+
+    def test_a_project_with_rules_about_ai_needs_the_flag_before_a_pull_request(self):
+        tf.write(self.target, "AI_POLICY.md", "Pull requests made with AI tools must say so.\n")
+        sh(self.target, "add", "-A")
+        sh(self.target, "commit", "-q", "-m", "policy")
+        sh(self.target, "push", "-q", "origin", "HEAD:main")
+        self.assertIn("--ai-rules-read", str(self.solve("--open-pr")))
+        self.assertEqual((self.llm.calls, self.asked()), ([], []))
+        self.assertIn('AI_POLICY.md: "Pull requests made with AI tools', self.out)
+        self.assertEqual(self.solve("--open-pr", "--ai-rules-read"), 0, self.out + self.err)
+        self.assertEqual(len(self.asked()), 1)
+
+    def test_a_closed_issue_is_refused_before_anything_is_spent(self):
+        issue = solve.IssueData(ref="#3", title="farewell", body="x", state="closed", assignees=("ann",))
+        with mock.patch.object(solve, "fetch_issue", return_value=issue):
+            self.assertIn("--closed-ok", str(self.solve("--issue", "3", request="")))
+            self.assertEqual(self.llm.calls, [])
+            self.assertEqual(self.solve("--issue", "3", "--closed-ok", request=""), 0, self.out + self.err)
+        self.assertIn("assigned to ann", self.out)
+
+    def test_a_fork_compares_with_upstream_and_opens_the_pull_request_there(self):
+        upstream = self.root / "upstream.git"
+        sh(self.root, "clone", "-q", "--bare", str(self.target), str(upstream))
+        sh(self.target, "remote", "add", "upstream", str(upstream))
+        tf.write(self.target, "news.txt", "x\n")
+        sh(self.target, "add", "-A")
+        sh(self.target, "commit", "-q", "-m", "upstream's news")
+        sh(self.target, "push", "-q", "upstream", "HEAD:main")   # upstream has it and the fork has not: nothing to push first
+        urls = {"origin": "https://github.com/me/r.git", "upstream": "https://github.com/o/r.git"}
+        with mock.patch.object(solve, "_remote_url", lambda repo, name: urls[name]):
+            self.assertEqual(self.solve("--open-pr"), 0, self.out + self.err)
+        (args,) = self.asked()
+        self.assertEqual((args[args.index("--repo") + 1], args[args.index("--head") + 1]), ("o/r", "me:factory/farewell"))
+        self.assertEqual(sh(self.origin, "rev-parse", "factory/farewell"), sh(self.target, "rev-parse", "factory/farewell"))
+
+
 class NamesSkips(SolveBase):
     def test_the_pull_request_names_each_new_skip_by_place_and_reason(self):
         def implement(ws, n):
@@ -161,7 +234,7 @@ class NamesSkips(SolveBase):
         (args,) = self.asked()
         body = args[args.index("--body") + 1]
         self.assertIn("Skips this change adds:\n- `note.py:1`: it starts like a comment", body)
-        self.assertNotIn("@someone", body)
+        self.assertNotRegex(body, r"(?<!`)@someone")
 
 
 class SignsOff(SolveBase):
@@ -230,7 +303,7 @@ class Bounds(unittest.TestCase):
                 solve.read_references([ref])
 
     def test_a_long_issue_is_cut_with_a_line_that_says_how_much(self):
-        for body, request, left in ((9000, "", 1000), (8000, "y" * 15_000, None)):
+        for body, request, left in ((9000, "", 1000), (8000, "y" * 14_800, None)):
             said: list[str] = []
             issue = solve.IssueData(ref="#1", title="t", body="z" * body, comments=("c" * 900,) * 5)
             got = solve.compose_request(request=request, issue=issue, said=said)

@@ -108,6 +108,7 @@ class GateResult:
     command_failed: bool = False             # the test command itself exited non-zero, whether or not a count could be read (`tests_failed` says it was)
     output: str = field(default="", repr=False)   # a red test command's whole output, for a reader that looks for one text in it (`output_tail` is what is shown)
     setup_failed: bool = False               # the setup command failed (once or, for a stack, twice): the one fact every reader of "the setup was lost" uses, never the reason's text
+    timed_out: int = 0                       # seconds after which a command of the gate was stopped (0: none was); such a run says nothing of the tests
 
     def summary(self) -> str:
         head = "GREEN" if self.ok else "RED"
@@ -518,6 +519,16 @@ def _settled(before: Callable[[], None] | None, code: int, out: str) -> tuple[in
     return (code, out) if after is None else after(code, out)
 
 
+def timed_out(code: int, out: str, label: str, timeout: int) -> bool:
+    """Whether `run_cmd` stopped the command (its own exit status and last line; a project's own status 124 has no such line)."""
+    return code == 124 and f"\n[factory] {label} timed out after {timeout}s" in out[-TAIL_CHARS:]
+
+
+def stopped_reason(what: str, seconds: int, key: str = "test_timeout_s") -> str:
+    # read by sessions too: it names who acts and whose file, so that nobody edits a `config.toml` of the project's own. Short: lines are cut
+    return f"{what} was stopped after {seconds} s: it hangs or needs longer (the operator can raise `{key}` in the factory's config)"
+
+
 def run_gate(directory: Path, *, contract: dict, min_count: int, timeout: int, sandbox: Policy | None = None) -> GateResult:
     """Run the contract's `test_cmd` in `directory` (an export of a tree, or a throwaway view of one) and judge the
     outcome: it exits 0, at least one test ran and the count did not drop below `min_count`. Nothing here looks at who
@@ -525,6 +536,8 @@ def run_gate(directory: Path, *, contract: dict, min_count: int, timeout: int, s
     code, out = run_cmd(contract["test_cmd"], directory, timeout, sandbox)
     tail = out[-3000:]
     count = count_tests(out, contract.get("test_count_regex"))
+    if timed_out(code, out, "test command", timeout):
+        return GateResult(False, count or 0, stopped_reason("the test command", timeout), tail, command_failed=True, timed_out=timeout, output=out)
     if count is None and (why := cut_reason(out, "the tests cannot be counted from its lines")):   # the count may be what was cut
         return GateResult(False, 0, (f"test command exited {code}: " if code != 0 else "") + why, tail)
 
@@ -656,6 +669,9 @@ def run_stack_gate(directory: Path, *, stack: stacks.Stack, min_count: int, time
         if code != 0:
             count = (count_with(out, stack.count) or 0) if stage.name == stacks.TEST_STAGE else 0
             broken = services.fault_in(out, "stage")   # the stage's own database: what it did to it is its failure
+            if timed_out(code, out, f"stage {stage.name}", timeout):
+                return GateResult(False, count, stopped_reason(f"stage {stage.name}", timeout) + (f": {broken}" if broken else ""), out[-TAIL_CHARS:],
+                                  stage=stage.name, stages=ran, output=out, timed_out=timeout)
             return GateResult(False, count, f"stage {stage.name} failed (exit {code})" + (f": {broken}" if broken else ""), out[-TAIL_CHARS:],
                               stage=stage.name, stages=ran, output=out)
         if stage.refuse and not refusals_on_count_line(stage.refuse, stack.count if stage.name == stacks.TEST_STAGE else None) \

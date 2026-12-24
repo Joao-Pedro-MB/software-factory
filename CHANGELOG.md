@@ -96,6 +96,22 @@ code does at the tip.
 
 ### Fixed
 
+- A change no longer delivers what the project's own commands write into it. A Go bug fix was delivered with about 1,190 files of a build cache, because the contract said `GOCACHE=$PWD/.gocache`. The exact paths
+  that the contract's commands name (`GOCACHE`, `GOPATH`, `CARGO_TARGET_DIR`, `go build -o`, `go mod vendor` and others) and the usual cache folders are left out, and the log names them. An attempt that adds more than 200
+  files that look like a tool's own in one new folder is refused.
+- The plan of a change is told how many entries its `Changes:` line may have and how long one may be; both limits are doubled (20 entries, 160 characters), and a refusal names the entry that breaks them. A real run failed
+  three times on a message that said neither.
+- `factory solve`, for projects that belong to others:
+  - The repository of the pull request is named in every call of `gh` and `glab` and printed before anything is spent. An issue of your own fork stays on your fork, an issue of the original project goes there from your fork,
+    and an `upstream` remote that is not visibly the source of `origin` is refused.
+  - Words of a ticket or of a session can no longer close other issues, mention people or credit anybody in a commit or a pull request.
+  - Delivered commits are named after the ticket in the project's own commit style.
+  - A project's rules about AI contributions are shown at the start; `--open-pr` waits for `--ai-rules-read`. The pull request says that an AI tool was used and that the project's template was not filled in.
+  - A closed issue is refused without `--closed-ok`; assignees and pull requests that exist already are named. `--dry-run` lists what would be refused.
+  - Tests of a project with `uv.lock` run with `uv run --frozen`.
+- A change run commits under the git identity of the project, not the factory's; `factory solve --open-pr` is refused when git has no `user.name` and `user.email` for it.
+- A command that was stopped for time says so and names the setting to raise; a red baseline whose output shows a refused connection says that tests run without network. A partial clone is refused with what to do.
+- The report names a test that was red at the final gate and green when run again on the same files. New files left out because they are in a tracked `build/` are logged.
 - The unattended queue, after an adversarial review of it, each with a test:
   - **One spec never stops the others.** A `repo:` that cannot be read (an unknown `~user`), a file name that is not text or an unreadable workspace is that spec's own refusal or fault. `--once` tries each spec once and ends
     after faults of the machine on two specs in a row, not at the first one; it exits with 75 when any spec had one and 130 when it was interrupted. A spec during which the queue itself was killed five times is set aside.

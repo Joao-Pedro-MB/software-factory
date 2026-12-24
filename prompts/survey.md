@@ -44,7 +44,8 @@ $operator_notes
      for a library with nothing to run.
    - `test_cmd` and `run_cmd` run later in that copy with NO network and an EMPTY home: nothing outside the
      copy exists for them except the toolchain. A test that needs a network, a database or a service fails
-     there.
+     there; only the operator leaves such tests out (`--test-cmd`). In a project with `uv.lock` the commands must
+     leave the lock file as it is (`uv sync --frozen`, `uv run --frozen ...`).
    - The count. The gate reads it from the command's output and finds one of these shapes: a line
      `Ran N test` or `Ran N tests`; a line that starts with `N passed` or with `=` signs and then
      `N passed` (optionally with `K failed, ` or similar before it); a line `Tests  N passed`; a line

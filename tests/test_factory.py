@@ -16194,7 +16194,7 @@ class StagedGate(unittest.TestCase):
 
     def test_each_stage_has_the_test_timeout(self):
         g = self.run_stack([{"name": "slow", "cmd": "sleep 5"}, demo_stages()[1]], timeout=1)
-        self.assertEqual((g.ok, g.stage, g.reason), (False, "slow", "stage slow failed (exit 124)"))
+        self.assertEqual((g.ok, g.stage, g.reason), (False, "slow", gate.stopped_reason("stage slow", 1)))
         self.assertIn("stage slow timed out after 1s", g.output_tail)
 
     def test_the_output_tail_is_the_last_3000_characters_of_the_red_stage(self):

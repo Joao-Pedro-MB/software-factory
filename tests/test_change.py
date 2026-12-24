@@ -628,7 +628,7 @@ class Wiring(ChangeBase):
         self.assertNotIn("research", g.nodes)
         self.assertNotIn("decide", g.nodes)
         self.assertNotIn("intake", g.nodes)
-        self.assertIs(g.nodes["ship"], change.ship)
+        self.assertIs(g.nodes["ship"].__wrapped__, change.ship)   # wrapped: it commits as the project's owner
         self.assertEqual(nodes.build_graph().start, "intake")
         self.assertIs(nodes.build_graph().nodes["ship"], nodes.ship)
 
@@ -1331,8 +1331,10 @@ class HeaderPure(unittest.TestCase):
     def test_the_entries_are_bounded_and_unique(self):
         self.assertIn("empty or repeated", self.parse("Kind: fix\nChanges: a, , b\n", None)[2])
         self.assertIn("empty or repeated", self.parse("Kind: fix\nChanges: a, a\n", None)[2])
-        self.assertIn("at most 10", self.parse("Kind: fix\nChanges: " + ", ".join(f"n{i}" for i in range(11)) + "\n", None)[2])
-        self.assertIn("at most 10", self.parse("Kind: fix\nChanges: " + "x" * 81 + "\n", None)[2])
+        self.assertIn("yours has 21.", self.parse("Kind: fix\nChanges: " + ", ".join(f"n{i}" for i in range(21)) + "\n", None)[2])
+        why = self.parse("Kind: fix\nChanges: output of list, " + "x" * 161 + "\n", None)[2]   # a real run failed three times on a message that named no entry
+        self.assertIn("yours has 2, and 1 too long, the first of 161 characters (`" + "x" * 60 + "…`)", why)
+        self.assertEqual(self.parse("Kind: fix\nChanges: " + ", ".join("y" * 150 + str(i) for i in range(12)) + "\n", None)[2], "")
 
     def test_the_one_issue_and_the_scope_and_the_appendices_for_a_build_are_what_they_were(self):
         self.assertEqual(change.appendix({}, "implement"), "")
@@ -2286,6 +2288,70 @@ class BuildDirectoriesAndNames(ChangeBase):
         self.assertNotIn("node_modules/new.py", have)
         ref = sh(self.target, "for-each-ref", "--format=%(refname)", "refs/heads/factory/")
         self.assertIn("build/new.py", sh(self.target, "ls-tree", "-r", "--name-only", ref))
+
+    def test_what_the_contracts_own_commands_write_into_the_project_is_named_and_nothing_beside_it(self):
+        has = ["main.go", "bin/run.sh", "src/a.go"]
+        for contract, want in (({"test_cmd": "GOCACHE=$PWD/.gc go test -v ./... 2>&1", "setup_cmd": "GOCACHE=$PWD/.gc go build -o .out/kv ./cmd/kv", "run_cmd": "./.out/kv"}, ["/.gc", "/.out/kv", "!/.out/kv/"]),
+                               ({"setup_cmd": "go mod vendor && go build -mod=vendor -o kv .", "test_cmd": "go test -mod=vendor ./..."}, ["/kv", "!/kv/", "/vendor/"]),
+                               ({"setup_cmd": "go build -o tools/kv .", "test_cmd": "GRADLE_USER_HOME=.gh ./gradlew test"}, ["/.gh", "/tools/kv", "!/tools/kv/"]),
+                               ({"test_cmd": 'GOCACHE="$(pwd)/.a" GOPATH="$PWD"/.b CARGO_TARGET_DIR=./c npm_config_cache=${PWD}/.d mvn -Dmaven.repo.local=.m2 test'}, ["/.a", "/.b", "/c", "/.d", "/.m2"]),
+                               ({"test_cmd": "CACHE_BACKEND=redis CACHE=on APP_HOME=./server PYTHONPATH=src pytest -o cache_dir=x; GOPATH=/abs GOCACHE=$PWD/../up go test"}, []),
+                               ({"setup_cmd": "go build -o main.go/x . && go build -o src ./x && go build -o /tmp/kv ."}, ["/main.go/x", "!/main.go/x/"]), ({"test_cmd": 3}, []),
+                               ({"setup_cmd": "go build -o build/ ./... && go build -o dist ./a && go build -o ./build/kv ."}, []),   # ignored already: a `!` line would deliver them
+                               ({"setup_cmd": "go build -o out/ ./..."}, ["/out/*", "!/out/*.*", "!/out/*/"]), ({"setup_cmd": "go build -o bin/ ./..."}, [])):
+            self.assertEqual(change.output_paths(contract, has), want, contract)
+        self.assertEqual(change.output_paths({"setup_cmd": "go mod vendor", "test_cmd": "x"}, ["vendor/modules.txt"]), [])
+
+    def test_new_files_beside_a_built_program_and_a_directory_of_its_name_are_delivered(self):
+        def implement(ws, n):
+            for path in ("tools/kv", "tools/run.sh", "app/main.py"):
+                tf.write(ws, path, "x = 1\n")
+            tf.add_test(ws, "bye")
+            return {"done": True, "summary": "did it"}
+
+        def survey(ws, n):
+            got = surveyor()(ws, n)
+            tf.write(ws, ".factory/contract.json", json.dumps({"test_cmd": tf.TEST_CMD, "setup_cmd": "true go build -o tools/kv . ; true go build -o app ."}))
+            return got
+        self.change("add a farewell", script=self.script(survey=survey, implement=implement, review=lambda ws, n: {"verdict": "ship", "summary": "good", "findings": []}))
+        have = self.tracked()
+        self.assertTrue({"tools/run.sh", "app/main.py"} <= have, have)
+        self.assertNotIn("tools/kv", have)
+
+    def test_the_cache_a_session_fills_by_running_the_contracts_command_is_not_delivered(self):
+        def implement(ws, n):
+            for i in range(5):
+                tf.write(ws, f".run-cache/{i:02}/x-d", "cache\n")
+                tf.write(ws, f".pytest_cache/v/{i}", "cache\n")
+            tf.add_test(ws, "bye")
+            return {"done": True, "summary": "did it"}
+        self.change("add a farewell", script=self.script(survey=surveyor(f"MY_CACHE=$PWD/.run-cache {tf.TEST_CMD}"), implement=implement,
+                                                         review=lambda ws, n: {"verdict": "ship", "summary": "good", "findings": []}))
+        have = self.tracked()
+        self.assertIn("tests/test_bye.py", have)
+        self.assertEqual([p for p in have if "cache" in p], [])
+
+    def test_hundreds_of_translations_or_fixtures_are_no_flood_and_do_not_hide_one(self):
+        def attempt(*paths):
+            changes = [gitops.TreeChange(p, "A", 0o100644, "1" * 40) for p in paths]
+            with mock.patch.object(gitops, "changes_between", return_value=changes), mock.patch.object(gitops, "tree_entries", return_value=listing("tests/a.py")):
+                return change.flood_checked(mock.Mock(ws=self.target), {"change": {"base_tree": "x"}}, gate.GateResult(True, 3, "ok", "", tree="y"))
+        n = change.MAX_NEW_UNKNOWN + 1
+        self.assertTrue(attempt(*(f"locales/{i}.po" for i in range(n)), *(f"tests/data/{i}" for i in range(n))).ok)
+        self.assertIn("`.npm/`", attempt(*(f"tests/data/{i}" for i in range(2 * n)), *(f".npm/{i}.js" for i in range(n))).reason)
+
+    def test_hundreds_of_files_a_tool_left_in_a_new_directory_are_red_and_named(self):
+        def implement(ws, n):
+            if n == 1:
+                for i in range(change.MAX_NEW_UNKNOWN + 1):
+                    tf.write(ws, f".odd/{i}", "x\n")
+            tf.add_test(ws, "bye")
+            return {"done": True, "summary": "did it"}
+        self.cfg["max_attempts_per_issue"] = 2
+        self.change("add a farewell", script=self.script(implement=implement, review=lambda ws, n: {"verdict": "ship", "summary": "good", "findings": []}))
+        told = [p for n, p in self.llm.prompts if n == "implement"]
+        self.assertIn(f"{change.MAX_NEW_UNKNOWN + 1} new files under `.odd/`", told[1])
+        self.assertEqual([p for p in self.tracked() if p.startswith(".odd/")], [])
 
     def test_source_code_under_issues_is_refused_and_markdown_is_set_aside_as_before(self):
         self.assertEqual(change.set_aside_plan(listing("issues/001-x.md", "src/issues/a.py"), "B")[2], [])

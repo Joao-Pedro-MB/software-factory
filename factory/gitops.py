@@ -1,6 +1,7 @@
 """Git operations. Only the orchestrator commits, resets and tags."""
 from __future__ import annotations
 
+import contextlib
 import errno
 import functools
 import os
@@ -24,6 +25,7 @@ EnvironmentFailed = sandbox.EnvironmentFailed   # what `git` raises when the wra
 _policy: sandbox.Policy | None = None
 _required = False
 _identity: tuple[str, str] = ("software-factory", "factory@localhost")
+_owner: tuple[str, str] | None = None   # a change run's: beats `_identity` while one of its nodes runs (`owner_identity`)
 DEFAULT_IDENTITY = ("software-factory", "factory@localhost")
 GIT_TIMEOUT = 300   # seconds one git call may take (a huge file an agent left makes add/diff crawl)
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"   # git's well-known empty tree: no attributes at all
@@ -36,6 +38,35 @@ def _host_identity() -> tuple[str, str]:
         r = subprocess.run(["git", "config", "--global", "--get", key], cwd="/", capture_output=True)
         return r.stdout.decode("utf-8", "replace").strip() or default
     return get("user.name", DEFAULT_IDENTITY[0]), get("user.email", DEFAULT_IDENTITY[1])
+
+
+def repo_identity(repo: Path) -> tuple[str, str]:
+    """`user.name` and `user.email` as git has them in the owner's repository `repo` (its own config, then the global one), the factory's for one
+    that is unset. Only for a repository no session can write; reading these two keys runs nothing."""
+    where = ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM")   # which files the operator's own config is; no other `GIT_*` steers the read
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k in where}
+
+    def get(key: str, default: str) -> str:
+        try:
+            r = subprocess.run(["git", "config", "--get", key], cwd=repo, env=env, capture_output=True, stdin=subprocess.DEVNULL, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            return default
+        return safefs.text(r.stdout.decode("utf-8", "replace").strip())[:200] or default
+    return get("user.name", DEFAULT_IDENTITY[0]), get("user.email", DEFAULT_IDENTITY[1])
+
+
+@contextlib.contextmanager
+def owner_identity(identity: object):
+    """Commit as `identity` (name, email: read from a state file, so taken only when it is two plain lines) for the block; anything else
+    changes nothing. What was there is put back, so one run's identity never reaches the next."""
+    global _owner
+    before = _owner
+    if isinstance(identity, (list, tuple)) and len(identity) == 2 and all(isinstance(v, str) and v and all(ord(c) >= 32 for c in v) for v in identity):
+        _owner = (identity[0], identity[1])
+    try:
+        yield
+    finally:
+        _owner = before
 
 
 def configure(policy: sandbox.Policy | None, *, required: bool = False, note=None) -> None:
@@ -102,8 +133,10 @@ def git(ws: Path, *args: str, check: bool = True, stdin: str | bytes | None = No
     if _required and _policy is None:
         raise RuntimeError("the sandbox is on but no git policy is configured; refusing to run git unsandboxed")
     argv, penv = _argv(args), None
+    if _policy is not None or _owner:
+        name, email = _owner or _identity
+        argv[1:1] = ["-c", f"user.name={name}", "-c", f"user.email={email}"]
     if _policy is not None:
-        argv[1:1] = ["-c", f"user.name={_identity[0]}", "-c", f"user.email={_identity[1]}"]
         try:
             argv = sandbox.wrap(argv, cwd=ws, policy=_policy, extra_writable=writable)
         except ValueError:   # the message may name a denied path; say nothing about it
@@ -915,6 +948,10 @@ def clone_at(src: Path, dest: Path, rev: str) -> str:
                 raise Refused("the source repository does not use sha1 object names")
             if _host_ok(src, "rev-parse", "--is-shallow-repository") != "false":
                 raise Refused("the source repository is shallow: its history is not whole (git fetch --unshallow)")
+            rc, out, _ = host_git(src, "config", "--local", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.promisor)$")
+            if rc == 0 and any(l.split(None, 1)[-1].strip().lower() not in ("false", "no", "off", "0") for l in out.decode("utf-8", "replace").splitlines()):
+                raise Refused("the source repository is a partial clone (made with --filter): not all of its objects are in it "
+                              "(clone it again without --filter and run on that clone)")
             rc, out, _ = host_git(src, "rev-parse", "--verify", "-q", "--end-of-options", f"{rev}^{{commit}}")
             sha = out.decode().strip()
             if rc != 0 or not _SHA1.fullmatch(sha):
@@ -965,7 +1002,7 @@ def commit_tree(ws: Path, tree: str, parents: list[str] | tuple[str, ...], messa
     text = safefs.text(message).replace("\0", "")
     data = text.encode("utf-8")[:MAX_COMMIT_MESSAGE].decode("utf-8", "ignore").rstrip()
     body = (data or "(no message)") + "\n"
-    name, email = _identity
+    name, email = _owner or _identity
     env = {"GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email, "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email}
     if date is not None:
         if not re.fullmatch(r"\d{1,12} [+-]\d{4}", date):

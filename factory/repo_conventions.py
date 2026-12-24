@@ -24,6 +24,23 @@ PR_TEMPLATE_PATHS = (
 
 MAX_TEMPLATE_CHARS = 3000
 MAX_CONTRIBUTING_CHARS = 2500
+MAX_CHECKED_CHARS = 60_000   # of a contributing file and the other files read for their rules
+MAX_AI_RULES = 3
+RULE_DIRS = ("", ".github", "docs", "doc", ".gitlab")
+_DOC_EXT = r"(?:\.(?:md|rst|txt|adoc))?"
+_CONTRIBUTING_RE = re.compile(r"contribut(?:e|ing)" + _DOC_EXT)
+_AI_FILE_RE = re.compile(r"(?:(?:ai|llm|genai|generative[-_ ]?ai)(?:[-_ ]?(?:policy|usage|use|guidelines?|contributions?))+|code[-_ ]of[-_ ]conduct)" + _DOC_EXT)
+_README_RE = re.compile(r"readme" + _DOC_EXT)
+_TEMPLATE_DIRS = ("PULL_REQUEST_TEMPLATE", ".github/PULL_REQUEST_TEMPLATE", "docs/PULL_REQUEST_TEMPLATE", ".gitlab/merge_request_templates")
+AI_TERM = (r"\bA\.?I\b|\bGen-?AI\b|\bGPT(?:-?\d[\w.]*)?\b|\bCodex\b|\bCursor\b(?!\s+(?:position|pagination|object|type|class))"
+           r"|(?i:\b(?:LLMs?|copilot|chatgpt|claude|artificial intelligence|language models?|coding agents?|vibe[- ]?cod\w*"
+           r"|(?:machine|auto|tool)[- ]generated (?:contributions?|pull requests?|PRs?|patches|submissions?))\b)")
+AI_TERM_RE = re.compile(AI_TERM)
+_GENERATED_RE = re.compile(r"\bgenerated code\b|\b(?:machine|auto|tool)[- ]generated\b", re.IGNORECASE)   # about contributions only with a word for one
+_OFFERED_RE = re.compile(r"\b(?:accept\w*|submi\w*|contribut\w*|pull requests?|PRs?|patch(?:es)?)\b", re.IGNORECASE)
+_DCO_TERM_RE = re.compile(r"signed-off-by|\bsign(?:ed)?[- ]?offs?\b|\bDCO\b|developer certificate of origin", re.IGNORECASE)
+_DCO_NOT_RE = re.compile(r"(?:\bnot\b|n['’]t\b|\bno longer\b)\s+(?:\w+\s+){0,2}?(?:require[ds]?|need(?:ed|s)?|necessary|mandatory|use[ds]?)\b"
+                         r"|\bno (?:need|requirement)\b|\bno (?:signed-off-by|DCO|sign-?off)\b|\boptional\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -37,6 +54,7 @@ class RepoProfile:
     pr_template_path: str = ""
     pr_template: str = ""
     contributing_excerpt: str = ""
+    ai_rules: tuple[tuple[str, str], ...] = ()   # (path, sentence) of what the project says about AI-written contributions
     notes: tuple[str, ...] = field(default_factory=tuple)
 
 
@@ -47,6 +65,77 @@ def _read_bounded(path: Path, cap: int) -> str:
         return safefs.text(path.read_text(encoding="utf-8", errors="replace"))[:cap].strip()
     except OSError:
         return ""
+
+
+def _rule_files(repo: Path, name_re: re.Pattern, dirs: tuple[str, ...] = RULE_DIRS) -> list[tuple[str, str]]:
+    """`(path, text)` of the files in `dirs` whose name (in any letter case) `name_re` matches; a link that leaves the repository is not read."""
+    out: list[tuple[str, str]] = []
+    try:
+        root = repo.resolve()
+        top = sorted(repo.iterdir())
+        for want in dirs:
+            for d in ([repo] if not want else [p for p in top if p.name.lower() == want and p.is_dir()]):
+                out += [(p.relative_to(repo).as_posix(), _read_bounded(p, MAX_CHECKED_CHARS)) for p in sorted(d.iterdir())
+                        if name_re.fullmatch(p.name.lower()) and p.is_file() and p.resolve().is_relative_to(root)]
+    except OSError:
+        pass
+    return out
+
+
+def _sentences(text: str, headings: bool = False):
+    """The sentences of a prose file: a paragraph or a list item is joined before it is split; a heading is left out, or with `headings` is one."""
+    block: list[str] = []
+    for line in [*text.splitlines(), ""]:
+        mark = re.match(r"\s*(?:[-*+>]|\d+[.)]|#+|\|)\s+(?:\[[ xX]\]\s*)?", line)
+        under = re.fullmatch(r"\s*[=~^-]{3,}\s*", line)
+        if block and (mark or under or not line.strip()):
+            if not under or headings:   # what an underline follows is a heading
+                yield from re.split(r"(?<=[.!?])\s+", " ".join(block))
+            block = []
+        if headings and line.lstrip().startswith("#"):
+            yield line.strip("# \t")
+        elif line.strip() and not under and not line.lstrip().startswith("#"):
+            block.append(line[mark.end() if mark else 0:].strip())
+
+
+def _contributing_section(text: str) -> str:
+    """The part of a README under a heading that speaks of contributing (Markdown or reStructuredText)."""
+    lines, out, level = text.splitlines(), [], 0
+    for i, line in enumerate(lines):
+        hashes = len(line) - len(line.lstrip("#"))
+        under = i + 1 < len(lines) and re.fullmatch(r"[=~^-]{3,}\s*", lines[i + 1])
+        if (hashes and line[hashes:hashes + 1] == " ") or (under and line.strip()):
+            if "contribut" in line.lower():
+                level = hashes or 1
+            elif level and (hashes or 1) <= level:
+                level = 0
+        if level:
+            out.append(line)
+    return "\n".join(out)
+
+
+def _asks_signoff(text: str) -> bool:
+    """Whether a contributing file asks for `Signed-off-by:` lines; a sentence that says they are not needed settles it the other way."""
+    asked = False
+    for sentence in _sentences(text):
+        for clause in re.split(r";|,? but | however ", sentence):
+            if _DCO_TERM_RE.search(clause):
+                if _DCO_NOT_RE.search(clause):
+                    return False
+                asked = asked or "signed-off-by" in clause.lower()
+    return asked
+
+
+def _ai_rules(files: list[tuple[str, str]]) -> tuple[tuple[str, str], ...]:
+    """Up to MAX_AI_RULES sentences about AI-written contributions, each with the path that says it. What they mean is for the reader."""
+    found: list[tuple[str, str]] = []
+    for path, text in files:
+        for s in _sentences(text, headings=True):
+            if (AI_TERM_RE.search(s) or (_GENERATED_RE.search(s) and _OFFERED_RE.search(s))) and not any(s[:300] == have for _, have in found):
+                found.append((path, s[:300]))
+    first = {p: s for p, s in reversed(found)}   # one of every file before a second of any
+    ordered = [(p, first[p]) for p in dict.fromkeys(p for p, _ in found)]
+    return tuple((ordered + [x for x in found if x not in ordered])[:MAX_AI_RULES])
 
 
 def _detect_language(repo: Path) -> str:
@@ -78,7 +167,7 @@ def _detect_commands(repo: Path, language: str) -> tuple[list[str], list[str]]:
     if language == "python":
         pyproj = _read_bounded(repo / "pyproject.toml", 16_000)
         if (repo / "uv.lock").is_file():
-            tests.append("uv run pytest")
+            tests.append("uv run --frozen pytest")   # --frozen: the run must not rewrite the lockfile
         elif "pytest" in pyproj or (repo / "pytest.ini").is_file() or (repo / "tests").is_dir():
             tests.append("pytest")
         else:
@@ -128,10 +217,11 @@ def _detect_commands(repo: Path, language: str) -> tuple[list[str], list[str]]:
     return tests[:6], lints[:6]
 
 
-def _detect_commit_style(repo: Path) -> tuple[str, bool]:
+def detect_commit_style(repo: Path, rev: str = "HEAD") -> tuple[str, bool]:
+    """`(style, whether the history signs off)` of the last 20 commits of `rev`."""
     try:
         r = subprocess.run(
-            ["git", "log", "-n", "20", "--no-merges", "--format=%s%x1f%b%x1e"],
+            ["git", "log", "-n", "20", "--no-merges", "--format=%s%x1f%b%x1e", rev, "--"],
             cwd=repo, capture_output=True, text=True, timeout=10,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -163,7 +253,7 @@ def inspect_repo(repo: Path) -> RepoProfile:
     repo = Path(repo)
     lang = _detect_language(repo)
     tests, lints = _detect_commands(repo, lang)
-    style, require_dco = _detect_commit_style(repo)
+    style, require_dco = detect_commit_style(repo)
 
     wf_dir = repo / ".github" / "workflows"
     workflows = tuple(sorted(p.name for p in wf_dir.glob("*.y*ml"))[:15]) if wf_dir.is_dir() else ()
@@ -175,9 +265,14 @@ def inspect_repo(repo: Path) -> RepoProfile:
             tmpl_text = _read_bounded(repo / rel, MAX_TEMPLATE_CHARS)
             break
 
-    contrib = _read_bounded(repo / "CONTRIBUTING.md", MAX_CONTRIBUTING_CHARS)
-    if not require_dco and "signed-off-by" in contrib.lower():
-        require_dco = True
+    contributing = _rule_files(repo, _CONTRIBUTING_RE)
+    require_dco = require_dco or any(_asks_signoff(text) for _, text in contributing)
+    contrib = contributing[0][1][:MAX_CONTRIBUTING_CHARS] if contributing else ""
+    readme = [(p, _contributing_section(text)) for p, text in _rule_files(repo, _README_RE, ("",))]
+    templates = [(f"{d}/{p.name}", _read_bounded(p, MAX_CHECKED_CHARS)) for d in _TEMPLATE_DIRS for p in sorted((repo / d).glob("*.md"))
+                 if p.resolve().is_relative_to(repo.resolve())]
+    ai_rules = _ai_rules([*_rule_files(repo, _AI_FILE_RE), *contributing, *([(tmpl_path, tmpl_text)] if tmpl_path else []), *templates, *readme,
+                          *_rule_files(repo, re.compile(r"agents\.md"), ("",))])
 
     return RepoProfile(
         language=lang,
@@ -189,6 +284,7 @@ def inspect_repo(repo: Path) -> RepoProfile:
         pr_template_path=tmpl_path,
         pr_template=tmpl_text,
         contributing_excerpt=contrib,
+        ai_rules=ai_rules,
     )
 
 

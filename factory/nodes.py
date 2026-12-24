@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import dataclasses
+import functools
 import hashlib
 import json
 import os
@@ -484,12 +485,32 @@ def commit(ctx, message: str, *, gated: str | None = None, own: tuple[str, ...] 
         made = gitops.commit_staged(ctx.ws, tree, message)
         if made:
             emit(ctx, "commit", sha=gitops.head(ctx.ws), subject=first_line(message), **({"by": by} if by else {}))
+        if ctx.kept_base:
+            with contextlib.suppress(Exception):   # a line of the log: it must not fail a commit that is made
+                say_left_in_build(ctx)
         return made
     except BaseException:
         gitops.unstage(ctx.ws)
         if refused and gated is None:
             discard(ctx)   # as before: a retry starts from HEAD, not from what an agent planted
         raise
+
+
+_LEFT_SAID: set[tuple[Path, str]] = set()
+
+
+def say_left_in_build(ctx) -> None:
+    """A change run of a project that tracks files in `build/` but no source there has the whole directory ignored (`change.intake`): a new file in it is
+    left out of the change, which is said once."""
+    from . import change
+    tracked = gitops.git(ctx.ws, "ls-files", "-z", "--", "build", check=False).split("\0")
+    if not any(tracked) or any(change.is_source_path(p) for p in tracked):
+        return
+    left = [p for p in gitops.git(ctx.ws, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", "build", check=False).split("\0") if p]
+    said = ", ".join(safefs.text(p)[:100] for p in left[:5]) + (f" and {len(left) - 5} more" if len(left) > 5 else "")
+    if left and (ctx.ws, said) not in _LEFT_SAID:
+        _LEFT_SAID.add((ctx.ws, said))
+        ctx.log(f"  new files under build/ are ignored and not part of the change: {said}")
 
 
 def commit_operator_edit(ctx) -> dict | None:
@@ -543,6 +564,9 @@ def bound_hit(ctx, state: dict, name: str) -> None:
 
 
 MAX_EVENT_METRICS = 8   # metrics a `gate` event carries: an event line is bounded, and `ok` must never be what is cut
+
+
+NARROWER = "; the operator can also name a narrower command with `--test-cmd`"   # what a change run adds to a command that was stopped
 
 
 def gate(ctx, state: dict, tree: str | None = None, mutation: bool = True, uncharge: str = "", clean_of: str | None = None, may_drop: bool = False) -> GateResult:
@@ -630,10 +654,12 @@ def _gate(ctx, state: dict, tree: str | None = None, mutation: bool = True, clea
     if setup.checked:   # the setup ran and left an export that is not the tree (a stack's gate only)
         return red(setup.tail, sha=sha, stage="setup_check")
     if not setup.ok:
+        stopped = ctx.cfg.get("setup_timeout_s", export.SETUP_TIMEOUT_S) if setup.timed_out and state.get("change") else 0
         return dataclasses.replace(
             red("setup failed" + (" twice" if setup.retried else " (it timed out, so it was not run again)" if setup.timed_out and stack is not None else "")
+                + (": " + gate_mod.stopped_reason("the setup command", stopped, "setup_timeout_s") + NARROWER if stopped else "")
                 + (release_note(ctx.release_cutoff) if ctx.release_cutoff and release_reaches(ctx.release_env, stack) else ""),
-                setup.tail, sha, stage="" if stack is None else "setup"), setup_failed=True, **retried)
+                setup.tail, sha, stage="" if stack is None else "setup"), setup_failed=True, timed_out=stopped, **retried)
     served: services.Running | None = None
     try:
         if stack is None:
@@ -663,7 +689,7 @@ def _gate(ctx, state: dict, tree: str | None = None, mutation: bool = True, clea
         if marked := marker_problem(ws, tree, stack, base=(state.get("change") or {}).get("base_tree")):
             g = dataclasses.replace(g, ok=False, reason=marked)
     if not g.ok:
-        g = dataclasses.replace(g, reason=g.reason + note)
+        g = dataclasses.replace(g, reason=g.reason + (NARROWER if g.timed_out and state.get("change") else "") + note)
     return g
 
 
@@ -5692,6 +5718,15 @@ def quality_lines(ctx, state: dict) -> list[str]:
     return out + mutation_lines(state) + red_check_lines(state) + frozen_lines(state) + [""]
 
 
+def _as_owner(node):
+    """`node` of a change run, its commits under the identity the project's repository had when the run began (`change.prepare`)."""
+    @functools.wraps(node)
+    def run(ctx, state):
+        with gitops.owner_identity((state.get("change") or {}).get("identity")):
+            return node(ctx, state)
+    return run
+
+
 def build_graph(kind: str = "product") -> Graph:
     """The graph of a run. `kind` "product" (`factory new`): from nothing. "change" (`factory change`): in an existing project, whose clone the
     command made; it starts at `change.intake`, has no research, decision or scaffold (`change.skipped` crosses the scaffold's edge without
@@ -5706,5 +5741,5 @@ def build_graph(kind: str = "product") -> Graph:
         for gone in ("intake", "research", "decide"):
             del table[gone]
         table.update({"change.intake": change.intake, "survey": change.survey, "diagnose": change.diagnose, "ship": change.ship})
-        return Graph(table, start="change.intake", skip=change.skipped)
+        return Graph({name: _as_owner(node) for name, node in table.items()}, start="change.intake", skip=change.skipped)
     return Graph(table, start="intake", skip=experiments.skipped)
