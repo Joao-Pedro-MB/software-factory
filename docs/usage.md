@@ -71,6 +71,7 @@ size of a change is bounded: at most `change_max_issues` issues (4), a change PR
 | `--pause-if-changes` | Stop after the plan review, with the entries listed, only when the PRD alters behaviour the project already has. `after_plan_review = "pause_if_changes"` in `config.toml` does the same. |
 | `--red-baseline` | The request is to fix failing tests: the project's tests may fail at the start, and the run's first green gate is the one that makes them pass. |
 | `--test-cmd CMD` | The project's test command, one line, used instead of the survey's. The survey document says so. Use it for a suite the survey cannot find, or one that is slow or needs a service. |
+| `--bug` | The request reports a bug: it is reproduced as a failing test, and its cause is found, before anything is planned. Not with `--queue`, `--revise` or `--refresh`. See "Bugs" |
 | `--no-deliver` | Do not put the finished change into the project's repository. `factory deliver <slug>` does it later. |
 
 By default a change run does not stop after the plan review: the plan review alone approves what the change may alter (the PRD's `Changes:` line; the
@@ -87,17 +88,21 @@ The command is refused, before anything is read from the project or spent, when:
   objects, refs and hooks with another repository;
 - `--from` names no commit;
 - the slug is not allowed, or names a workspace, a run directory or a hidden-scenario store that exists;
-- the commit holds a submodule or nested repository, a file over 100 MiB or a path past the depth or length limit (the paths are named).
+- the commit holds a submodule or nested repository, a file over 100 MiB or a path past the depth or length limit (the paths are named);
+- the commit holds source code under a top-level `issues/` directory (the factory uses that name; other files there are set aside);
+- the project has a branch named `factory` and the change is to be delivered (git cannot hold it and `factory/<slug>`).
 
 ### What a run does
 
 1. **Clone.** The work happens in a clone of the project at one commit, `<builds_dir>/<slug>`, on the branch `work/<slug>`. The clone shares no object with
    the project (`--no-hardlinks`), has no `origin`, runs no hook and reads no configuration of the project or the user's.
 2. **Intake** (no session; commit `chore(factory): change intake`). Files of the project at a path the factory writes are moved to `.factory/base/<path>`
-   (see "Files set aside"). `CLAUDE.md`, `AGENTS.md`, `.claude/`, `.mcp.json` and the files and directories of other coding-agent CLIs (`.opencode/`, `.pi/`, `.hermes/`, `.agents/`, `.cursor/`, `opencode.json`, `opencode.jsonc`, `CONVENTIONS.md`, `GEMINI.md`, `.cursorrules`, `AGENTS.override.md`, `.hermes.md`, `HERMES.md`; they come back on the clean branch), bytecode and links that leave the tree are removed from the work tree, so
-   a session never loads a foreign instruction file. The request is written as `docs/IDEA.md`. The factory's run files and build directories (`.venv`,
+   (see "Files set aside"). `CLAUDE.md`, `AGENTS.md`, `.claude/`, `.mcp.json` and the files and directories of other coding-agent CLIs (`.opencode/`, `.pi/`, `.hermes/`, `.agents/`, `.cursor/`, `opencode.json`, `opencode.jsonc`, `GEMINI.md`, `.cursorrules`, `AGENTS.override.md`, `.hermes.md`, `HERMES.md`; they come back on the clean branch), bytecode and links that leave the tree are removed from the work tree, so
+   a session never loads a foreign instruction file. A `CONVENTIONS.md` of the project stays (see "Files set aside"). The request is written as `docs/IDEA.md`. The factory's run files and build directories (`.venv`,
    `node_modules`, `__pycache__`, ...) are ignored through `.git/info/exclude`, never the project's `.gitignore`. Only when that file hides a path the
    factory writes (a rule for `docs/`) does the intake add exceptions to it, and it stops the run before any session when they do not help.
+   A foreign project (one without a stack) is run with the tools the sandbox can see: a Gradle or other toolchain installed under your home directory is hidden
+   unless its directory is listed in `[sandbox] home_readable`.
 3. **Survey and baseline test run.** One session (`prompts/survey.md`) reads the project and writes `.factory/contract.json` (how it is set up and tested,
    in the contract's own keys; no `stack`, no `services`) and `docs/SURVEY.md` (layout, commands, the interface as commands, where the tests live,
    conventions). It may write nothing else, except new test files when the project has none (characterization tests that pass on the code as it is;
@@ -149,6 +154,44 @@ The command is refused, before anything is read from the project or spent, when:
     section "The change" (the commit, the kind, what it alters, the tests before and after, what the intake set aside, the test command, where the change
     goes and the command to fetch it by hand). If the final gate is red the run fails (`factory resume <slug> --retry` after the cause is fixed).
     Otherwise the delivery follows.
+
+### Bugs
+
+With `--bug` (`factory change`, `factory solve`; on by itself for an issue whose labels say `bug`, `kind/bug`, `type: regression`, `defect` and the like; not `docs bug` or `not a bug`) a step called `diagnose` runs
+between the survey and the PRD. Its session makes the bug happen, finds the cause and writes one to five new test files that fail because of it. The
+orchestrator then checks what the session says:
+
+- only new test files may have changed, and with them the project's test command must fail, twice, with the failure text the session named in the output. A test that
+  passes today, or that fails to compile or import, sends the step back.
+- the tests are then taken out of the tree and held under `.factory/repro/`, a path no session can change, with the cause in `.factory/DIAGNOSIS.md`. Every commit of the
+  run stays green.
+- when the last allowed try reproduces the bug and the factory cannot prove it (the test command never reads the new file, or the file is not loaded while the
+  project is green without it), the run goes on with no held test. It says `not proven by a test that failed before it` and can never end `complete`: it is
+  `partial` (exit status 2), and `--open-pr` opens nothing. A test that the command reads and that passes has not shown the bug, and the run stops.
+- files that a test run of the survey or of this step leaves behind (`.coverage`, a report) are removed and logged: any new file that is no test and no
+  protected or factory path. A changed or deleted file of the project still fails the step.
+- the PRD must be `Kind: fix`. The implementer copies the held tests into the project. The attempt that would finish the last issue is red until they are there and, as they
+  were written, pass together with the project's own. They must really be run: the project's tests are run once more without them and fewer must pass. Where the count
+  cannot show it (a runner that counts packages), the files must be read by the test command and still fail on the code before the fix, under the change's own test configuration. A test that an ignore
+  list or a filter keeps out is red. Ship checks it again on what is delivered, and a run that fails there is `partial`; when no attempt ever passed the held test,
+  the reason says that either the fix or the test may be wrong.
+
+A bug that two tries cannot reproduce ends the run before the plan is paid for, with what was tried. Nothing is delivered: add what is missing to the report, or
+run it without `--bug`. With `--red-baseline` the project's failing tests are the reproduction, and the session only finds the cause.
+
+### Issues and pull requests: `factory solve`
+
+`factory solve [PATH] --issue 123` (`gh` or `glab` reads the issue), `--request TEXT` or `@file`, and any number of `--ref FILE` become one change run, with the
+project's conventions (its test and lint commands, its commit style) added to the request. Your own text is never cut: a `--request` or `--ref` that does not fit
+(6000 characters for a `--ref` file, 19800 for the whole request) is refused before anything is spent. An issue's description or comment that is too long is cut,
+with a line in the request that says how much was left out (for the description also printed). An issue URL of another repository than `origin` stays `owner/repo#5` in the pull request. At the end the branch is checked for merging: factory files that leaked, `wip`
+commits, sign-offs where the project asks for them (added under your name, and said), and conflicts with the base as it is then. The lines of lockfiles (`package-lock.json`,
+`uv.lock`, `go.sum` and the like) do not count towards the size limit of the diff.
+
+`--open-pr` contacts `origin`: at the start, so that a remote that cannot be reached, or commits of the base that its branch lacks, cost nothing, and at the end, to push the branch and open a draft (`--ready`: not a
+draft). It opens nothing when the run is partial, when the branch conflicts with the remote's base, or when the pull request would also publish commits of yours that you
+have not pushed. The text says what was changed, how it was tested and, for a bug, its cause; it has no costs and nothing of the hidden checks. What is left to do is kept with the
+run: `factory resume <slug>` after a failure, or after a problem with the forge, ends in the same pull request, and never in a second one.
 
 ### Kept tests
 
@@ -209,6 +252,10 @@ other file, `docs/decisions.md` and `docs/research.md` included, is the project'
 every set-aside file is as the owner had it. A run cannot change a set-aside file: the PRD prompt lists them, and a request that needs one changed
 says so in a PRD section `## Files this run cannot change`, which the report repeats under "Files of the owner's this run could not change". An edit
 to one that the run's nodes did not write is a partial reason.
+
+A `CONVENTIONS.md` the project has is not set aside: none of the CLIs the factory runs loads it by itself, so it stays in the work tree, where the
+project's tests and the sessions can read it. A run cannot change, move or delete it, or add another (the gate and every commit refuse that), so a request to change that file cannot be met. One below
+a directory that is removed (`.claude/`), under `issues/` or `.factory/`, or a link that leaves the tree, is removed as before.
 
 ### Complete or partial
 
@@ -351,6 +398,45 @@ delivery nothing is written until `factory deliver` succeeds for a complete run.
 A change is a smaller run than a build, and its cap is `change_budget_usd` unless `--budget` says otherwise. In this project's own trial runs, small
 changes on small projects have cost cents to tens of cents on the `cheap` profile. That is what was seen, not a promise. This repository documents no measured
 cost for other changes, and the cap is what bounds the spend.
+
+## Unattended: the watch queue
+
+`factory watch DIR` runs every `.md` or `.txt` file of a directory, in name order, one at a time, and then waits for more (`--once`: ends). A file is the idea of a new
+project, or, when it begins with these lines, work on a project you have:
+
+```markdown
+---
+kind: bug                # new, feature or bug
+repo: ~/code/shop        # the project; `--repo PATH` names it for every spec that does not
+budget: 4                # dollars; optional, as are base, test_cmd, red_baseline, issue (a number or a URL) and stack (new projects)
+---
+The total is wrong when a cart has two coupons: ...
+```
+
+Each spec of a project starts from that project's own branch, not from the spec before it, and ends in a branch of its own (`--open-pr`: and a draft pull request). For tickets that
+build on each other use `factory change --queue`.
+
+What happens while nobody looks:
+
+- **The outcome is kept** in `DIR/.watch-state.json`: `ok`, `partial`, `failed` or `blocked`, the reason, the branch and the cost. A spec is judged once. A change that was not delivered as a branch is `partial`. `--retry-failed` takes a failed
+  one up where its run stopped, at most `--max-attempts` times (3); a partial one, or a bug that could not be reproduced, is yours to decide. A run that used up its budget
+  is not taken up by it: `factory resume SLUG --retry --budget N` gives it more. `--rerun-changed` runs a file again
+  when its text has changed; a spec that was refused before anything was spent runs again after an edit without that flag.
+- **A crash or a reboot** loses nothing: started again, the queue finishes the run that was cut off. Until then all that run may cost counts for the ceiling. A spec
+  during which the queue itself was killed five times is set aside as `blocked` (`--retry-failed` takes it up again); Ctrl-C and SIGTERM do not count.
+- **An unexpected error** in a run is recorded with what it had spent: an error of the operating system (a full disk) is a fault of the machine, anything else a failure
+  of the spec. When the queue's own record cannot be written, the queue stops and leaves the record as it was.
+- **A fault of the machine is not a failure of the spec**: a login that has expired, a sandbox that does not start, a configuration that is refused, a remote that is down,
+  a clone that fails on a full disk, commits of yours that `--open-pr` needs pushed, also when only the pull request is left to open. The spec stays, and the queue waits a
+  minute, then two, up to half an hour, and goes on. With `--once` each spec is tried at most once: the pass goes on to the next spec, ends after such a fault on two specs
+  in a row (a change that only lacks its pull request does not count), and exits with status 75 if any spec had one, also beside a failed spec. A supervising queue sets a spec that
+  has such a fault five times, with another spec run between each two, aside as `blocked` (`--retry-failed` takes it up again); an outage of the whole machine sets
+  nothing aside, and a single pass sets nothing aside for faults.
+- **`--max-spend USD`** is a ceiling on everything the record says was spent: a spec starts only when its whole budget still fits (exit status 4 when one does not).
+- No gate pauses a run. `notify_cmd` and `notify_webhook` work as for any run, and the webhook is also told of a spec that never became one.
+
+The exit status of `--once` is 75 when a spec had a fault of the machine; else 0 when all are complete, 2 when one is partial, 1 when one failed or is blocked; and 130
+when it was interrupted.
 
 ## Gates
 

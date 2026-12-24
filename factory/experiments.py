@@ -25,7 +25,7 @@ FLAGS = {
                          "attempt told only which ids fail",
 }
 WEB_TOOLS = ("WebSearch", "WebFetch")
-NO_WEB_NODES = ("scaffold", "implement", "ship", "survey")   # `survey`: a change run only; it reads a local project and writes two files, and has no use for the web
+NO_WEB_NODES = ("scaffold", "implement", "ship", "survey", "diagnose")   # `survey`: a change run only; it reads a local project and writes two files, and has no use for the web
 CODE_NODES = NO_WEB_NODES   # the sessions that write code: the judging sessions (review, plan review, holdout, retro, proposals) keep theirs
 # flags that need the sandbox, and why: `deny_list_shell` removes a layer of defence on purpose, so the sandbox must be the next
 # one; `stop_hook_tests` runs the project's tests (agent-written code) from a hook inside the session, which must not be the host

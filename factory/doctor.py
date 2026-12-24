@@ -1,10 +1,14 @@
 """AFK readiness diagnostics (`factory doctor`) and starter `config.local.toml` generator (`factory init`)."""
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -12,13 +16,6 @@ from . import escalation, harnesses, models, sandbox, skills_config, stacks, too
 
 ROOT = Path(__file__).resolve().parent.parent
 PRESETS = ("claude", "deepseek-kimi", "glm-kimi")
-
-_HARNESS_AUTH_FILES = {
-    "opencode": (Path("~/.config/opencode/opencode.json"), Path("~/.local/share/opencode/auth.json")),
-    "hermes": (Path("~/.hermes/.env"), Path("~/.hermes/config.yaml")),
-    "pi": (Path("~/.pi/agent/auth.json"),),
-}
-
 
 @dataclass(frozen=True)
 class Check:
@@ -54,6 +51,26 @@ def _active_models(cfg: dict) -> set[str]:
     return {v for v in table.values() if isinstance(v, str) and v}
 
 
+def _start_problem(cfg: dict, name: str) -> str:
+    """Why the adapter could not start the CLI `name` the way the configuration asks for it ("" when it could, and when no node names a model for it):
+    its own `launch`, which checks how the CLI is installed and starts nothing."""
+    h = harnesses.get(name)
+    for node in harnesses.NODES:
+        if harnesses.name_for(cfg, node) != name:
+            continue
+        for model in harnesses._models_of(cfg, node):
+            if not harnesses.reaches(h, model):
+                continue
+            spec = harnesses.SessionSpec(model=model, effort=None, schema=None, tools=[], allowed=[], budget=0, node=node, cfg=cfg)
+            with tempfile.TemporaryDirectory() as state:
+                try:
+                    h.launch(spec, Path(state), "doctor")
+                except (harnesses.Unavailable, OSError) as e:
+                    return str(e)[:300]
+            return ""
+    return ""
+
+
 def run_doctor(cfg: dict, root: Path = ROOT) -> list[Check]:
     """Run non-destructive AFK readiness diagnostics over the host environment and configuration."""
     checks: list[Check] = []
@@ -65,8 +82,7 @@ def run_doctor(cfg: dict, root: Path = ROOT) -> list[Check]:
     git_ok = bool(git_ver)
     git_warn = False
     if git_ver:
-        import re as _re
-        if m := _re.search(r"(\d+)\.(\d+)", git_ver):
+        if m := re.search(r"(\d+)\.(\d+)", git_ver):
             if (int(m.group(1)), int(m.group(2))) < (2, 38):
                 git_warn = True
     checks.append(Check("git", "fail" if not git_ok else "warn" if git_warn else "ok",
@@ -92,7 +108,9 @@ def run_doctor(cfg: dict, root: Path = ROOT) -> list[Check]:
     for name in harnesses.HARNESSES:
         ver = _cmd_version(harnesses.get(name).binary)
         is_active = name in active_h
-        if ver:
+        if is_active and name != "claude" and (problem := _start_problem(cfg, name)):
+            checks.append(Check(f"harness:{name}", "fail", f"the factory cannot start it: {problem} [REQUIRED by config]"))
+        elif ver:
             checks.append(Check(f"harness:{name}", "ok", f"{ver}" + (" [active]" if is_active else "")))
         else:
             checks.append(Check(f"harness:{name}", "fail" if is_active else "warn",
@@ -108,20 +126,8 @@ def run_doctor(cfg: dict, root: Path = ROOT) -> list[Check]:
                 prob = sandbox.login_problem(within=300)
                 checks.append(Check("auth:claude", "warn" if prob else "ok", prob or "stored Claude OAuth login valid"))
         else:
-            provs = {models.provider(m) for m in _active_models(cfg) if models.provider(m)}
-            missing_provs = [p for p in sorted(provs) if not any(os.environ.get(k) for k in harnesses.PROVIDER_ENV_KEYS.get(p, ()))]
-            env_hits = [k for p in provs for k in harnesses.PROVIDER_ENV_KEYS.get(p, ()) if os.environ.get(k)]
-            auth_files = [str(f) for f in _HARNESS_AUTH_FILES.get(name, ()) if f.expanduser().exists()]
-            if env_hits and not missing_provs:
-                checks.append(Check(f"auth:{name}", "ok", f"env var set ({', '.join(dict.fromkeys(env_hits))})"))
-            elif auth_files and sb_mode != "bwrap":
-                checks.append(Check(f"auth:{name}", "ok", f"harness auth file present ({auth_files[0]})"))
-            elif auth_files and sb_mode == "bwrap":
-                checks.append(Check(f"auth:{name}", "warn",
-                                    f"host auth file exists ({auth_files[0]}) but bwrap isolates $HOME — set env var(s) for {missing_provs or sorted(provs)}"))
-            else:
-                checks.append(Check(f"auth:{name}", "warn",
-                                    f"no provider API key in env for {missing_provs or sorted(provs) or ['default']}"))
+            problem = harnesses.key_problem(cfg)   # a login the CLI keeps under the home directory is never shown to a session, so only the environment counts
+            checks.append(Check(f"auth:{name}", "fail" if problem else "ok", problem or "the key of each provider in use is set"))
             unpriced = [m for m in sorted(_active_models(cfg)) if models.provider(m) != "anthropic" and models.price(m, cfg) is None]
             if unpriced:
                 checks.append(Check(f"prices:{name}", "warn",
@@ -166,105 +172,61 @@ def format_doctor(checks: list[Check]) -> str:
     return "\n".join(lines)
 
 
-def generate_local_config(*, preset: str = "deepseek-kimi", stack: str = "python",
+JUDGING = ("plan_review", "amend_judge", "review", "holdout", "holdout_arbiter", "holdout_support")   # the nodes that judge or check what another wrote
+PAIRS = {   # preset: (who writes, who implements, who judges, the writer's harness, the judge's harness); the families differ, which is the point
+    "deepseek-kimi": ("deepseek/deepseek-chat", "deepseek/deepseek-reasoner", "moonshot/kimi-k2.5", "opencode", "pi"),
+    "glm-kimi": ("zhipu/glm-5", "zhipu/glm-5", "moonshot/kimi-k2.5", "hermes", "pi"),
+}
+PRICES = {   # US dollars per million tokens: input, output, cached input. Starting values to be checked against the provider's page: the budget guard counts with them
+    "deepseek/deepseek-chat": (0.27, 1.10, 0.07), "deepseek/deepseek-reasoner": (0.55, 2.19, 0.14), "zhipu/glm-5": (0.50, 2.00, 0.10), "moonshot/kimi-k2.5": (0.60, 2.50, 0.15),
+}
+
+
+def _nodes(root: Path = ROOT) -> list[str]:
+    """Every node that `config.toml` names a model for. A local file is laid over that table key by key, so a preset for other models must name each one: a node it
+    leaves out would keep its Claude model on a harness that has no login for it."""
+    return list(tomllib.loads((root / "config.toml").read_text())["models"])
+
+
+def _claude_blocks(harness: str | None) -> tuple[str, str]:
+    return f'harness = "{harness or "claude"}"', "# The models are config.toml's; name here only what this machine changes.\n# [models]\n# implement = \"opus\""
+
+
+def _pair_blocks(preset: str, harness: str | None) -> tuple[str, str]:
+    writer, implementer, judge, writes_on, judges_on = PAIRS[preset]
+    nodes = _nodes()
+    judging = [n for n in nodes if n in JUDGING]
+    top = f'harness = "{harness or writes_on}"\njudge_separation = "family"'
+    tables = ["[harnesses]", *(f'{n} = "{judges_on}"' for n in judging), "", "# every node is named: one that is not would keep config.toml's Claude model", "[models]",
+              *(f'{n} = "{judge if n in JUDGING else implementer if n == "implement" else writer}"' for n in nodes), "", "# USD per million tokens: check them, the budget guard counts with them"]
+    for m in dict.fromkeys((writer, implementer, judge)):
+        i, o, c = PRICES[m]
+        tables += [f'[model_prices."{m}"]', f"input = {i:.2f}", f"output = {o:.2f}", f"cache_read = {c:.2f}", ""]
+    return top, "\n".join(tables).rstrip()
+
+
+def generate_local_config(*, preset: str = "claude", stack: str = "python",
                           harness: str | None = None, skills_dir: str = "") -> str:
     """Generate a ready-to-edit `config.local.toml` for AFK runs in Python, Go, or Kotlin."""
     if preset not in PRESETS:
         raise ValueError(f"unknown preset {preset!r} (have: {', '.join(PRESETS)})")
     if stack not in ("python", "go", "kotlin"):
         raise ValueError(f"unknown stack {stack!r} (have: python, go, kotlin)")
-    import json
     stack_skill = f"{stack}-afk"
     dirs_line = f"dirs = [{json.dumps(skills_dir)}]" if skills_dir else '# dirs = ["~/my-project-skills"]'
-
-    if preset == "claude":
-        h = harness or "claude"
-        model_block = f"""harness = "{h}"
-judge_separation = "auto"
-
-[models]
-default = "sonnet"
-implement = "sonnet"
-review = "opus"
-holdout = "opus"
-plan_review = "opus"
-"""
-    elif preset == "glm-kimi":
-        h = harness or "hermes"
-        model_block = f"""harness = "{h}"
-judge_separation = "family"
-review_panel = "auto"
-
-[harnesses]
-implement = "{h}"
-review = "pi"
-holdout = "pi"
-plan_review = "pi"
-
-[models]
-default = "zhipu/glm-5"
-implement = "zhipu/glm-5"
-review = "moonshot/kimi-k2.5"
-holdout = "moonshot/kimi-k2.5"
-plan_review = "moonshot/kimi-k2.5"
-holdout_arbiter = "moonshot/kimi-k2.5"
-
-[model_prices."zhipu/glm-5"]
-input = 0.50
-output = 2.00
-cache_read = 0.10
-
-[model_prices."moonshot/kimi-k2.5"]
-input = 0.60
-output = 2.50
-cache_read = 0.15
-"""
-    else:  # deepseek-kimi
-        h = harness or "opencode"
-        model_block = f"""harness = "{h}"
-judge_separation = "family"
-review_panel = "auto"
-
-[harnesses]
-implement = "{h}"
-review = "pi"
-holdout = "pi"
-plan_review = "pi"
-
-[models]
-default = "deepseek/deepseek-chat"
-implement = "deepseek/deepseek-reasoner"
-review = "moonshot/kimi-k2.5"
-holdout = "moonshot/kimi-k2.5"
-plan_review = "moonshot/kimi-k2.5"
-holdout_arbiter = "moonshot/kimi-k2.5"
-
-[model_prices."deepseek/deepseek-chat"]
-input = 0.27
-output = 1.10
-cache_read = 0.07
-
-[model_prices."deepseek/deepseek-reasoner"]
-input = 0.55
-output = 2.19
-cache_read = 0.14
-
-[model_prices."moonshot/kimi-k2.5"]
-input = 0.60
-output = 2.50
-cache_read = 0.15
-"""
+    harness_block, model_block = _claude_blocks(harness) if preset == "claude" else _pair_blocks(preset, harness)
 
     return f"""# Local machine configuration for software-factory (git-ignored).
 # Generated by `bin/factory init --preset {preset} --stack {stack}`.
 # Run `bin/factory doctor` to verify harnesses, sandbox, credentials, stacks, and skills.
 
-{model_block}
+# Keys without a table come first: below a [table] line they would belong to that table.
+{harness_block}
 budget_stop = "first"
 usage_limit_wait_s = 21600
 prevent_sleep = true
-max_parallel_issues = 1
 
+{model_block}
 [quality]
 require_stack = true
 # require_pbt = true   # enforce Hypothesis (Python) / rapid (Go) / Kotest (Kotlin) property tests

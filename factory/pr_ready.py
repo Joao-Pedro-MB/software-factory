@@ -4,15 +4,17 @@ Runs purely via read-only git plumbing (including `git merge-tree --write-tree` 
 without touching the working tree or index)."""
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
-from . import treecheck
+from . import safefs, treecheck
 
 _FACTORY_PREFIXES = (".factory/", "issues/", "docs/PRD.md", "docs/FACTORY-REPORT.md", "docs/decisions.md")
+_LOCKFILES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock", "Cargo.lock", "go.sum", "Gemfile.lock", "composer.lock", "gradle.lockfile"}
 _WIP_RE = re.compile(r"^(?:wip:|fixup!|squash!|tmp:)", re.IGNORECASE)
 _DCO_TRAILER_RE = re.compile(r"^signed-off-by:\s+.+<.+>\s*$", re.IGNORECASE | re.MULTILINE)
 
@@ -29,7 +31,7 @@ class ReadinessReport:
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, check=False)
+    return subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, errors="backslashreplace", check=False)
 
 
 def signoff_line(repo: Path) -> str:
@@ -70,7 +72,6 @@ def apply_dco_signoff(repo: Path, base_ref: str, branch_ref: str, signoff: str |
         else:
             changed = True
             new_msg = f"{msg}\n\n{line}" if msg else line
-        import os
         env = {**os.environ, "GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date}
         r = subprocess.run(
             ["git", "commit-tree", tree, "-p", parent],
@@ -93,39 +94,46 @@ def check_merge_readiness(
     branch_ref: str,
     *,
     require_dco: bool = False,
+    onto: str | None = None,
     max_files: int = 100,
     max_lines: int = 5000,
 ) -> ReadinessReport:
-    """Verify that `branch_ref` relative to `base_ref` is clean, minimal, conflict-free, and ready for a PR/MR."""
+    """Verify that `branch_ref` relative to `base_ref` is clean, minimal, conflict-free, and ready for a PR/MR. `onto`: the commit it will be
+    merged into (the base branch as it is now; `base_ref`, which the branch was made from, can never conflict with it)."""
     repo = Path(repo)
     problems: list[str] = []
 
     # 1. Diff numstat & leaked-path check
-    stat = _git(repo, "diff", "--numstat", f"{base_ref}..{branch_ref}")
+    stat = _git(repo, "diff", "--numstat", "-z", f"{base_ref}..{branch_ref}")   # -z: a name is as it is, never quoted
     if stat.returncode != 0:
         return ReadinessReport(ok=False, problems=(f"git diff failed: {stat.stderr.strip()}",))
 
     files: list[str] = []
-    ins, dels = 0, 0
-    for row in stat.stdout.splitlines():
-        parts = row.split("\t")
+    ins, dels, locked = 0, 0, 0   # `locked`: lines of lockfiles, which a tool writes and no reviewer reads
+    fields = iter(stat.stdout.split("\0"))
+    for row in fields:
+        parts = row.split("\t", 2)
         if len(parts) < 3:
             continue
-        a, d, path = parts[0], parts[1], parts[2]
+        a, d, path = parts
+        names = [path] if path else [next(fields), next(fields)]   # a rename: the old name and the new one follow
+        path = names[-1]
         files.append(path)
         if a.isdigit():
             ins += int(a)
         if d.isdigit():
             dels += int(d)
-        if path.startswith(_FACTORY_PREFIXES) or any(treecheck.protected_name(seg, False) for seg in path.split("/")):
-            problems.append(f"leaked factory/protected path in diff: {path}")
+        if path.rsplit("/", 1)[-1] in _LOCKFILES and a.isdigit() and d.isdigit():
+            locked += int(a) + int(d)
+        problems += [f"leaked factory/protected path in diff: {safefs.text(n)}" for n in names
+                     if n.startswith(_FACTORY_PREFIXES) or any(treecheck.protected_name(seg, False) for seg in n.split("/"))]
 
     if not files:
         problems.append("branch has zero changed files relative to base")
     if len(files) > max_files:
         problems.append(f"diff touches {len(files)} files (limit {max_files})")
-    if ins + dels > max_lines:
-        problems.append(f"diff changes {ins + dels} lines (limit {max_lines})")
+    if ins + dels - locked > max_lines:
+        problems.append(f"diff changes {ins + dels - locked} lines (limit {max_lines})")
 
     # 2. Commit hygiene check
     log = _git(repo, "log", "--no-merges", "--format=%H%x1f%s%x1f%b%x1e", f"{base_ref}..{branch_ref}")
@@ -145,7 +153,7 @@ def check_merge_readiness(
             problems.append(f"commit {sha} is missing required Signed-off-by (DCO)")
 
     # 3. Conflict-free mergeability check via `git merge-tree --write-tree` (in-memory, Git >= 2.38, never touches worktree)
-    mt = _git(repo, "merge-tree", "--write-tree", base_ref, branch_ref)
+    mt = _git(repo, "merge-tree", "--write-tree", onto or base_ref, branch_ref)
     if mt.returncode != 0 and "unknown option" in (mt.stderr or "").lower():
         merge_clean = True   # Git < 2.38: skip in-memory merge-tree check rather than false-failing
     else:
@@ -182,7 +190,7 @@ def render_pr_body(
             ref = f"#{ref}"
         lines.extend(["", f"Closes {ref}"])
     if test_evidence:
-        lines.extend(["", "## Verification", "```", test_evidence.strip()[:2500], "```"])
+        lines.extend(["", "## Verification", "", test_evidence.strip()[:2500]])
     files = list(files_changed)
     if files:
         shown = files[:25]

@@ -49,15 +49,16 @@ $operator_notes
      `Ran N test` or `Ran N tests`; a line that starts with `N passed` or with `=` signs and then
      `N passed` (optionally with `K failed, ` or similar before it); a line `Tests  N passed`; a line
      `Tests: ... N passed`; a line `test result: ok. N passed`; a line that starts with `# pass N` or
-     `ℹ pass N`. If the command prints none of these, give `test_count_regex`: a Python regular expression
+     `ℹ pass N`; Maven's total line of each module, `Tests run: N, Failures: 0, Errors: 0, Skipped: K` (run `mvn -B test`
+     without `-q`, which hides it; give no `test_count_regex` for it: the lines of the classes would be counted twice). If the command prints none of these, give `test_count_regex`: a Python regular expression
      with exactly ONE capture group that holds a number; it is applied to the whole output line by line
      (`^` matches at each line start) and the numbers of all its matches are added up. A count of 0 is red.
      A runner that prints no total, only a line for each passing test, needs a `test_count_regex` with NO
      capture group: each matching line then counts one. For `go test` that is `^--- PASS: ` and the command
      needs `-v` (without it a passing test prints nothing); a subtest line is indented and is not counted.
 
-   The Bash you may run here is limited (`python3`, `node`, `npm`, `npx`, `cargo`, `go`, `uv`, `pip`, `git`
-   reading commands and the usual file tools); anything else is denied at once. To list files use `ls`,
+   The Bash you may run here is limited (`python3`, `node`, `npm`, `npx`, `cargo`, `go`, `./gradlew`, `gradle`, `mvn`, `java`, `make`, `ruff`, `uv`,
+   `pip`, `git` reading commands and the usual file tools); anything else is denied at once. To list files use `ls`,
    `find . -type f` or `grep -rl`; `git ls-files` and `git -C <dir> ...` are denied (only `git status`,
    `git diff`, `git log` and `git show` run, from the working directory). The orchestrator runs the
    contract's commands itself when you are done and tells you what failed. So you may not be able to run

@@ -1,0 +1,10 @@
+{"type":"step_start","timestamp":1798045185879,"sessionID":"ses_1","part":{"id":"prt_1","sessionID":"ses_1","messageID":"msg_1","type":"step-start"}}
+{"type":"text","timestamp":1798045185883,"sessionID":"ses_1","part":{"id":"prt_1","sessionID":"ses_1","messageID":"msg_1","type":"text","text":"half an ans","time":{"start":1798045185881,"end":1798045185883}}}
+{"type":"step_finish","timestamp":1798045185885,"sessionID":"ses_1","part":{"id":"prt_1","sessionID":"ses_1","messageID":"msg_1","type":"step-finish","reason":"length","cost":0.0007304,"tokens":{"input":800,"output":100,"reasoning":0,"cache":{"read":200,"write":0}}}}
+{"type":"step_start","timestamp":1798045185898,"sessionID":"ses_1","part":{"id":"prt_1","sessionID":"ses_1","messageID":"msg_1","type":"step-start"}}
+{"type":"text","timestamp":1798045185901,"sessionID":"ses_1","part":{"id":"prt_1","sessionID":"ses_1","messageID":"msg_1","type":"text","text":"half an ans","time":{"start":1798045185899,"end":1798045185901}}}
+{"type":"step_finish","timestamp":1798045185902,"sessionID":"ses_1","part":{"id":"prt_1","sessionID":"ses_1","messageID":"msg_1","type":"step-finish","reason":"length","cost":0.0007304,"tokens":{"input":800,"output":100,"reasoning":0,"cache":{"read":200,"write":0}}}}
+{"type":"step_start","timestamp":1798045185914,"sessionID":"ses_1","part":{"id":"prt_1","sessionID":"ses_1","messageID":"msg_1","type":"step-start"}}
+{"type":"text","timestamp":1798045185925,"sessionID":"ses_1","part":{"id":"prt_1","sessionID":"ses_1","messageID":"msg_1","type":"text","text":"half an ans","time":{"start":1798045185924,"end":1798045185925}}}
+{"type":"step_finish","timestamp":1798045185926,"sessionID":"ses_1","part":{"id":"prt_1","sessionID":"ses_1","messageID":"msg_1","type":"step-finish","reason":"length","cost":0.0007304,"tokens":{"input":800,"output":100,"reasoning":0,"cache":{"read":200,"write":0}}}}
+{"type":"error","timestamp":1798045185935,"sessionID":"ses_1","error":{"type":"output-limit","message":"Response still truncated after two output token limit continuations"}}

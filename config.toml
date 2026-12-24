@@ -176,6 +176,7 @@ issues = "claude-sonnet-5-5"
 scaffold = "claude-sonnet-5-5"
 implement = "claude-sonnet-5-5"
 review = "claude-opus-5-5"
+diagnose = "claude-sonnet-5-5"  # a change run with --bug: reproduces the bug as a failing test and names its cause, before anything is planned
 survey = "claude-sonnet-5-5"    # a change run: reads the project, writes its contract and SURVEY.md (one session; none for a project the factory built)
 ship = "claude-haiku-5-5"
 holdout = "claude-opus-5-5"
@@ -364,6 +365,7 @@ implement = 1800
 review = 1200
 holdout_support = 300
 issue_prune = 300
+diagnose = 1800   # a bug run: runs the program and the tests until the bug happens
 survey = 600   # a change run's survey: it reads the project and writes two files
 
 # `factory new --profile cheap "..."` — a tracer-bullet run to check the

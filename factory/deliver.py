@@ -336,6 +336,8 @@ def verify_clean(ws: Path, clean_sha: str, *, target_tree: str, is_factory_path:
             if is_factory_path(ch.path) and len(problems) < treecheck.MAX_REPORTED:
                 problems.append(f"{row[0][:12]} differs from the owner's tree at a factory path: {safefs.text(ch.path)[:120]}")
     final = _commit(ws, rows[-1][0]).tree
-    own = set(treecheck.problems(gitops.tree_entries(ws, target_tree)))
-    problems += [f"the clean tree: {p}" for p in treecheck.problems(gitops.tree_entries(ws, final)) if p not in own]
+    base = gitops.tree_entries(ws, target_tree)
+    kept = treecheck.kept_files(base)
+    own = set(treecheck.problems(base, kept))
+    problems += [f"the clean tree: {p}" for p in treecheck.problems(gitops.tree_entries(ws, final), kept) if p not in own]
     return final, problems[:treecheck.MAX_REPORTED]

@@ -4,6 +4,7 @@ No test calls a model, the network or a real `systemd-inhibit` except the one th
 from __future__ import annotations
 
 import contextlib
+import errno
 import io
 import json
 import os
@@ -1201,6 +1202,68 @@ class A5_Config(tf.Base):
         path.write_text(text)
         self.assertIs(cli.load_config(path=path)["prevent_sleep"], True)
         self.assertIn("prevent_sleep", variants.PROTECTED)
+
+
+
+class ToldOnce(unittest.TestCase):
+    def test_a_run_that_is_taken_up_and_fails_before_any_node_is_told_again(self):
+        ctx = limit_ctx(Clock(), [])
+        state = {"node": "a", "steps": 1, "verdict_told": True, "retries": {}}
+        with mock.patch.object(Graph, "_verdict") as verdict:
+            state = Graph({"a": lambda c, s: END}, start="a").run(ctx, state, max_steps=0)
+            Graph({"a": lambda c, s: END}, start="a").run(ctx, state)   # taken up as it ended: not again
+        self.assertEqual((state["node"], verdict.call_count), ("FAILED", 1))
+
+
+class FullDisk(unittest.TestCase):
+    def test_no_space_in_a_node_is_the_machines_and_is_not_retried(self):
+        for code in (errno.ENOSPC, errno.EDQUOT):
+            calls: list[int] = []
+
+            def node(ctx, state, calls=calls, code=code):
+                calls.append(1)
+                raise OSError(code, "full")
+            ctx = limit_ctx(Clock(), [])
+            ctx.record_error = mock.Mock(side_effect=OSError(code, "full"))
+            state = Graph({"a": node}, start="a").run(ctx, {})
+            self.assertEqual((len(calls), state["node"], state.get("failure_machine"), state["failed_at"]), (1, "FAILED", True, "a"))
+            self.assertIn("--retry", state["failure"])
+
+
+
+class FullDiskFromGitAndOurWrites(unittest.TestCase):
+    def git(self, said: str):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(gitops, "_argv", lambda args: ["sh", "-c", f"echo \"{said}\" >&2; exit 128"]), \
+             mock.patch.object(gitops, "_policy", None), mock.patch.object(gitops, "_required", False):
+            gitops.git(Path(d), "add", "-A")
+
+    def test_gits_words_for_it_are_an_error_of_the_disk_also_through_an_orchestrated_call(self):
+        for said in ("fatal: unable to write loose object file: No space left on device", "error: file write error (Disk quota exceeded)"):
+            with self.assertRaises(OSError) as got:
+                self.git(said)
+            self.assertIn(got.exception.errno, (errno.ENOSPC, errno.EDQUOT))
+
+            @gitops.orchestrated
+            def step(said=said):
+                self.git(said)
+            with self.assertRaises(OSError):
+                step()
+        with self.assertRaises(RuntimeError):
+            self.git("error: pathspec 'x: No space left on device' did not match")
+
+    def test_a_document_that_cannot_be_written_for_it_is_no_error_of_the_session(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(nodes.safefs, "write", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+            with self.assertRaises(OSError):
+                nodes.put(Path(d), Path(d) / "a.md", "x")
+
+    def test_the_same_words_in_the_output_of_a_test_run_are_retried_like_any_red(self):
+        calls: list[int] = []
+
+        def node(ctx, state):
+            calls.append(1)
+            raise tf.nodes.NodeError("RED: OSError: [Errno 28] No space left on device")
+        state = Graph({"a": node}, start="a").run(limit_ctx(Clock(), []), {})
+        self.assertEqual((len(calls) > 1, state.get("failure_machine")), (True, None))
 
 
 if __name__ == "__main__":

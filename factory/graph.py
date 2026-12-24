@@ -7,7 +7,9 @@ the graph can run forever.
 """
 from __future__ import annotations
 
+import contextlib
 import copy
+import errno
 import time
 from typing import Callable
 
@@ -58,6 +60,8 @@ class Graph:
 
     def run(self, ctx, state: dict, max_steps: int = 300) -> dict:
         state.setdefault("node", self.start)
+        if state["node"] not in TERMINAL:   # the run goes on (a resume with --retry, say): however it ends this time is told
+            state.pop("verdict_told", None)
         state.setdefault("retries", {})
         state.setdefault("last_error", {})
         state.setdefault("history", [])
@@ -120,9 +124,16 @@ class Graph:
                 # OSError, its strerror): its message can hold a path, and this text reaches state.json, run.log and
                 # the retried node's prompt, where the holdout store's path must never appear.
                 if not isinstance(e, NodeError) and (record := getattr(ctx, "record_error", None)):
-                    record(node, e)   # the full traceback, for the operator only: an orchestrator bug must not hide
+                    with contextlib.suppress(OSError):   # a full disk must not stop the failure from being recorded below
+                        record(node, e)   # the full traceback, for the operator only: an orchestrator bug must not hide
                 msg = text(e) if isinstance(e, NodeError) else (
                     f"unexpected {type(e).__name__}" + (f": {text(e.strerror)}" if isinstance(e, OSError) and e.strerror else ""))
+                if isinstance(e, OSError) and e.errno in (errno.ENOSPC, errno.EDQUOT):
+                    self._end(ctx, node, started, state, error=msg)
+                    self._give_back(state, counted)
+                    self._fail(ctx, state, f"{node}: stopped for the environment, not for the build: the disk is full; free space, then continue with "
+                               f"`factory resume {state.get('slug', '<run>')} --retry`", machine=True)
+                    break
                 transient = isinstance(e, NodeError) and getattr(e, "transient", False)
                 if transient and getattr(e, "fault", "") == "sandbox":   # the sandbox wrapper could not start a command: the node runs again from its start, and takes no attempt of the issue with it
                     self._give_back(state, counted)
@@ -211,7 +222,9 @@ class Graph:
         try:
             if state["node"] in TERMINAL:
                 ctx.checkpoint(state)   # persist terminal state (e.g. FAILED) before notify/retro can be interrupted
-                self._verdict(ctx, state)
+                if not state.get("verdict_told"):   # a run taken up after its end (for its pull request, say) is not announced again
+                    self._verdict(ctx, state)
+                    state["verdict_told"] = True
         finally:
             timings.tick(ctx, state)
             ctx.checkpoint(state)

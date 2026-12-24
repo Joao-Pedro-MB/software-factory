@@ -1,0 +1,26 @@
+{"type": "system", "subtype": "init", "model": "deepseek-v4-pro", "session_id": "", "timestamp": 1798045198969}
+{"type": "text", "text": "ha", "timestamp": 1798045202558}
+{"type": "text", "text": "lf", "timestamp": 1798045202558}
+{"type": "text", "text": " a", "timestamp": 1798045202558}
+{"type": "text", "text": "n ", "timestamp": 1798045202558}
+{"type": "text", "text": "an", "timestamp": 1798045202558}
+{"type": "text", "text": "s", "timestamp": 1798045202559}
+{"type": "text", "text": "ha", "timestamp": 1798045202570}
+{"type": "text", "text": "lf", "timestamp": 1798045202570}
+{"type": "text", "text": " a", "timestamp": 1798045202570}
+{"type": "text", "text": "n ", "timestamp": 1798045202570}
+{"type": "text", "text": "an", "timestamp": 1798045202570}
+{"type": "text", "text": "s", "timestamp": 1798045202571}
+{"type": "text", "text": "ha", "timestamp": 1798045202578}
+{"type": "text", "text": "lf", "timestamp": 1798045202579}
+{"type": "text", "text": " a", "timestamp": 1798045202579}
+{"type": "text", "text": "n ", "timestamp": 1798045202579}
+{"type": "text", "text": "an", "timestamp": 1798045202579}
+{"type": "text", "text": "s", "timestamp": 1798045202579}
+{"type": "text", "text": "ha", "timestamp": 1798045202588}
+{"type": "text", "text": "lf", "timestamp": 1798045202588}
+{"type": "text", "text": " a", "timestamp": 1798045202588}
+{"type": "text", "text": "n ", "timestamp": 1798045202588}
+{"type": "text", "text": "an", "timestamp": 1798045202588}
+{"type": "text", "text": "s", "timestamp": 1798045202588}
+{"type": "result", "session_id": "local-00000000", "exit_code": 1, "text": "half an ans\nhalf an ans\nhalf an ans\nhalf an ans", "tokens": {"input": 0, "output": 0, "total": 0, "cache_read": 0, "cache_write": 0}, "duration_ms": 3640, "error": "Response remained truncated after 4 continuation attempts", "timestamp": 1798045202610}

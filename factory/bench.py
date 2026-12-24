@@ -315,7 +315,7 @@ PARTIAL_CODES = (("holdout_fail", r"\d+ holdout scenario\(s\) fail"), ("holdout_
                  ("blocked", r"\d+ issue\(s\) blocked$"), ("open", r"\d+ issue\(s\) open$"), ("deferred", r"\d+ issue\(s\) deferred$"),
                  ("unclaimed", r"\d+ acceptance criteria claimed by no issue"), ("review_cap", r"the review ended at its round cap"),
                  ("review_budget", r"the review stopped for budget"),
-                 ("undiscriminated", r"\d+ change criteria have no hidden check"), ("no_regression_suite", r"the change keeps behaviour but nothing checked"),
+                 ("undiscriminated", r"\d+ change criteria have no hidden check"), ("bug_unfixed", r"the reproduction of the bug (?:still fails|is not run)"), ("no_regression_suite", r"the change keeps behaviour but nothing checked"),
                  ("dropped_edits", r"\d+ change\(s\) to files of the owner's that this run cannot deliver"), ("clean_scenarios", r"\d+ hidden scenario\(s\) pass on the work branch and fail on the delivered tree"),
                  ("clean_red", r"the delivered tree does not pass the project's tests"), ("clean_unsound", r"the delivered tree is not sound"))
 PARTIAL_NAMES = frozenset({"other", *(c for c, _ in PARTIAL_CODES)})

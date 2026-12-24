@@ -35,11 +35,13 @@ ORCHESTRATOR_DIRS = (b"docs", b"issues", b".factory")
 # cannot plant the configuration of a harness a later session runs on. Read from the installed CLIs: Pi and Hermes load
 # `AGENTS.override.md` before `AGENTS.md` and skills from `.agents/skills`, Hermes loads `.hermes.md`, `HERMES.md` and `.cursor/rules`. `sandbox.INSTRUCTION_NAMES` and `INSTRUCTION_DIRS`
 # are these same tuples: one definition.
+# Of them, `OWN_FILE_NAMES` are loaded by none of the CLIs the factory runs: one the project already has is just a file of the project (`kept_files`).
 PROTECTED_DIR_NAMES = (".claude", ".opencode", ".pi", ".hermes", ".agents", ".cursor")
 PROTECTED_FILE_NAMES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".mcp.json", "opencode.json", "opencode.jsonc",
                         "CONVENTIONS.md", "GEMINI.md", ".cursorrules", "AGENTS.override.md", ".hermes.md", "HERMES.md")
 PROTECTED_DIRS = set(PROTECTED_DIR_NAMES)
 PROTECTED_FILES = set(PROTECTED_FILE_NAMES)
+OWN_FILE_NAMES = ("CONVENTIONS.md",)
 
 
 @dataclass(frozen=True)
@@ -61,6 +63,7 @@ def _fold(name: str) -> str:
 
 _FOLDED_FILES = {_fold(n) for n in PROTECTED_FILES}
 _FOLDED_DIRS = {_fold(n) for n in PROTECTED_DIRS}
+_FOLDED_OWN = {_fold(n) for n in OWN_FILE_NAMES}
 
 
 def protected_name(name: str, is_dir: bool) -> bool:
@@ -109,8 +112,30 @@ def _leaves(link: Entry, by_path: dict[bytes, Entry]) -> bool:
     return False
 
 
+def _bytecode(name: str) -> bool:
+    f = _fold(name)
+    return f == "__pycache__" or f.endswith((".pyc", ".pyo"))
+
+
+def kept_files(entries: Iterable[Entry]) -> dict[bytes, tuple[int, str | None]]:
+    """`path -> (mode, object id)` of the files and links of a change run's base listing that the run may hold although their name is protected
+    (`OWN_FILE_NAMES`): what `offending` takes as `kept`. Not one below a protected or bytecode name (it goes with that directory), at `issues/` or
+    `.factory/` (the factory's paths) or a link that leaves the tree: intake removes those, as it always has."""
+    es = list(entries)
+    by_path = {e.path: e for e in es}
+    out: dict[bytes, tuple[int, str | None]] = {}
+    for e in es:
+        parts = e.path.split(b"/")
+        if (e.mode in (REG, EXEC, LINK) and _fold(os.fsdecode(parts[-1])) in _FOLDED_OWN and parts[0] not in (b"issues", b".factory")
+                and not any(protected_name(n, True) or _bytecode(n) for n in map(os.fsdecode, parts[:-1]))
+                and not (e.mode == LINK and _leaves(e, by_path))):
+            out[e.path] = (e.mode, e.oid)
+    return out
+
+
 # The reasons `offending` gives, one text each: `problems` prints them as they are, and `change.set_aside_plan` sorts the offenders by them.
 R_PROTECTED = "protected path (instruction and settings files and directories of coding agents, such as .claude/, CLAUDE.md and AGENTS.md, are off limits)"
+R_KEPT = "protected path (a file of the project that must stay exactly as it was: put it back, do not change, move or delete it)"
 R_BYTECODE = "bytecode (__pycache__, .pyc, .pyo)"
 R_ORCHESTRATOR_DIR = "a path the orchestrator writes into must be a directory (not a file, link or submodule)"
 R_GITLINK = "a submodule or nested repository (gitlink)"
@@ -121,10 +146,12 @@ R_CONTRACT = "the contract must be a regular, non-executable file"
 R_LEAVES = "link that is absolute, too long or leaves the tree"
 
 
-def offending(entries: Iterable[Entry]) -> list[tuple[bytes, str]]:
+def offending(entries: Iterable[Entry], kept: dict[bytes, tuple[int, str | None]] | None = None) -> list[tuple[bytes, str]]:
     """Every path of the listing that breaks a rule, with the reason, in listing order and each pair once, with no cap. A protected name or
     bytecode is reported at the first component that is one (`.claude` for `.claude/settings.json`, and again at each deeper component that is
-    one); every other rule at the entry itself. `problems` is this list as lines; `change.set_aside_plan` is the other reader. Pure."""
+    one); every other rule at the entry itself. `kept` (`kept_files` of the base): a path in it is not reported for its name, and is reported when
+    the listing lacks it or has it otherwise. `problems` is this list as lines; `change.set_aside_plan` is the other reader. Pure."""
+    kept = kept or {}
     es = list(entries)
     by_path = {e.path: e for e in es}
     out: list[tuple[bytes, str]] = []
@@ -142,10 +169,9 @@ def offending(entries: Iterable[Entry]) -> list[tuple[bytes, str]]:
             last = i == len(parts) - 1
             is_dir = not last or e.mode in (DIR, LINK, GITLINK)
             name = os.fsdecode(comp)
-            if protected_name(name, is_dir):
+            if protected_name(name, is_dir) and not (last and prefix in kept):
                 add(R_PROTECTED, prefix)
-            f = _fold(name)
-            if f == "__pycache__" or f.endswith((".pyc", ".pyo")):
+            if _bytecode(name):
                 add(R_BYTECODE, prefix)
         if len(parts) == 1 and e.path in ORCHESTRATOR_DIRS and e.mode != DIR:
             add(R_ORCHESTRATOR_DIR, e.path)
@@ -161,15 +187,19 @@ def offending(entries: Iterable[Entry]) -> list[tuple[bytes, str]]:
             add(R_CONTRACT, e.path)
         if e.mode == LINK and _leaves(e, by_path):
             add(R_LEAVES, e.path)
+    for path, was in kept.items():
+        e = by_path.get(path)
+        if e is None or (e.mode, e.oid) != was:
+            add(R_KEPT, path)
     return out
 
 
-def problems(entries: Iterable[Entry]) -> list[str]:
+def problems(entries: Iterable[Entry], kept: dict[bytes, tuple[int, str | None]] | None = None) -> list[str]:
     """Why this tree must not be committed: one line per reason, at most MAX_REPORTED, in listing order. Empty when
     it may be."""
     out: list[str] = []
     seen: set[str] = set()
-    for path, reason in offending(entries):
+    for path, reason in offending(entries, kept):
         line = f"{reason}: {_clip(path)}"
         if line not in seen:
             seen.add(line)

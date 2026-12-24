@@ -11,7 +11,8 @@ to know is in this repository (start with `docs/` and `issues/`).
   then `.venv/bin/pip install ...`); Node deps via `npm install` in this directory.
 - Prefer the standard library and very few dependencies.
 - Never skip, delete or weaken tests to make them pass. The orchestrator re-runs
-  the tests itself and rejects new skip/xfail markers and drops in the test count.
+  the tests itself and rejects new skip/xfail markers (a change to an existing project says which it allows) and drops in the test count.
+  Never replace a skip with an early return: that test passes without testing anything.
 $research_rule- Write only the files your step names. The orchestrator discards the whole
   attempt if a planning step changes any other file.
 $bash_rule- Finish by returning the requested structured output.

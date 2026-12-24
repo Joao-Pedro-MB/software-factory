@@ -131,10 +131,10 @@ contract check and the stack check, the gate, in order:
    `config.toml` replaces a stack's minimum by metric name (`coverage = 70`); a name no stack metric has is ignored.
 5. **Markers.** Added lines are scanned (Markdown files exempt, and the stack's own files too: they are pinned) with the built-in
    skip/xfail pattern and the stack's `skip_markers` (`new skip/xfail markers added:`), and with its `suppress_markers`
-   (`new suppression markers added ...`), each listing up to 10 `file: line` hits. `skip_markers` apply to every added line; `test_markers` (reported under the
+   (`new suppression markers added ...`), each listing up to 10 `file: line` hits (every added skip line is one: none is excused). `skip_markers` apply to every added line; `test_markers` (reported under the
    same heading) only to the added lines of a file that is a test by the stack's `test_paths` (without it `gitops.TEST_PATH`): words that are honest in the
    composition root or an adapter (`sys.exit(main())`, `atexit`, `os.exec*`, `syscall.Kill`, `os.NewFile`, `exitProcess(0)`) are refused in a test only, where they change what the runner reports. For a build with a stack each added line is first NFKC-normalised (Python
-   folds identifiers that way, so `@pytest.mark.ｓkip` with a fullwidth letter is a skip); a build without a stack is scanned as it always was.
+   folds identifiers that way, so `@pytest.mark.ｓkip` with a fullwidth letter is a skip); `factory new` without a stack reads them as written.
    Where a stage's output holds a line its `refuse` patterns name, that stage is red before the count is read.
 
 **What an added line is.** `gitops.added_between` reads each changed file as git's two blobs, the baseline's and the new tree's (raw `diff-tree -r -z`

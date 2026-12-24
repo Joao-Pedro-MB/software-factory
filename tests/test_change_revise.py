@@ -179,6 +179,31 @@ class Continues(ReviseBase):
         self.assertEqual(sh(self.target, "rev-parse", "refs/heads/factory/farewell-rev1-partial^"), self.first_sha)
 
 
+class Conventions(ReviseBase):
+    """The project's own CONVENTIONS.md is one of its files in a revision and a refresh too."""
+
+    def setUp(self):
+        super().setUp()
+        (self.target / "CONVENTIONS.md").write_text("use tabs\n")
+        sh(self.target, "add", "-f", "CONVENTIONS.md")
+        sh(self.target, "commit", "-q", "-m", "conventions")
+        self.before = self.snapshot(self.target)
+
+    def test_a_revision_and_a_refresh_that_brings_the_owners_new_one_end_complete(self):
+        self.first()
+        self.assertEqual(self.revise(), 0, self.out + self.err)
+        self.assertEqual(sh(self.target, "show", f"{BRANCH}:CONVENTIONS.md"), "use tabs")
+        (self.target / "CONVENTIONS.md").write_text("use spaces\n")
+        sh(self.target, "commit", "-q", "-am", "the owner changes the conventions")
+        self.slug = "farewell-ref2"
+        self.addCleanup(shutil.rmtree, sandbox.export_root(self.cfg, self.cws(self.slug)), True)
+        kept = tc.scenario("US-3.1", "python3 -c \"from app import greet; print(greet('a'))\"", {"exit_code": 0, "stdout_contains": ["hello a"]})
+        prd = "Kind: chore\nChanges: none\n\n# PRD\n\n## Stories\n\n- US-3.1: the project's test command exits 0 with at least 3 tests\n"
+        script = self.script(implement=lambda ws, n: {"done": True, "summary": "nothing to do"}, holdout=tc.writer(kept), prd=tc.prd_writer(prd), review=ts.REVIEW_OK)
+        self.assertEqual(self.main("change", "--refresh", "factory/farewell", str(self.target), script=script), 0, self.out + self.err)
+        self.assertEqual(sh(self.target, "show", f"{BRANCH}:CONVENTIONS.md"), "use spaces")
+
+
 class Refresh(ReviseBase):
     def setUp(self):
         super().setUp()

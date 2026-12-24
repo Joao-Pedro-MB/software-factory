@@ -76,7 +76,48 @@ class NumericRegexWithoutAGroup(unittest.TestCase):
         self.assertIsNone(gate.count_tests("nothing\n", None))
 
 
+class SurefireTotals(unittest.TestCase):
+    """Maven Surefire: the total line of each module, less what failed or was skipped."""
+
+    CLASS = "[INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 1, Time elapsed: 0.05 s -- in B\n"
+
+    def total(self, run, failed=0, errors=0, skipped=0, prefix="[INFO] ", tail=""):
+        return f"{prefix}Tests run: {run}, Failures: {failed}, Errors: {errors}, Skipped: {skipped}{tail}\n"
+
+    def test_the_totals_of_the_modules_are_summed_less_what_did_not_pass(self):
+        for label, out, count in (("no skip", self.CLASS + self.total(9), 9),
+                                  ("one skip, a warning line", self.CLASS + self.total(9, skipped=1, prefix="[WARNING] "), 8),
+                                  ("two modules", self.total(3) + self.CLASS + self.total(9, skipped=1, prefix="[WARNING] "), 11),
+                                  ("timestamp", self.total(4, prefix="12:00:01.5 [INFO] "), 4),
+                                  ("flakes", self.total(4, tail=", Flakes: 2"), 4),
+                                  ("all skipped", self.total(4, skipped=4), 0),
+                                  ("gradle", "22 tests completed, 0 failed\n", 22),
+                                  ("pytest", "==== 7 passed, 1 skipped in 0.1s ====\n", 7),
+                                  ("jest", "Tests:       1 skipped, 6 passed, 7 total\n", 6)):
+            with self.subTest(label):
+                self.assertEqual(gate.count_tests(out, None), count)
+
+    def test_all_skipped_is_red_and_so_is_exit_0_with_failures_and_a_contracts_regex_keeps_its_meaning(self):
+        import tempfile
+
+        def run(out, **contract):
+            with tempfile.TemporaryDirectory() as t:
+                Path(t, "out").write_text(out)
+                return gate.run_gate(Path(t), contract={"test_cmd": "cat out", **contract}, min_count=0, timeout=20)
+        self.assertEqual(run(self.total(4, skipped=4)).reason, "zero tests ran")
+        for failed in (self.total(9, failed=1), self.total(2, errors=2), self.total(3) + self.total(9, failed=1, prefix="[ERROR] ")):
+            got = run(failed)
+            self.assertEqual((got.ok, got.tests_failed), (False, True), got.reason)
+            self.assertIn("exited 0", got.reason)
+        self.assertEqual(run("done 12\n" + self.total(9), test_count_regex=r"done (\d+)").count, 12)
+
+
 class SurveyPromptAndStop(tc.ChangeBase):
+    def test_the_survey_prompt_names_mavens_total_line_without_q_and_without_a_regex(self):
+        text = " ".join((Path(tc.__file__).resolve().parent.parent / "prompts" / "survey.md").read_text().split())
+        for said in ("Tests run: N, Failures: 0, Errors: 0, Skipped: K", "without `-q`", "no `test_count_regex` for it"):
+            self.assertIn(said, text)
+
     def test_the_survey_prompt_tells_what_to_do_for_a_runner_with_no_total_and_how_to_list_files(self):
         text = (Path(tc.__file__).resolve().parent.parent / "prompts" / "survey.md").read_text()
         self.assertIn("prints no total", text)

@@ -1,98 +1,45 @@
-"""Model-specific reliability guards for DeepSeek, Kimi (Moonshot), and GLM (Zhipu/Z.ai).
-
-Pure functions over model name, node name, and config: no I/O, no global state."""
+"""Per-node limits a session's CLI is configured with: the operator's `[max_completion_tokens]` and `[max_turns]`, and defaults for Kimi, whose API reserves the whole
+output limit against the account's rate limit and which goes on for hundreds of tool calls when nothing stops it. Pure functions."""
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 from .. import models
 
-# Default per-node max_completion_tokens for Kimi (Moonshot reserves max_completion_tokens up front
-# against its TPM quota, while thinking models need enough headroom for reasoning_content + content).
-KIMI_DEFAULT_MAX_TOKENS_PLAN = 16384
-KIMI_DEFAULT_MAX_TOKENS_CODE = 32768
-KIMI_DEFAULT_MAX_TURNS_PLAN = 60
-KIMI_DEFAULT_MAX_TURNS_CODE = 150
-
+KIMI_MAX_TOKENS = {True: 32768, False: 16384}   # by whether the node writes code
+KIMI_MAX_TURNS = {True: 150, False: 60}
 CODE_NODES = frozenset({"scaffold", "implement", "ship"})
+TABLES = {"max_completion_tokens": 1_000_000, "max_turns": 10_000}   # the largest value of each
 
 
 @dataclass(frozen=True)
-class ModelGuards:
-    family: str
-    retry_empty_json: bool = False          # DeepSeek: whitespace-only JSON with finish_reason="stop"
-    no_thinking_with_json_object: bool = False  # DeepSeek: never combine thinking + response_format=json_object
-    no_tools_with_json_object: bool = False     # GLM: never combine tools + response_format=json_object
-    preserve_reasoning_content: bool = False    # DeepSeek, Kimi, GLM: echo reasoning_content in multi-turn tool loops
-    clear_thinking: bool | None = None          # GLM: pass clear_thinking=false across agent turns
-    tool_stream: bool = False                   # GLM: pass tool_stream=true when streaming tool calls
-    temperature_lock: bool = False              # Kimi: thinking mode locks temperature=1.0, rejects penalty overrides
-    max_completion_tokens: int | None = None    # Kimi: sized per node to avoid TPM reservation starvation
-    max_turns: int | None = None                # Kimi: external turn cap (trained for 200-300+ tool calls)
-    prompt_cache_tail: bool = True              # Keep static prompt prefix at top, volatile context at tail
+class Limits:
+    max_completion_tokens: int | None = None
+    max_turns: int | None = None
 
 
-def _configured_int(table: object, node: str, default: int | None) -> int | None:
-    if isinstance(table, dict):
+def configured(cfg: dict | None, table: str, node: str) -> int | None:
+    """The operator's own value for `node` (its entry, else `default`), None when there is none."""
+    entries = (cfg or {}).get(table)
+    if isinstance(entries, dict):
         for key in (node, "default"):
-            val = table.get(key)
+            val = entries.get(key)
             if isinstance(val, int) and not isinstance(val, bool) and val > 0:
                 return val
-    return default
+    return None
 
 
-def for_model(model: str, node: str = "", cfg: dict | None = None) -> ModelGuards:
-    """Return the reliability guards for `model` on `node`."""
-    fam = models.family(model) or ""
-    cfg = cfg or {}
-    is_code = node in CODE_NODES
-    max_tok_cfg = _configured_int(cfg.get("max_completion_tokens"), node, None)
-    max_turns_cfg = _configured_int(cfg.get("max_turns"), node, None)
-
-    if fam == "deepseek":
-        return ModelGuards(
-            family=fam,
-            retry_empty_json=True,
-            no_thinking_with_json_object=True,
-            preserve_reasoning_content=True,
-            max_completion_tokens=max_tok_cfg,
-            max_turns=max_turns_cfg,
-        )
-    if fam == "kimi":
-        return ModelGuards(
-            family=fam,
-            preserve_reasoning_content=True,
-            temperature_lock=True,
-            max_completion_tokens=max_tok_cfg or (KIMI_DEFAULT_MAX_TOKENS_CODE if is_code else KIMI_DEFAULT_MAX_TOKENS_PLAN),
-            max_turns=max_turns_cfg or (KIMI_DEFAULT_MAX_TURNS_CODE if is_code else KIMI_DEFAULT_MAX_TURNS_PLAN),
-        )
-    if fam == "glm":
-        return ModelGuards(
-            family=fam,
-            no_tools_with_json_object=True,
-            preserve_reasoning_content=True,
-            clear_thinking=False,
-            tool_stream=True,
-            max_completion_tokens=max_tok_cfg,
-            max_turns=max_turns_cfg,
-        )
-    return ModelGuards(
-        family=fam,
-        max_completion_tokens=max_tok_cfg,
-        max_turns=max_turns_cfg,
-    )
-
-
-def is_empty_json_glitch(text: str, finish_reason: str = "", guards: ModelGuards | None = None) -> bool:
-    """True when DeepSeek returns empty or whitespace-only text with finish_reason=='stop' (known JSON failure mode)."""
-    if guards is None or not guards.retry_empty_json:
-        return False
-    return (not text or not text.strip()) and finish_reason in ("", "stop", "end_turn")
+def limits_for(model: str, node: str = "", cfg: dict | None = None) -> Limits:
+    tokens, turns = configured(cfg, "max_completion_tokens", node), configured(cfg, "max_turns", node)
+    if models.family(model) == "kimi":
+        code = node in CODE_NODES
+        tokens, turns = tokens or KIMI_MAX_TOKENS[code], turns or KIMI_MAX_TURNS[code]
+    return Limits(tokens, turns)
 
 
 def check_config(cfg: dict) -> str | None:
     """Validate optional `[max_completion_tokens]` and `[max_turns]` tables in `config.toml`."""
-    for key, hi in (("max_completion_tokens", 1_000_000), ("max_turns", 10_000)):
+    for key, hi in TABLES.items():
         table = cfg.get(key)
         if table is None:
             continue

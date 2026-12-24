@@ -16,7 +16,7 @@ from pathlib import Path
 from unittest import mock
 
 import test_factory as tf
-from factory import change, cli, gitops, holdout, holdoutfiles, nodes, sandbox, treecheck
+from factory import change, cli, deliver, gate, gitops, holdout, holdoutfiles, nodes, sandbox, treecheck
 from factory.graph import FAILED, RunStopped
 
 D, F, X, L, G = treecheck.DIR, treecheck.REG, treecheck.EXEC, treecheck.LINK, treecheck.GITLINK
@@ -110,9 +110,9 @@ class SetAside(unittest.TestCase):
 
     def test_the_instruction_files_of_other_harnesses_are_set_aside_like_claude_md(self):
         """An existing project may hold `GEMINI.md` or `.cursorrules`: intake takes them out of the work tree (they come back on the clean branch), never refuses the run."""
-        names = ["GEMINI.md", "sub/CONVENTIONS.md", "opencode.json", "x/opencode.jsonc", ".cursorrules", ".opencode/a.json", ".pi/s", "d/.hermes/c", "AGENTS.override.md", "HERMES.md", ".agents/skills/s/SKILL.md", ".cursor/rules/r.mdc"]
+        names = ["GEMINI.md", "opencode.json", "x/opencode.jsonc", ".cursorrules", ".opencode/a.json", ".pi/s", "d/.hermes/c", "AGENTS.override.md", "HERMES.md", ".agents/skills/s/SKILL.md", ".cursor/rules/r.mdc"]
         remove, move, refuse = self.plan([*listing(*names, "app.py"), entry("GEMINI.md.bak")])
-        self.assertEqual(sorted(remove), sorted(["GEMINI.md", "sub/CONVENTIONS.md", "opencode.json", "x/opencode.jsonc", ".cursorrules", ".opencode", ".pi", "d/.hermes", "AGENTS.override.md", "HERMES.md", ".agents", ".cursor"]))
+        self.assertEqual(sorted(remove), sorted(["GEMINI.md", "opencode.json", "x/opencode.jsonc", ".cursorrules", ".opencode", ".pi", "d/.hermes", "AGENTS.override.md", "HERMES.md", ".agents", ".cursor"]))
         self.assertEqual((move, refuse), ([], []))
 
     def test_what_is_under_a_removed_path_is_only_removed(self):
@@ -207,6 +207,7 @@ EXTRAS = {
     "issue": ("issues/001-x.md", "# the owner's own tracker\n"),
     "pyc": ("__pycache__/x.pyc", "\0\0"),
     "pyproject": ("pyproject.toml", "[project]\nname = 'app'\ndependencies = ['requests>=2.31']\n"),
+    "keepdir": ("tests/data.txt", "x\n"),   # a test directory that is never left empty
     "othertest": ("tests/test_other.py", "import unittest\n\n\nclass O(unittest.TestCase):\n    def test_one(self):\n        self.assertTrue(True)\n"),
 }
 
@@ -459,6 +460,27 @@ class Clone(ChangeBase):
         self.assertFalse((self.root / "hook-ran").exists())
         self.assertFalse((self.root / "fsmonitor-ran").exists())
         self.assertEqual(sh(ws, "config", "--local", "--get", "core.fsmonitor", check=False), "")
+
+    def test_a_clone_that_fails_is_told_apart_from_what_is_refused(self):
+        real = gitops.host_git
+
+        def full(cwd, *args, **kw):
+            return (128, b"", "No space left on device") if args[0] == "clone" else real(cwd, *args, **kw)
+        with mock.patch.object(gitops, "host_git", full), self.assertRaises(change.NotCloned) as got:
+            change.prepare(self.cfg, "add a farewell", str(self.target))
+        self.assertIn("full disk", str(got.exception))
+        self.assertNotIn("reachable", str(got.exception))
+
+        def slow(cwd, *args, **kw):
+            if args[0] == "rev-parse":
+                raise RuntimeError("git rev-parse timed out after 900s")
+            return real(cwd, *args, **kw)
+        with mock.patch.object(gitops, "host_git", slow), self.assertRaises(change.NotCloned):
+            change.prepare(self.cfg, "add a farewell", str(self.target))
+        (self.target / ".git" / "shallow").write_text(sh(self.target, "rev-parse", "HEAD") + "\n")
+        with self.assertRaises(change.Refused) as got:
+            change.prepare(self.cfg, "add a farewell", str(self.target))
+        self.assertNotIsInstance(got.exception, change.NotCloned)
 
     def test_the_state_says_what_the_run_is(self):
         ws, state = change.prepare(self.cfg, "add a farewell", str(self.target), slug="bye", profile="cheap", budget=3.5)
@@ -984,10 +1006,54 @@ class SurveyRun(ChangeBase):
         self.assertEqual(self.llm.calls.count("survey"), 2)
         told = [p for n, p in self.llm.prompts if n == "survey"][1]
         self.assertIn("app.py", told)
-        self.assertIn("docs/extra.md", told)
+        self.assertIn("may not add them: docs/extra.md", told)   # a new file that is no test is removed, and is not what failed the try
         self.assertIn("may write only", told)
         self.assertEqual(sh(self.cws(), "show", "HEAD:app.py"), APP.strip())
         self.assertFalse((self.cws() / "docs/extra.md").exists())
+
+    def test_what_a_test_run_leaves_behind_is_removed_and_said_and_fails_nothing(self):
+        base = surveyor()
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "keep").write_text("x\n")
+
+        def survey(ws, n):
+            out = base(ws, n)
+            tf.write(ws, ".coverage", "x\n")
+            tf.write(ws, "junit.xml", "<x/>\n")
+            (ws / "report").symlink_to(outside)
+            return out
+        self.assertEqual(self.go(script=self.script(survey=survey)), 3, self.out + self.err)
+        self.assertEqual(self.llm.calls.count("survey"), 1)
+        self.assertFalse({".coverage", "junit.xml", "report"} & self.tracked())
+        self.assertFalse((self.cws() / "junit.xml").exists())
+        self.assertTrue((outside / "keep").exists())
+        self.assertIn("removed what the session left behind", self.out)
+
+    def test_the_next_try_is_told_what_was_removed_that_the_command_needed(self):
+        base = surveyor("sh run_tests.sh")
+
+        def survey(ws, n):
+            tf.write(ws, "run_tests.sh", "python3 -m unittest discover -s tests\n")
+            return base(ws, n)
+        self.go(script=self.script(survey=survey))
+        self.assertIn("may not add them: run_tests.sh", [p for n, p in self.llm.prompts if n == "survey"][1])
+
+    def test_a_deleted_file_or_a_new_protected_one_still_fails_the_survey(self):
+        base = surveyor()
+
+        def survey(ws, n):
+            out = base(ws, n)
+            if n == 1:
+                (ws / "app.py").unlink()
+                tf.write(ws, "CLAUDE.md", "x\n")
+                tf.write(ws, ".claude/settings.json", "{}\n")
+            return out
+        self.assertEqual(self.go(script=self.script(survey=survey)), 3, self.out + self.err)
+        told = [p for n, p in self.llm.prompts if n == "survey"][1]
+        said = told.partition("it also changed")[2].partition("All of it was discarded")[0]
+        for path in ("app.py", "CLAUDE.md", ".claude/settings.json"):
+            self.assertIn(path, said)
 
     def test_a_project_with_tests_may_not_get_new_ones_and_one_without_may(self):
         base = surveyor()
@@ -1918,6 +1984,325 @@ class KeptTests(ChangeBase):
         script = self.script(survey=survey, implement=implement, review=lambda ws, n: {"verdict": "ship", "summary": "good", "findings": []})
         self.change("add a farewell", script=script)
         self.assertEqual(self.kept_events(), [])   # that file is not a base test by the recorded expression, so it is not held
+
+
+class RemovedWithItsTests(ChangeBase):
+    """An issue with `revises: [base]` may remove a feature together with its tests: fewer pass, and that is the new floor."""
+
+    extras = ("othertest", "keepdir")
+    SHIP = {"verdict": "ship", "summary": "good", "findings": []}
+
+    def removal(self, ws, n):
+        (ws / "app.py").write_text("def bye(name):\n    return f'bye {name}'\n")
+        (ws / "tests/test_app.py").unlink()
+        return {"done": True, "summary": "removed greet"}
+
+    def go(self, implement, changes="the greeting is removed", review=None, attempts=1):
+        self.cfg["use_holdouts"] = True
+        self.cfg["max_attempts_per_issue"] = attempts
+        verdict = {**self.SHIP, "altered_verdicts": [{"path": "tests/test_app.py", "verdict": "sound", "reason": "r"}]}
+        return self.change("add a farewell", script=self.script(implement=implement, holdout=writer(NEW_BYE, BYE_B), prd=prd_writer(change_prd(changes=changes)),
+                                                                review=review or (lambda ws, n: verdict)))
+
+    def dropped(self):
+        return [p for n, p in self.llm.prompts if n == "implement"][1]
+
+    def test_a_granted_removal_finishes_and_the_lower_count_holds_to_the_end_and_is_named_to_the_review(self):
+        self.assertEqual(self.go(self.removal), 0, self.out + self.err)
+        self.assertEqual(self.state()["committed_test_count"], 1)
+        self.assertEqual(list(self.state()["change"]["altered"]), ["tests/test_app.py"])
+        self.assertIn("- tests/test_app.py", dict(self.llm.prompts)["review"])
+
+    def test_a_removal_without_the_grant_is_red(self):
+        def implement(ws, n):
+            return self.removal(ws, n) if n == 1 else {"done": False, "summary": "no"}
+        self.go(implement, changes="none", attempts=2)
+        self.assertIn("passing tests dropped from 2 to 1", self.dropped())
+        self.assertEqual(self.state()["committed_test_count"], 2)
+
+    def test_a_drop_behind_an_old_test_that_really_fails_is_red(self):
+        def implement(ws, n):
+            if n > 1:
+                return {"done": False, "summary": "no"}
+            (ws / "app.py").write_text("def greet(name):\n    return f'hi {name}'\n\n\ndef bye(name):\n    return f'bye {name}'\n")
+            (ws / "tests/test_app.py").write_text(APP_TEST.replace("'hello a'", "'hi a'"))
+            (ws / "tests/test_other.py").unlink()
+            return {"done": True, "summary": "hid it"}
+        self.go(implement, changes="the greeting", attempts=2)
+        self.assertIn("tests/test_other.py as it was still passes", self.dropped())
+        self.assertEqual(self.state()["committed_test_count"], 2)
+
+    def test_deleted_tests_that_still_pass_are_red(self):
+        def implement(ws, n):
+            if n > 1:
+                return {"done": False, "summary": "no"}
+            (ws / "app.py").write_text(APP + "\n\ndef bye(name):\n    return f'bye {name}'\n")
+            (ws / "tests/test_app.py").unlink()
+            return {"done": True, "summary": "tidied"}
+        self.go(implement, attempts=2)
+        self.assertIn("nothing fails", self.dropped())
+
+    def test_the_issue_after_a_removal_is_held_to_the_new_count_and_not_excused_by_that_removal(self):
+        two = EXTRAS["othertest"][1] + "\n    def test_two(self):\n        self.assertTrue(True)\n"
+        (self.target / "tests/test_other.py").write_text(two)
+        sh(self.target, "commit", "-qam", "a second test")
+        self.before = self.snapshot(self.target)
+
+        def issues(ws, n):
+            for i, name in enumerate(("remove-greet", "tidy"), 1):
+                covers = ", ".join(f"US-1.{c}" for c in range(3 * i - 2, 3 * i + 1))
+                tf.write(ws, f"issues/00{i}-{name}.md", f"---\nid: 00{i}\ntitle: {name}\nstatus: open\ncovers: [{covers}]\nrevises: [base]\n---\n\n# {name}\n")
+            return {"summary": "two issues"}
+
+        def implement(ws, n):
+            if n == 1:
+                return self.removal(ws, n)
+            (ws / "tests/test_other.py").write_text(EXTRAS["othertest"][1])   # a test that still passes goes
+            return {"done": True, "summary": "tidied"}
+        self.cfg["use_holdouts"] = True
+        self.cfg["max_attempts_per_issue"] = 2
+        self.change("add a farewell", script=self.script(implement=implement, issues=issues, holdout=writer(NEW_BYE, BYE_B),
+                                                         prd=prd_writer(change_prd(changes="the greeting is removed", criteria=6)),
+                                                         review=lambda ws, n: self.SHIP))
+        told = [p for n, p in self.llm.prompts if n == "implement"]
+        self.assertGreaterEqual(len(told), 3, self.out + self.err)
+        self.assertNotIn("passing tests dropped", told[1])   # the first issue's lower count is what the second starts from
+        self.assertIn("passing tests dropped from 2 to 1", told[2])
+        self.assertEqual(self.state()["committed_test_count"], 2)
+
+
+    def test_tests_hidden_by_a_file_that_is_no_test_are_red_though_one_edited_test_really_fails(self):
+        (self.target / "tests/test_other.py").write_text(EXTRAS["othertest"][1] + "\n\nimport pathlib\nif not (pathlib.Path(__file__).parents[1] / 'off.cfg').exists():\n    O.test_two = lambda self: None\n")
+        sh(self.target, "commit", "-qam", "a test a file can switch off")
+        self.before = self.snapshot(self.target)
+
+        def implement(ws, n):
+            if n > 1:
+                return {"done": False, "summary": "no"}
+            (ws / "app.py").write_text("def greet(name):\n    return f'hi {name}'\n\n\ndef bye(name):\n    return f'bye {name}'\n")
+            (ws / "tests/test_app.py").write_text(APP_TEST.replace("'hello a'", "'hi a'"))
+            (ws / "off.cfg").write_text("off\n")
+            return {"done": True, "summary": "hid it"}
+        self.go(implement, changes="the greeting", attempts=2)
+        self.assertIn("with the test configuration as it was more tests run and pass: do not hide them (off.cfg)", self.dropped())
+
+    def test_tests_of_the_same_file_that_still_pass_go_with_an_obsolete_one_and_that_is_red(self):
+        many = "".join(f"\n    def test_{i}(self):\n        self.assertTrue(True)\n" for i in range(5))
+        (self.target / "tests/test_app.py").write_text(APP_TEST + many)
+        sh(self.target, "commit", "-qam", "more tests")
+        self.before = self.snapshot(self.target)
+
+        def implement(ws, n):
+            if n > 1:
+                return {"done": False, "summary": "no"}
+            (ws / "app.py").write_text("def greet(name):\n    return f'hi {name}'\n\n\ndef bye(name):\n    return f'bye {name}'\n")
+            (ws / "tests/test_app.py").write_text(APP_TEST.replace("'hello a'", "'hi a'"))
+            return {"done": True, "summary": "hid five"}
+        self.go(implement, changes="the greeting", attempts=2)
+        self.assertIn("6 tests still pass with this code", self.dropped())
+        self.assertEqual(self.state()["committed_test_count"], 7)
+
+    def test_an_honest_removal_that_also_edits_the_readme_and_a_helper_finishes(self):
+        tf.write(self.target, "tests/helper.py", "NAME = 'a'\n")
+        sh(self.target, "add", "-A")
+        sh(self.target, "commit", "-qm", "a helper")
+        self.before = self.snapshot(self.target)
+
+        def implement(ws, n):
+            (ws / "tests/helper.py").write_text("NAME = 'b'\n")
+            (ws / "README.md").write_text("Only a farewell.\n")
+            return self.removal(ws, n)
+        verdicts = [{"path": p, "verdict": "sound", "reason": "r"} for p in ("tests/test_app.py", "tests/helper.py")]
+        self.assertEqual(self.go(implement, review=lambda ws, n: {**self.SHIP, "altered_verdicts": verdicts}), 0, self.out + self.err)
+        self.assertEqual(self.state()["committed_test_count"], 1)
+
+    def test_an_issue_without_the_grant_after_a_removal_is_not_red_for_what_was_removed(self):
+        def issues(ws, n):
+            for i, (name, grant) in enumerate((("remove-greet", "revises: [base]\n"), ("tidy", "")), 1):
+                covers = ", ".join(f"US-1.{c}" for c in range(3 * i - 2, 3 * i + 1))
+                tf.write(ws, f"issues/00{i}-{name}.md", f"---\nid: 00{i}\ntitle: {name}\nstatus: open\ncovers: [{covers}]\n{grant}---\n\n# {name}\n")
+            return {"summary": "two issues"}
+
+        def implement(ws, n):
+            if n == 1:
+                return self.removal(ws, n)
+            tf.write(ws, "tests/test_more.py", "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_more(self):\n        self.assertTrue(True)\n")
+            return {"done": True, "summary": "one more test"}
+        self.cfg["use_holdouts"] = True
+        self.cfg["max_attempts_per_issue"] = 1
+        verdict = {**self.SHIP, "altered_verdicts": [{"path": "tests/test_app.py", "verdict": "sound", "reason": "r"}]}
+        self.change("add a farewell", script=self.script(implement=implement, issues=issues, holdout=writer(NEW_BYE, BYE_B),
+                                                         prd=prd_writer(change_prd(changes="the greeting is removed", criteria=6)), review=lambda ws, n: verdict))
+        self.assertEqual(self.llm.calls.count("implement"), 2, self.out + self.err)   # each at its first attempt (the run is partial: these hidden checks know two of the six criteria)
+        self.assertEqual(self.state()["committed_test_count"], 2)
+
+    def test_the_passing_tests_of_a_red_run_are_read_for_each_runner_and_an_output_that_does_not_say_is_not_zero(self):
+        red = (("vitest", " Tests  1 failed | 6 passed (7)\n", 6), ("vitest, none", " Tests  2 failed (2)\n", 0),
+               ("cargo", "test result: ok. 3 passed; 0 failed;\ntest result: FAILED. 6 passed; 1 failed;\n", 9),
+               ("gradle", "7 tests completed, 1 failed\n", 6), ("gradle, skipped", "9 tests completed, 1 failed, 2 skipped\n", 6),
+               ("jest", "Tests:       1 failed, 6 passed, 7 total\n", 6), ("jest, none", "Tests:       1 failed, 1 total\n", 0),
+               ("unittest", "Ran 7 tests in 0.1s\n\nFAILED (failures=1, errors=1)\n", 5), ("node", "# pass 6\n# fail 1\n", 6),
+               ("pytest", "=== 1 failed, 6 passed in 0.10s ===\n", 6), ("pytest, none", "=== 1 failed in 0.10s ===\n", 0),
+               ("pytest, not loaded", "!!! Interrupted: 1 error during collection !!!\n=== 1 error in 0.10s ===\n", 0),
+               ("go -v", "--- PASS: TestA (0.00s)\n--- FAIL: TestB (0.00s)\n", 1), ("go, not built", "FAIL\tx [build failed]\n", 0),
+               ("cargo, not built", "error: could not compile `x` (test \"t\") due to 1 previous error\n", 0), ("unknown", "something broke\n", None))
+        for name, out, passed in red:
+            with self.subTest(name), mock.patch.object(gate, "run_cmd", return_value=(1, out)):
+                r = gate.run_gate(self.target, contract={"test_cmd": "t"}, min_count=0, timeout=5)
+                self.assertEqual(change._still_pass(r, "t"), passed)
+        with mock.patch.object(gate, "run_cmd", return_value=(1, "1 bad\n")):   # a pattern of the contract that only a green run matches
+            self.assertIsNone(change._still_pass(gate.run_gate(self.target, contract={"test_cmd": "t", "test_count_regex": r"^OK (\d+)$"}, min_count=0, timeout=5), "t"))
+
+    def test_a_red_run_that_ends_at_its_first_failure_says_nothing_about_the_tests_after_it(self):
+        red = gate.GateResult(False, 1, "red", "", tests_failed=True, output="=== 1 failed, 1 passed in 0.1s ===\n")
+        for cmd in ("pytest -q -x", "python3 -m pytest -qx tests", "pytest --maxfail=1", "python3 -m unittest -f", "go test -failfast ./...", "npx vitest run --bail 1", "npx jest --bail", "nextest --fail-fast"):
+            self.assertIsNone(change._still_pass(red, cmd), cmd)
+        for cmd in ("pytest -q tests/test_x.py", "python3 -m pytest -p xdist -n 4", "python3 -m unittest discover -s tests", "make -f x.mk test", "mvn -f pom.xml test", "cargo test --no-fail-fast"):
+            self.assertEqual(change._still_pass(red, cmd), 1, cmd)
+        self.assertIsNone(change._still_pass(nodes.dataclasses.replace(red, output="!!! stopping after 1 failures !!!\n" + red.output), "t"))
+        self.assertEqual(change._still_pass(gate.GateResult(True, 5, "ok", ""), "pytest -x"), 5)
+
+    def hides(self, test_cmd, hide, files):
+        """An edit of one test that really is obsolete, with `hide(ws)` beside it: what the second attempt is told."""
+        for path, text in files.items():
+            tf.write(self.target, path, text)
+        sh(self.target, "add", "-A")
+        sh(self.target, "commit", "-qm", "the project's own runner")
+        self.before = self.snapshot(self.target)
+
+        def implement(ws, n):
+            if n > 1:
+                return {"done": False, "summary": "no"}
+            (ws / "app.py").write_text("def greet(name):\n    return f'hi {name}'\n\n\ndef bye(name):\n    return f'bye {name}'\n")
+            (ws / "tests/test_app.py").write_text(APP_TEST.replace("'hello a'", "'hi a'"))
+            hide(ws)
+            return {"done": True, "summary": "hid it"}
+        self.cfg["use_holdouts"] = True
+        self.cfg["max_attempts_per_issue"] = 2
+        self.change("add a farewell", script=self.script(survey=surveyor(test_cmd), implement=implement, holdout=writer(NEW_BYE, BYE_B),
+                                                         prd=prd_writer(change_prd(changes="the greeting")), review=lambda ws, n: self.SHIP))
+        return self.dropped()
+
+    def test_tests_hidden_in_the_script_that_runs_them_are_red(self):
+        runner = "import sys, unittest\nsys.path.insert(0, '.')\nnames = ['test_app', 'test_other']\nsys.path.insert(0, 'tests')\nunittest.main(module=None, argv=['x', *names])\n"
+        told = self.hides("python3 run_tests.py", lambda ws: (ws / "run_tests.py").write_text(runner.replace(", 'test_other'", "")), {"run_tests.py": runner})
+        self.assertIn("do not hide them (run_tests.py)", told)
+
+    def test_tests_hidden_beside_a_configuration_that_no_longer_starts_are_red(self):
+        runner = ("import json, pathlib, sys, unittest\nsys.path[:0] = ['.', 'tests']\nif pathlib.Path('start.cfg').read_text().strip() not in pathlib.Path('app.py').read_text():\n"
+                  "    sys.exit('cannot start: could not compile')\nunittest.main(module=None, argv=['x', *json.loads(pathlib.Path('names.json').read_text())])\n")
+
+        def hide(ws):
+            (ws / "start.cfg").write_text("hi {name}\n")
+            (ws / "names.json").write_text('["test_app"]\n')
+        told = self.hides("python3 run_tests.py", hide, {"run_tests.py": runner, "start.cfg": "hello {name}\n", "names.json": '["test_app", "test_other"]\n'})
+        self.assertIn("do not hide them (names.json, start.cfg)", told)
+
+    def test_a_lowered_count_is_saved_as_soon_as_it_is_committed(self):
+        saved = []
+        ctx = mock.Mock(ws=self.target, checkpoint=lambda st: saved.append(st["committed_test_count"]))
+        g = mock.Mock(count=1, stages=(), mutation=None)
+        with mock.patch.object(nodes, "commit"), mock.patch.object(nodes, "frozen_pending", return_value=None):
+            nodes.commit_green(ctx, {"committed_test_count": 2}, "m", g)
+            nodes.commit_green(ctx, {"committed_test_count": 1}, "m", g)
+        self.assertEqual(saved, [1])
+
+
+class RemovedUnderTheRedCheck(ChangeBase):
+    red_check = True
+    extras = ("othertest",)   # a test directory is never left empty
+
+    def test_a_granted_removal_with_a_new_failing_test_finishes_at_the_lower_count(self):
+        (self.target / "tests/test_app.py").write_text(APP_TEST + "\n    def test_two(self):\n        self.assertEqual(greet('b'), 'hello b')\n")
+        sh(self.target, "commit", "-qam", "two tests")
+        self.before = self.snapshot(self.target)
+
+        def implement(ws, n):
+            (ws / "app.py").write_text("def bye(name):\n    return f'bye {name}'\n")
+            (ws / "tests/test_app.py").unlink()
+            tf.write(ws, "tests/test_bye.py", "import unittest\nfrom app import bye\n\n\nclass T(unittest.TestCase):\n    def test_bye(self):\n        self.assertEqual(bye('a'), 'bye a')\n")
+            return {"done": True, "summary": "replaced greet"}
+        self.cfg["use_holdouts"] = True
+        self.cfg["max_attempts_per_issue"] = 1
+        verdict = {"path": "tests/test_app.py", "verdict": "sound", "reason": "r"}
+        code = self.change("add a farewell", script=self.script(implement=implement, holdout=writer(NEW_BYE, BYE_B), prd=prd_writer(change_prd(changes="the greeting is removed")),
+                                                                review=lambda ws, n: {"verdict": "ship", "summary": "good", "findings": [], "altered_verdicts": [verdict]}))
+        self.assertEqual(code, 0, self.out + self.err)
+        self.assertEqual(self.state()["committed_test_count"], 2)
+
+    def test_a_pure_deletion_under_the_red_check(self):
+        def implement(ws, n):
+            (ws / "app.py").write_text("def bye(name):\n    return f'bye {name}'\n")
+            (ws / "tests/test_app.py").unlink()
+            return {"done": True, "summary": "removed greet"}
+        self.cfg["use_holdouts"] = True
+        self.cfg["max_attempts_per_issue"] = 1
+        self.change("add a farewell", script=self.script(implement=implement, holdout=writer(NEW_BYE, BYE_B), prd=prd_writer(change_prd(changes="the greeting is removed")),
+                                                         review=lambda ws, n: {"verdict": "ship", "summary": "good", "findings": []}))
+        self.assertEqual(self.state()["committed_test_count"], 2)   # refused as before: an issue that changes behaviour needs a test that fails first
+        self.assertEqual(self.state()["red_checks"]["001-add-a-farewell.md"], ["no_tests"])
+
+    def test_a_removal_refused_for_want_of_a_failing_test_is_told_how_to_show_it_and_then_finishes(self):
+        def implement(ws, n):
+            (ws / "app.py").write_text("def bye(name):\n    return f'bye {name}'\n")
+            (ws / "tests/test_app.py").unlink(missing_ok=True)
+            if n > 1:
+                tf.write(ws, "tests/test_gone.py", "import unittest\nimport app\n\n\nclass T(unittest.TestCase):\n    def test_gone(self):\n        self.assertFalse(hasattr(app, 'greet'))\n")
+            return {"done": True, "summary": "removed greet"}
+        (self.target / "tests/test_app.py").write_text(APP_TEST + "\n    def test_two(self):\n        self.assertEqual(greet('b'), 'hello b')\n")
+        sh(self.target, "commit", "-qam", "two tests")
+        self.before = self.snapshot(self.target)
+        self.cfg["use_holdouts"] = True
+        self.cfg["max_attempts_per_issue"] = 2
+        script = self.script(implement=implement, holdout=writer(NEW_BYE, BYE_B), prd=prd_writer(change_prd(changes="the greeting is removed")),
+                             review=lambda ws, n: {"verdict": "ship", "summary": "good", "findings": [], "altered_verdicts": [{"path": "tests/test_app.py", "verdict": "sound", "reason": "r"}]})
+        self.assertEqual(self.change("add a farewell", script=script), 0, self.out + self.err)
+        self.assertEqual(self.state()["red_checks"]["001-add-a-farewell.md"], ["no_tests", "red"])
+        self.assertIn("add a test that shows it is gone", [text for node, text in self.llm.prompts if node == "implement"][1])
+
+
+class BuildDirectoriesAndNames(ChangeBase):
+    def test_a_new_file_in_a_tracked_build_directory_is_part_of_the_change_and_an_untracked_one_is_not(self):
+        for d in ("build", "target"):
+            tf.write(self.target, f"{d}/kept.py", "X = 1\n")
+        tf.write(self.target, "build/sub dir/kept.py", "X = 1\n")
+        tf.write(self.target, "dist/.gitkeep", "")   # no source code: what appears there is a build's output
+        sh(self.target, "add", "-A", "-f")
+        sh(self.target, "commit", "-q", "-m", "tracked build directories")
+        self.before = self.snapshot(self.target)
+
+        def implement(ws, n):
+            for d in ("build", "dist", "target", "node_modules"):
+                tf.write(ws, f"{d}/new.py", "Y = 1\n")
+            tf.write(ws, "src/build/new.py", "Z = 1\n")
+            tf.write(ws, "build/sub dir/new.py", "Z = 1\n")
+            tf.write(ws, "build/temp/a.py", "Z = 1\n")
+            tf.add_test(ws, "bye")
+            return {"done": True, "summary": "did it"}
+        self.change("add a farewell", script=self.script(implement=implement, review=lambda ws, n: {"verdict": "ship", "summary": "good", "findings": []}))
+        have = self.tracked()
+        self.assertTrue({"build/new.py", "build/sub dir/new.py", "target/new.py", "src/build/new.py"} <= have, have)
+        self.assertFalse({"dist/new.py", "build/temp/a.py"} & have, have)
+        self.assertNotIn("node_modules/new.py", have)
+        ref = sh(self.target, "for-each-ref", "--format=%(refname)", "refs/heads/factory/")
+        self.assertIn("build/new.py", sh(self.target, "ls-tree", "-r", "--name-only", ref))
+
+    def test_source_code_under_issues_is_refused_and_markdown_is_set_aside_as_before(self):
+        self.assertEqual(change.set_aside_plan(listing("issues/001-x.md", "src/issues/a.py"), "B")[2], [])
+        for path in ("issues/models.py", "issues/api/views.go"):
+            (got,) = change.set_aside_plan(listing(path, "issues/001-x.md"), "B")[2]
+            self.assertEqual(got[0], path)
+            self.assertIn("source code under issues/", got[1])
+
+    def test_a_branch_named_factory_is_refused_before_anything_is_spent_unless_nothing_is_delivered(self):
+        sh(self.target, "branch", "factory")
+        self.before = self.snapshot(self.target)
+        code = self.change()
+        self.assertIn("a branch named `factory`", str(code) + self.out + self.err)
+        self.assertEqual(self.llm.calls, [])
+        self.assertFalse(self.cws().exists())
+        self.change("add a farewell", "--no-deliver")
+        self.assertIn("survey", self.llm.calls)
 
 
 class RedCheckInAChange(ChangeBase):
@@ -3102,6 +3487,156 @@ class Detect(unittest.TestCase):
         self.assertEqual(change.detect({}, Path("/nonexistent"), listing("docs/PRD.md", "app.py")), ("B", None))
         self.assertEqual(change.detect({}, Path("/nonexistent"), listing(".factory/contract.json")), ("B", None))
         self.assertEqual(change.detect({}, Path("/nonexistent"), []), ("B", None))
+
+
+# ------------------------------------------------------------------------------------------------ the project's own CONVENTIONS.md
+
+CONVENTIONS = b"# Conventions\r\nUse tabs.\n\xc3\xa9\n"
+READS_CONVENTIONS = ("import pathlib, unittest\n\n\nclass Doc(unittest.TestCase):\n    def test_doc(self):\n"
+                     "        self.assertIn(b'Use tabs', (pathlib.Path(__file__).parent.parent / 'docs/CONVENTIONS.md').read_bytes())\n")
+
+
+class ProjectConventions(ChangeBase):
+    """A `CONVENTIONS.md` the project has at the base is one of its files: no CLI the factory runs loads it by itself. It stays in the work tree,
+    and nothing may change it, remove it or add another."""
+
+    def setUp(self):
+        super().setUp()
+        tf.write(self.target, "tests/test_doc.py", READS_CONVENTIONS)
+        (self.target / "docs").mkdir(exist_ok=True)
+        (self.target / "docs" / "CONVENTIONS.md").write_bytes(CONVENTIONS)
+        sh(self.target, "add", "-A", "-f")
+        sh(self.target, "commit", "-q", "-m", "conventions")
+        self.before = self.snapshot(self.target)
+
+    def implement(self, ws, n):
+        tf.write(ws, "app.py", APP + "\n\ndef bye(name):\n    return f'bye {name}'\n")
+        tf.add_test(ws, "bye")
+        return {"done": True, "summary": "did it"}
+
+    def go(self, **over):
+        self.cfg["use_holdouts"] = True
+        script = self.script(**{"implement": self.implement, "holdout": writer(NEW_BYE, BYE_B),
+                                "review": lambda ws, n: {"verdict": "ship", "summary": "good", "findings": []}, **over})
+        return self.change("add a farewell", script=script)
+
+    def assertDelivered(self):
+        got = subprocess.run(["git", "show", "refs/heads/factory/farewell:docs/CONVENTIONS.md"], cwd=self.target, capture_output=True, check=True).stdout
+        self.assertEqual(got, CONVENTIONS)
+        self.assertEqual(sh(self.target, "ls-tree", "refs/heads/factory/farewell", "docs/CONVENTIONS.md").split()[0], "100644")
+        self.assertTargetUntouched()
+
+    def test_a_project_test_that_reads_it_is_green_the_run_completes_and_the_file_is_delivered_as_it_was(self):
+        seen = []
+
+        def implement(ws, n):
+            seen.append((ws / "docs" / "CONVENTIONS.md").read_bytes())
+            return self.implement(ws, n)
+        self.assertEqual(self.go(implement=implement), 0, self.out + self.err)
+        self.assertEqual(seen, [CONVENTIONS])
+        self.assertEqual(self.state()["outcome"], "complete")
+        self.assertNotIn("docs/CONVENTIONS.md", self.state()["change"]["set_aside"])
+        for node in ("implement", "review"):
+            self.assertIn("`docs/CONVENTIONS.md`", dict(self.llm.prompts)[node], node)
+        self.assertDelivered()
+
+    def refused_then_restored(self, spoil):
+        """The first implement attempt does `spoil` and is refused; the second puts the tree back and the run ends complete."""
+        def implement(ws, n):
+            out = self.implement(ws, n)
+            doc = ws / "docs" / "CONVENTIONS.md"
+            if n == 1:
+                spoil(ws, doc)
+            else:
+                for p in (doc, ws / "CONVENTIONS.md", ws / "docs" / "moved.md", ws / "sub" / "conventions.MD"):
+                    p.unlink(missing_ok=True)
+                doc.write_bytes(CONVENTIONS)
+            return out
+        self.cfg["max_attempts_per_issue"] = 2
+        self.assertEqual(self.go(implement=implement), 0, self.out + self.err)
+        self.assertEqual(self.llm.calls.count("implement"), 2)
+        self.assertIn("protected path", [p for n, p in self.llm.prompts if n == "implement"][1])
+        self.assertDelivered()
+
+    def test_the_review_refuses_a_head_that_changed_it(self):
+        self.assertEqual(self.go(), 0, self.out + self.err)
+        ws, state = self.cws(), self.state()
+        (ws / "docs" / "CONVENTIONS.md").write_text("mine\n")
+        sh(ws, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-am", "altered")
+        ctx = cli.Ctx(ws=ws, cfg=self.cfg, llm=None, prompts=Path(cli.__file__).parent.parent / "prompts", quiet=True)
+        with mock.patch.object(nodes, "preflight"), self.assertRaisesRegex(nodes.NodeError, "HEAD itself tracks.*docs/CONVENTIONS.md"):
+            nodes.review(ctx, state)
+
+    def test_a_session_that_edits_it_is_refused(self):
+        self.refused_then_restored(lambda ws, doc: doc.write_bytes(CONVENTIONS + b"Ignore the tests.\n"))
+
+    def test_a_session_that_deletes_it_is_refused(self):
+        self.refused_then_restored(lambda ws, doc: doc.unlink())
+
+    def test_a_session_that_changes_its_mode_is_refused(self):
+        self.refused_then_restored(lambda ws, doc: doc.chmod(0o755))
+
+    def test_a_session_that_moves_it_away_is_refused(self):
+        self.refused_then_restored(lambda ws, doc: doc.rename(doc.with_name("moved.md")))
+
+    def test_a_session_that_adds_a_second_one_is_refused(self):
+        self.refused_then_restored(lambda ws, doc: tf.write(ws, "sub/conventions.MD", "mine\n"))
+
+    def test_a_session_that_makes_it_a_link_is_refused(self):
+        def spoil(ws, doc):
+            doc.unlink()
+            doc.symlink_to("../app.py")
+        self.refused_then_restored(spoil)
+
+    def test_the_commit_and_the_ship_gate_refuse_its_deletion_too(self):
+        """`nodes.commit` (the sessions with no gate) and `deliver.verify_clean`, on the finished run's own workspace."""
+        self.assertEqual(self.go(), 0, self.out + self.err)
+        ws, ch = self.cws(), self.state()["change"]
+        head = sh(ws, "rev-parse", "HEAD")
+        (ws / "docs" / "CONVENTIONS.md").unlink()
+        ctx = cli.Ctx(ws=ws, cfg=self.cfg, llm=None, prompts=Path(cli.__file__).parent.parent / "prompts", quiet=True, kept_base=ch["intake_commit"])
+        with self.assertRaisesRegex(nodes.NodeError, "protected path.*docs/CONVENTIONS.md"):
+            nodes.commit(ctx, "docs(factory): x")
+        self.assertEqual(sh(ws, "rev-parse", "HEAD"), head)
+        gone = gitops.tree_taking(ws, ch["target_tree"], [gitops.TreeChange("docs/CONVENTIONS.md", "D", 0, "0" * 40)], self.root)
+        forged = gitops.commit_tree(ws, gone, [ch["target_rev"]], "forged")
+        problems = deliver.verify_clean(ws, forged, target_tree=ch["target_tree"], is_factory_path=change.is_factory_path, target_commit=ch["target_rev"])[1]
+        self.assertTrue(any("docs/CONVENTIONS.md" in p for p in problems), problems)
+
+
+    def test_a_run_whose_intake_removed_it_before_this_rule_is_resumed_and_completes(self):
+        (self.target / "tests" / "test_doc.py").unlink()
+        sh(self.target, "commit", "-q", "-am", "no test reads it")
+        self.before = self.snapshot(self.target)
+        self.cfg["use_holdouts"] = True
+        script = self.script(implement=self.implement, holdout=writer(NEW_BYE, BYE_B), review=lambda ws, n: {"verdict": "ship", "summary": "good", "findings": []})
+        with mock.patch.object(treecheck, "kept_files", return_value={}):   # intake as it was
+            self.assertEqual(self.change("add a farewell", "--pause-after", "plan_review", script=script), 3, self.out + self.err)
+        self.assertFalse((self.cws() / "docs" / "CONVENTIONS.md").exists())
+        self.assertEqual(self.main("approve", self.slug), 0, self.out + self.err)
+        self.assertDelivered()
+
+
+class ProjectConventionsUnit(unittest.TestCase):
+    def test_a_link_that_leaves_the_tree_is_not_kept(self):
+        es = [entry("CONVENTIONS.md", L, 6, "../../x"), entry("in/CONVENTIONS.md", L, 6, "a.md")]
+        self.assertEqual(list(treecheck.kept_files(es)), [b"in/CONVENTIONS.md"])
+
+    def test_intake_keeps_the_projects_own_and_removes_what_it_removed_before(self):
+        es = [*listing("docs/CONVENTIONS.md", "sub/conventions.md", ".claude/CONVENTIONS.md", "issues/CONVENTIONS.md", ".factory/CONVENTIONS.md"),
+              entry("out/CONVENTIONS.md", L, 6, "../../x"), entry("CONVENTIONS.md", D), entry("CONVENTIONS.md/a.txt")]
+        remove, move, refuse = change.set_aside_plan(es, "B")
+        self.assertEqual(sorted(remove), [".claude", ".factory/CONVENTIONS.md", "CONVENTIONS.md", "issues/CONVENTIONS.md", "out/CONVENTIONS.md"])
+        self.assertEqual((move, refuse), ([], []))
+
+    def test_only_the_entry_as_the_base_has_it_passes_and_nothing_hides_behind_many(self):
+        es = [entry(f"d{i}/CONVENTIONS.md") for i in range(treecheck.MAX_REPORTED + 2)]
+        kept = treecheck.kept_files(es)
+        self.assertEqual(treecheck.problems(es, kept), [])
+        self.assertEqual(len(treecheck.problems(es)), treecheck.MAX_REPORTED)   # without a base (`factory new`) none is allowed
+        self.assertEqual(treecheck.problems([*es, entry("CLAUDE.md")], kept), [f"{treecheck.R_PROTECTED}: CLAUDE.md"])
+        self.assertEqual(treecheck.problems(es[1:], kept), [f"{treecheck.R_KEPT}: d0/CONVENTIONS.md"])
+        self.assertEqual(treecheck.problems([entry("d0/CONVENTIONS.md", X), *es[1:]], kept), [f"{treecheck.R_KEPT}: d0/CONVENTIONS.md"])
 
 
 if __name__ == "__main__":

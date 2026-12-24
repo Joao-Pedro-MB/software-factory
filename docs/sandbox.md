@@ -28,6 +28,11 @@ The environment is scrubbed of variables that look like credentials (`*TOKEN*`,
 `DBUS_SESSION_BUS_ADDRESS`; `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and
 `CLAUDE_CODE_OAUTH_TOKEN` are kept for sessions only.
 
+A session on another CLI (`opencode`, `hermes`, `pi`: docs/settings.md, "Other coding CLIs and models") holds none of those three. It holds the key of its own provider, in its environment,
+and what it runs can read that key as a Claude session's tools can read the login. Its CLI's configuration, login and history are a directory made for that session beside the private home,
+which no other session is shown and which is removed after it; the CLI's program files are shown read-only; and a session that is only to read has its workspace mounted read-only, because
+the CLI's own limits on its tools are not relied on.
+
 Every sandboxed process also gets its own **IPC, UTS and cgroup namespaces** (SysV shared
 memory and message queues, the hostname) and a **fresh, empty session keyring**
 (`keyctl(KEYCTL_JOIN_SESSION_KEYRING, NULL)` in the child before bwrap starts; `--unshare-ipc` alone leaves the
@@ -96,8 +101,10 @@ As a last line a result is believed only when the wrapped process exited 0, stdo
 session as untrusted. A cost the session reported is charged only when it ended by itself with exit status 0 or
 1 (claude's own success and error exits); after a signal (a negative status, or 128 and more through the sandbox
 wrapper) or any other status the document may have been written by a tool process that then killed the session,
-so the session's whole budget cap is charged, since that is the most it could have spent; every cost is clamped
-to `[0, budget]` before it is added to the run's total, so the total budget is enforced however a session ends,
+so the session's whole budget cap is charged, since that is the most it could have spent (a session that
+failed within one second of its start and printed nothing is charged nothing: at most one request was sent, and `max_infra_retries` bounds how often it is tried); every cost is clamped
+to `[0, budget]` before it is added to the run's total (not for the other CLIs, which do not stop at a budget: what they
+report is charged whole, and at least the budget after a signal or a timeout), so the total budget is enforced however a session ends,
 except in the residual case under "Limits this does not close" (a session process that hands its own output to a
 child): that child can write a forged small cost and then make the session exit with status 1, which is believed;
 the spend is then still bounded by the number of steps times the node budget, not by the total budget. A
@@ -131,7 +138,8 @@ After a code-producing node (scaffold, implement, ship) the orchestrator does th
    texts only). A tree is refused for: a protected name at any depth (`.claude/`, `CLAUDE.md`, `CLAUDE.local.md`,
    `AGENTS.md`, `.mcp.json`, and the names of other coding-agent CLIs: `.opencode/`, `.pi/`, `.hermes/`, `opencode.json`,
    `opencode.jsonc`, `CONVENTIONS.md`, `GEMINI.md`, `.cursorrules`, `AGENTS.override.md`, `.hermes.md`, `HERMES.md`, and the directories `.agents/` and `.cursor/`; names are compared case-insensitively, NFKC-normalised, with format characters such as a zero-width
-   space ignored: `claude.md` and `.Claude/` count); a `__pycache__` directory or a name ending `.pyc` or `.pyo`; a
+   space ignored: `claude.md` and `.Claude/` count; the one exception is a `CONVENTIONS.md` that a change run's project
+   already had, which may be there exactly as it was and is refused when changed or missing); a `__pycache__` directory or a name ending `.pyc` or `.pyo`; a
    gitlink (a submodule or nested repository); a file over 100 MB; a path over 1,024 bytes or 64 levels;
    `.factory/contract.json` that is not a regular, non-executable file; a top-level `docs`, `issues` or `.factory` that is
    not a directory (the three paths the orchestrator itself writes into after an agent has run); a link whose text is absolute or longer than
@@ -152,7 +160,8 @@ After a code-producing node (scaffold, implement, ship) the orchestrator does th
 **The guarantees** (the only ones this document claims, and the only ones a review grades):
 
 - **G1 Containment.** The `sandbox-check` probes hold (how many there are depends on the configuration).
-- **G2 Commits.** Every commit the orchestrator makes has a tree for which `treecheck.problems` is empty.
+- **G2 Commits.** Every commit the orchestrator makes has a tree for which `treecheck.problems` is empty (in a change
+  run, given the project's own `CONVENTIONS.md` files of step 2).
 - **G3 Gate.** A gate result is the outcome of the pinned contract's `test_cmd` run offline in a fresh overlay of an
   export of exactly one tree, after that contract's `setup_cmd`; a commit recorded as green differs from that tree only
   in paths the orchestrator itself wrote.

@@ -1,0 +1,18 @@
+{"type":"session","version":3,"id":"00000000-0000","timestamp":"2026-12-23T16:59:29.213Z","cwd":"/work/ws"}
+{"type":"agent_start"}
+{"type":"message_end","message":{"role":"assistant","content":[],"api":"openai-completions","provider":"deepseek","model":"deepseek-v4-pro","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"error","timestamp":1798045169266,"errorMessage":"429: {\"message\":\"slow down\",\"type\":\"error\",\"code\":\"429\"}","durationMs":18,"thinkingLevel":"high"}}
+{"type":"agent_end","messages":[]}
+{"type":"auto_retry_start","attempt":1,"maxAttempts":3,"delayMs":2000,"errorMessage":"429: {\"message\":\"slow down\",\"type\":\"error\",\"code\":\"429\"}"}
+{"type":"agent_start"}
+{"type":"message_end","message":{"role":"assistant","content":[],"api":"openai-completions","provider":"deepseek","model":"deepseek-v4-pro","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"error","timestamp":1798045171290,"errorMessage":"429: {\"message\":\"slow down\",\"type\":\"error\",\"code\":\"429\"}","durationMs":3,"thinkingLevel":"high"}}
+{"type":"agent_end","messages":[]}
+{"type":"auto_retry_start","attempt":2,"maxAttempts":3,"delayMs":4000,"errorMessage":"429: {\"message\":\"slow down\",\"type\":\"error\",\"code\":\"429\"}"}
+{"type":"agent_start"}
+{"type":"message_end","message":{"role":"assistant","content":[],"api":"openai-completions","provider":"deepseek","model":"deepseek-v4-pro","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"error","timestamp":1798045175296,"errorMessage":"429: {\"message\":\"slow down\",\"type\":\"error\",\"code\":\"429\"}","durationMs":5,"thinkingLevel":"high"}}
+{"type":"agent_end","messages":[]}
+{"type":"auto_retry_start","attempt":3,"maxAttempts":3,"delayMs":8000,"errorMessage":"429: {\"message\":\"slow down\",\"type\":\"error\",\"code\":\"429\"}"}
+{"type":"agent_start"}
+{"type":"message_end","message":{"role":"assistant","content":[],"api":"openai-completions","provider":"deepseek","model":"deepseek-v4-pro","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"error","timestamp":1798045183304,"errorMessage":"429: {\"message\":\"slow down\",\"type\":\"error\",\"code\":\"429\"}","durationMs":2,"thinkingLevel":"high"}}
+{"type":"agent_end","messages":[]}
+{"type":"auto_retry_end","success":false,"attempt":3,"finalError":"429: {\"message\":\"slow down\",\"type\":\"error\",\"code\":\"429\"}"}
+{"type":"agent_settled","aborted":false}

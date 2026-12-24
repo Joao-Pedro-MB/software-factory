@@ -27,33 +27,36 @@ git clone https://github.com/Joao-Pedro-MB/software-factory.git
 cd software-factory
 
 # 0. Generate a local AFK config and verify harnesses, sandbox, stacks & skills
-./bin/factory init --preset deepseek-kimi --stack python
+./bin/factory init --preset claude --stack python
 ./bin/factory doctor
 
 # 1. Build a new product end-to-end from an idea
 ./bin/factory new "A CLI that dedupes photos by perceptual hash"
 
-# 2. Implement a feature, bug fix, or refactor in an existing repo (writes a clean factory/<slug> branch)
-./bin/factory change --slug leap-day "the date parser rejects 29 February in leap years" /path/to/repo
+# 2. Add a feature to an existing repo, or fix a bug in it: --bug reproduces it as a failing test first (writes a clean factory/<slug> branch)
+./bin/factory change --slug tags "notes can have tags, and list can filter by one" /path/to/repo
+./bin/factory change --bug --slug leap-day "the date parser rejects 29 February in leap years" /path/to/repo
 
-# 3. Solve a GitHub/GitLab issue + local reference specs end-to-end and open a merge-ready PR/MR (auto DCO sign-off when required)
+# 3. Solve a GitHub/GitLab issue (+ local reference specs) and open a draft PR/MR when the result is complete and merges cleanly
 ./bin/factory solve /path/to/repo --issue https://github.com/org/repo/issues/123 --ref ./design.md --open-pr
 
-# 4. Supervise a queue directory of .md/.txt specs unattended (with flock locking, --retry-failed, --rerun-changed, GC & webhooks)
-./bin/factory watch ./incoming-specs --poll 30
+# 4. Leave a directory of specs to it: new projects, features and bugs, one after another, under one spending ceiling
+./bin/factory watch ./incoming-specs --max-spend 60
 ```
 
 | Mode | Command | Output |
 |---|---|---|
 | **Greenfield Build** | `bin/factory new "<idea>"` | Tested, reviewed git repo with `README.md`, `CHANGELOG.md`, `FACTORY-REPORT.md`, and release tag |
 | **Existing Repo Change** | `bin/factory change "<request>" [PATH]` | Clean `factory/<slug>` branch in your repo (working tree & `HEAD` untouched) |
-| **Unattended Queue** | `bin/factory watch <dir>` | Processes queued `.md`/`.txt` specs sequentially with automatic `services.gc` and webhook notifications |
+| **Bug Fix** | `bin/factory change --bug "<report>" [PATH]` | The same branch, with a test that failed before the fix and passes after it; stops early when the bug cannot be reproduced |
+| **Issue to PR** | `bin/factory solve [PATH] --issue N --open-pr` | The branch, checked against the remote's base, and a draft PR/MR; a run that was resumed still opens it |
+| **Unattended Queue** | `bin/factory watch <dir>` | Every spec run as a new project, a feature or a bug, with its outcome and reason kept ([docs/usage.md](docs/usage.md#unattended-the-watch-queue)) |
 
 ## Status
 
 This project is experimental. Read this section before you spend money on it.
 
-- It runs on one Linux machine, with your own Claude Code login. It has no CI and no hosted service.
+- It runs on one Linux machine, with your own Claude Code login. It has no hosted service; the repository's CI (GitHub Actions) lints and runs part of the unit tests on Python 3.11 to 3.13, and no real builds.
 - Real builds have been run in Python, Go and Kotlin. They are written up in `reports/`.
 - On 2026-12-18 and 19, at the cheapest profile (Haiku only), a Python product with retries, a Go product backed by
   Postgres and a Kotlin product each ended **complete** with every one of the brief owner's grading scenarios passing,
@@ -89,7 +92,7 @@ A *gate* is the orchestrator's own judgement of a piece of work: a set of comman
 itself. Why its verdict can be trusted:
 
 - **The orchestrator runs the tests and owns git.** "Green" means the test command exited 0, at least one test ran, the
-  passing count did not drop, and no new skip markers appeared. Agents cannot commit, reset, tag or push; each green
+  passing count did not drop, and no new skip markers appeared (a change to a project without a stack lets a few kinds through and shows each to the code review). Agents cannot commit, reset, tag or push; each green
   issue is one commit made by the orchestrator. See [docs/pipeline.md](docs/pipeline.md).
 - **The gate judges a clean export of a git tree, in a sandbox.** After a writing session the orchestrator stages the
   workspace, checks the resulting git tree as data, has git write it into a fresh directory (an *export*), and runs
@@ -281,29 +284,20 @@ intervals overlap and the report says so. See [docs/bench.md](docs/bench.md) and
 
 ## Multi-Harness & Multi-Model Support
 
-`software-factory` defaults to Claude Code (`harness = "claude"`) and supports **OpenCode**, **Hermes**, and **Pi** via `factory/harnesses/`, with provider-prefixed model specs (`provider/model`), token-based local cost accounting (`[model_prices]`), model-specific reliability guards (DeepSeek, Kimi, GLM), and automatic **cross-family author ≠ judge** enforcement (`judge_separation = "auto"`).
+`software-factory` runs its sessions on Claude Code unless you say otherwise. **OpenCode**, **Hermes** and **Pi** can run any node with DeepSeek, Kimi, GLM or OpenRouter models. Each
+adapter is tested with the installed program, under the sandbox, against a local stand-in for the provider: no build has been run with a real model of these providers yet, so begin with
+a small one and read its report. What differs from Claude Code, and what is refused, is in [docs/settings.md](docs/settings.md#other-coding-clis-and-models).
+
+```bash
+./bin/factory init --preset deepseek-kimi --stack python   # DeepSeek writes on OpenCode, Kimi judges on Pi; or: glm-kimi, claude
+export DEEPSEEK_API_KEY=... MOONSHOT_API_KEY=...           # a session gets only the key of its own provider
+./bin/factory doctor
+```
+
+The preset names every node, because a node that is left out keeps the Claude model of `config.toml` and the configuration is then refused. With models of more than one family a judge is
+never of the family it judges (`judge_separation`). Two more settings of `config.local.toml`:
 
 ```toml
-# Example config.local.toml: DeepSeek implements on OpenCode, Kimi reviews on Pi
-harness = "opencode"
-judge_separation = "family"
-
-[harnesses]
-review = "pi"
-holdout = "pi"
-
-[models]
-default = "deepseek/deepseek-chat"
-implement = "deepseek/deepseek-reasoner"
-review = "moonshot/kimi-k2.5"
-holdout = "moonshot/kimi-k2.5"
-plan_review = "moonshot/kimi-k2.5"
-
-[model_prices."deepseek/deepseek-reasoner"]
-input = 0.55
-output = 2.19
-cache_read = 0.14
-
 [quality]
 require_stack = true
 require_pbt = true   # optional: enforce Hypothesis (Python), rapid (Go), or Kotest (Kotlin) property tests

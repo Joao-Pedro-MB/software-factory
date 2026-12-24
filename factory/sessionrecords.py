@@ -29,12 +29,21 @@ class SessionFault(MachineStopped):
 FAULT_REMEDY = {"login": "log in again with `claude`", "credit": "add credit to the account"}
 
 
-def spent(cost: object, budget: float) -> float:
+def remedy(fault: str, model: str) -> str:
+    """What the operator does about a login or a credit fault of a session on `model`: Claude's login, or the key of the provider that refused it."""
+    from . import harnesses
+    if fault == "login" and harnesses.provider_of(model) not in ("", "anthropic"):
+        return f"check the key in {harnesses.key_words(model)}"
+    return FAULT_REMEDY[fault]
+
+
+def spent(cost: object, budget: float, capped: bool = True) -> float:
     """What a session is charged: its reported cost clamped to [0, budget]; anything that is not a finite number
-    (NaN would switch every budget comparison off) is charged the whole budget, the most it could have spent."""
+    (NaN would switch every budget comparison off) is charged the whole budget, the most it could have spent. Not `capped`: a session of a CLI that does
+    not stop at a budget is charged all it spent."""
     if isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(cost):
         return budget
-    return min(max(float(cost), 0.0), budget)
+    return min(max(float(cost), 0.0), budget) if capped else max(float(cost), 0.0)
 
 
 def research_vars(state: dict) -> dict[str, str]:
@@ -53,9 +62,12 @@ def preflight(ctx, node: str, *then: str) -> None:
     spent) when the session it is about to start would be refused for its stored login. The same check the session
     makes (`sandbox.require_login`), for the same timeout; with no sandbox there is no login copy and nothing to check.
     `then`: the kinds of the sessions the node runs after the first without a checkpoint between them (a lapse in the middle would run
-    the node, and what it paid for, again): the login must outlast the sum of all their timeouts, and the margin once."""
+    the node, and what it paid for, again): the login must outlast the sum of all their timeouts, and the margin once.
+    A run with a node on another CLI also needs the key of that node's provider: `MachineStopped` when it is not set, before anything is spent."""
+    from . import harnesses
+    if problem := harnesses.key_problem(ctx.cfg):
+        raise MachineStopped(problem)
     if (policy := ctx.session_sandbox) is not None:
-        from . import harnesses
         claude_nodes = [kind for kind in (node, *then) if harnesses.for_node(ctx.cfg, kind).needs_claude_login]
         if not claude_nodes:
             return

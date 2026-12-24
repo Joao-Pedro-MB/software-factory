@@ -1,179 +1,119 @@
-"""Pi coding agent harness adapter (`pi -p --no-session --mode json`)."""
+"""Pi (`pi --mode json`), written against 1.10.0 and proved on it (tests/test_harness_live.py).
+
+What shapes the command: the prompt is read from stdin; every kind of project or user resource is switched off by its own flag; the provider and the model are two arguments,
+because Pi guesses at a `provider/model` it does not know and may pick another provider. Pi has no turn limit (`limits`). It exits 0 whatever happened: only its events say how a session
+ended. `agent_settled` is the last one, and the answer is the last assistant message, believed only when that message's `stopReason` is `stop`."""
 from __future__ import annotations
 
 import json
+import shutil
+from pathlib import Path
 
-from . import guards as guards_mod
-from . import schema as schema_mod
-from .base import Harness, SessionSpec, capability_profile, compute_cost, parse_retry_after, safe_float, safe_int
+from .. import models
+from .base import PROVIDERS, Harness, Launch, Outcome, SessionSpec, Unavailable, base_url, events, installed, model_id, provider_of, safe_float, under_home
+from .guards import limits_for
 
-_PROFILE_TOOLS = {
-    "none": "",
-    "read_only": "read,grep,find,ls",
-    "plan_write": "read,grep,find,ls,write,edit",
-    "review_exec": "read,grep,find,ls,bash",
-    "code_exec": "read,grep,find,ls,write,edit,bash",
-}
+_TOOLS = {"none": "", "read_only": "read,grep,find,ls", "plan_write": "read,grep,find,ls,write,edit", "review_exec": "read,grep,find,ls,bash",
+          "code_exec": "read,grep,find,ls,write,edit,bash"}
+_THINKING = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+AGENT = ".pi/agent"
+DEFAULT_CONTEXT, DEFAULT_OUTPUT = 128_000, 32_768   # of a model Pi's catalogue does not have
+# How a model its catalogue does not have is spoken to, by lineage: what its catalogue says of that lineage's newer models.
+_COMPAT = {"deepseek": {"thinkingFormat": "deepseek", "requiresReasoningContentOnAssistantMessages": True, "maxTokensField": "max_tokens"},
+           "kimi": {"thinkingFormat": "deepseek", "supportsReasoningEffort": False, "maxTokensField": "max_tokens"},
+           "glm": {"thinkingFormat": "zai", "supportsReasoningEffort": False, "zaiToolStream": True, "maxTokensField": "max_tokens"}}
 
-_EFFORT_TO_THINKING = {"low": "low", "medium": "medium", "high": "high", "max": "max", "off": "off"}
+
+def _entry_script() -> Path:
+    """Pi's own JavaScript entry: `~/.pi/agent/bin/pi` is a shell script that starts the release its installer selected; any other install is a link to the entry."""
+    home = Path.home() / AGENT
+    found = installed("pi", home / "bin/pi").resolve()
+    if found == (home / "bin/pi").resolve():
+        try:
+            release = home / "install/releases" / (home / "install/current-version").read_text().strip()
+        except OSError:
+            raise Unavailable(f"Pi's installed release cannot be read ({home / 'install/current-version'})") from None
+        found = (release / "node_modules/.bin/pi").resolve()
+    if found.suffix not in (".js", ".mjs", ".cjs") or not found.is_file() or "node_modules" not in found.parts:
+        raise Unavailable(f"the `pi` CLI is installed in a way the factory does not know ({found})")
+    return found
+
+
+def _catalogued(tree: Path, provider: str, model: str) -> bool:
+    """Whether Pi's own model catalogue has the model (`modelOverrides` works for these only, a whole entry is needed for any other)."""
+    try:
+        doc = json.loads((tree / "@earendil-works/pi-ai/dist/providers/data" / f"{provider}.json").read_text())
+        return any(f"chat:{model}" in group for group in doc.values())
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
 
 
 class PiHarness(Harness):
     name = "pi"
     binary = "pi"
-    needs_claude_login = False
-    native_schema = False
-    supports_plugins = False
+    limits = ("max_completion_tokens",)
 
-    def build_cmd(self, spec: SessionSpec) -> list[str]:
-        cmd = [
-            "pi", "-p",
-            "--no-session",
-            "--mode", "json",
-            "--model", spec.model,
-            "--no-extensions",
-            "--no-skills",
-            "--no-prompt-templates",
-            "--no-themes",
-            "--no-context-files",
-            "--no-mcp",
-            "--no-approve",
-        ]
-        if spec.effort and (thinking := _EFFORT_TO_THINKING.get(spec.effort.lower())):
-            cmd += ["--thinking", thinking]
-        profile = capability_profile(spec.tools, spec.allowed)
-        if profile == "none":
-            cmd += ["--no-tools"]
-        elif tools_csv := _PROFILE_TOOLS.get(profile, ""):
-            cmd += ["--tools", tools_csv]
-        return cmd
+    def launch(self, spec: SessionSpec, state: Path, key: str) -> Launch:
+        script = _entry_script()
+        tree = Path(*script.parts[:script.parts.index("node_modules") + 1])
+        node = shutil.which("node")
+        if node is None:
+            raise Unavailable("the `pi` CLI needs `node`, which is not on PATH")
+        node_bin = Path(node).resolve()
+        provider = provider_of(spec.model)
+        prov, var = PROVIDERS[provider].cli["pi"]
+        mid, most = model_id(spec.model), limits_for(spec.model, spec.node, spec.cfg).max_completion_tokens
+        p = models.price(spec.model, spec.cfg)
+        cost = {"input": p["input"], "output": p["output"], "cacheRead": p["cache_read"], "cacheWrite": p["cache_write"]} if p else None
+        entry: dict = {"baseUrl": base_url(provider, spec.cfg)}
+        if _catalogued(tree, prov, mid):
+            if own := {**({"maxTokens": most} if most else {}), **({"cost": cost} if cost else {})}:
+                entry["modelOverrides"] = {mid: own}
+        else:   # without an entry Pi would use another model's prices and output limit
+            entry["models"] = [{"id": mid, "reasoning": True, "input": ["text"], "contextWindow": DEFAULT_CONTEXT, "maxTokens": most or DEFAULT_OUTPUT,
+                                "cost": cost or dict.fromkeys(("input", "output", "cacheRead", "cacheWrite"), 0),
+                                **({"compat": c} if (c := _COMPAT.get(models.family(spec.model) or "")) and prov != "openrouter" else {})}]
+        agent = state / "agent"
+        agent.mkdir()
+        (agent / "models.json").write_text(json.dumps({"providers": {prov: entry}}))
+        (agent / "settings.json").write_text("{}")
+        home = Path.home()
+        cmd = [str(node_bin), str(script), "--mode", "json", "--no-session", "--offline", "--agent-dir", str(home / AGENT), "--no-approve", "--no-context-files",
+               "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-mcp", "--no-themes", "--provider", prov, "--model", mid]
+        if spec.effort in _THINKING:
+            cmd += ["--thinking", spec.effort]
+        tools = _TOOLS[spec.profile]
+        cmd += ["--tools", tools] if tools else ["--no-tools"]
+        bins = home / AGENT / "bin"   # the `fd` its find tool needs, where Pi keeps it
+        return Launch(cmd, {var: key}, state=((agent, AGENT),), runtime=under_home(tree, node_bin, *([bins] if bins.is_dir() else [])))
 
-    def extra_env(self, spec: SessionSpec) -> dict[str, str]:
-        env = {"PI_OFFLINE": "0"}
-        g = guards_mod.for_model(spec.model, spec.node, spec.cfg)
-        if g.max_completion_tokens is not None:
-            env["PI_MAX_TOKENS"] = str(g.max_completion_tokens)
-        if g.max_turns is not None:
-            env["PI_MAX_TURNS"] = str(g.max_turns)
-        if g.clear_thinking is False:
-            env["ZHIPU_CLEAR_THINKING"] = "false"
-        if g.tool_stream:
-            env["ZHIPU_TOOL_STREAM"] = "true"
-        return env
-
-    def prepare_prompt(self, prompt: str, spec: SessionSpec) -> str:
-        if spec.schema is not None:
-            return prompt.rstrip() + schema_mod.schema_instruction(spec.schema)
-        return prompt
-
-    def parse_output(self, stdout: str, returncode: int, budget: float, *,
-                     stderr: str = "", spec: SessionSpec | None = None):
-        from .. import llm
-        model = spec.model if spec else ""
-        cfg = spec.cfg if spec else None
-        schema = spec.schema if spec else None
-        g = guards_mod.for_model(model, spec.node if spec else "", cfg) if model else None
-
-        texts: list[str] = []
-        tokens = {"tokens_in": 0, "tokens_out": 0, "cache_read": 0, "cache_write": 0}
-        turns = 0
-        reported_cost = 0.0
-        used_models: list[str] = []
-        error_text = ""
-        finish_reason = ""
-
-        for raw in (stdout or "").splitlines():
-            raw = raw.strip()
-            if not raw:
-                continue
-            try:
-                ev = json.loads(raw)
-            except ValueError:
-                continue
-            if not isinstance(ev, dict):
-                continue
-            ev_type = ev.get("type", "")
-            if ev_type == "message_end":
-                msg = ev.get("message") if isinstance(ev.get("message"), dict) else ev
-                if msg.get("role") == "assistant":
-                    turns += 1
-                    if isinstance(msg.get("stopReason"), str):
-                        finish_reason = msg["stopReason"]
-                    if isinstance(msg.get("model"), str) and msg["model"] not in used_models:
-                        used_models.append(msg["model"])
-                    content = msg.get("content")
-                    if isinstance(content, str):
-                        texts.append(content)
-                        if content.strip():
-                            error_text = ""
-                    elif isinstance(content, list):
-                        for block in content:
-                            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
-                                texts.append(block["text"])
-                                if block["text"].strip():
-                                    error_text = ""
-                    usage = msg.get("usage")
-                    if isinstance(usage, dict):
-                        tokens["tokens_in"] += safe_int(usage.get("input") or usage.get("inputTokens"))
-                        tokens["tokens_out"] += safe_int(usage.get("output") or usage.get("outputTokens"))
-                        tokens["cache_read"] += safe_int(usage.get("cacheRead"))
-                        tokens["cache_write"] += safe_int(usage.get("cacheWrite"))
-                        cost_obj = usage.get("cost")
-                        if isinstance(cost_obj, dict):
-                            reported_cost += safe_float(cost_obj.get("total"))
-                        else:
-                            reported_cost += safe_float(cost_obj)
-                    if msg.get("stopReason") == "error" and isinstance(msg.get("errorMessage"), str):
-                        error_text = msg["errorMessage"]
-            elif ev_type == "error":
-                error_text = str(ev.get("error") or ev.get("message") or ev)
-
-        meta = {k: v for k, v in tokens.items() if v > 0}
-        if turns:
-            meta["turns"] = turns
-        has_tokens = any(tokens[k] > 0 for k in tokens)
-        idle_err = (returncode != 0 or bool(error_text)) and not has_tokens and not texts
-        charge = 0.0 if idle_err else compute_cost(reported_cost, meta, model, budget, cfg)[0]
-        combined_err = f"{error_text}\n{stderr}".strip()
-        retry_after = parse_retry_after(combined_err)
-
-        if returncode != 0 or error_text:
-            fault = llm._fault_in(combined_err[:2000])
-            infra = fault in ("limit", "outage")
-            why = llm.FAULT_WORDS[fault] if fault else (error_text or f"pi exited {returncode}")
-            return llm.LLMResult(
-                ok=False, cost_usd=charge, error=why, ran=bool(turns or texts),
-                infra=infra, models=tuple(used_models[:llm.MAX_MODELS]), meta=meta,
-                idle=not has_tokens and not texts and returncode >= 0,
-                fault=fault, retry_after_s=retry_after,
-            )
-
-        full_text = "\n".join(texts).strip()
-        if guards_mod.is_empty_json_glitch(full_text, finish_reason, g):
-            return llm.LLMResult(
-                ok=False, cost_usd=charge, error="model returned empty/whitespace output with stop (retryable)",
-                ran=True, infra=True, models=tuple(used_models[:llm.MAX_MODELS]), meta=meta,
-                raw_text=full_text,
-            )
-        if schema is None:
-            return llm.LLMResult(
-                ok=True, structured={"text": full_text}, cost_usd=charge,
-                models=tuple(used_models[:llm.MAX_MODELS]), meta=meta, raw_text=full_text,
-            )
-        parsed = schema_mod.extract_json(full_text)
-        if parsed is None:
-            return llm.LLMResult(
-                ok=False, cost_usd=charge, error="no JSON object found in pi output",
-                ran=True, infra=False, models=tuple(used_models[:llm.MAX_MODELS]), meta=meta,
-                raw_text=full_text,
-            )
-        if err := schema_mod.validate_schema(parsed, schema):
-            return llm.LLMResult(
-                ok=False, cost_usd=charge, error=f"schema validation failed: {err}",
-                ran=True, infra=False, models=tuple(used_models[:llm.MAX_MODELS]), meta=meta,
-                raw_text=full_text,
-            )
-        return llm.LLMResult(
-            ok=True, structured=parsed, cost_usd=charge,
-            models=tuple(used_models[:llm.MAX_MODELS]), meta=meta, raw_text=full_text,
-        )
+    def read(self, stdout: str, returncode: int, state: Path) -> Outcome:
+        o, last, settled = Outcome(), None, False
+        for ev in events(stdout):
+            kind = ev.get("type")
+            usage = None
+            if kind == "message_end" and isinstance(msg := ev.get("message"), dict) and msg.get("role") == "assistant":
+                last, settled = msg, False
+                o.turns += 1
+                o.model = msg["model"] if isinstance(msg.get("model"), str) else o.model
+                usage = msg.get("usage")
+            elif kind == "message_start" and isinstance(msg := ev.get("message"), dict) and msg.get("role") == "assistant":
+                last, settled = None, False   # a new answer has begun: the refusal (or the answer) before it is not the last word
+            elif kind == "compaction_end" and isinstance(ev.get("result"), dict):
+                usage = ev["result"].get("usage")
+            elif kind == "agent_settled":
+                settled = ev.get("aborted") is not True
+            if isinstance(usage, dict):
+                o.count(tokens_in=usage.get("input"), tokens_out=usage.get("output"), cache_read=usage.get("cacheRead"), cache_write=usage.get("cacheWrite"))
+                o.cost += safe_float((usage.get("cost") or {}).get("total")) if isinstance(usage.get("cost"), dict) else 0.0
+        if last is None:
+            return o
+        content = last.get("content")
+        o.text = "".join(b["text"] for b in content if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)) if isinstance(content, list) else ""
+        reason = last.get("stopReason")
+        o.ended = settled and reason == "stop"
+        if reason == "length":
+            o.stopped = "the answer was cut at the output limit"
+        elif reason in ("error", "aborted"):
+            o.error = str(last.get("errorMessage") or reason)
+        return o

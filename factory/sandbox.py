@@ -150,6 +150,10 @@ class Policy:
     stack_run: bool = False          # a command or a session of a build that has a stack: the operator's own variables that load code or change what a tool
                                      # runs (`stacks.env_dropped`) are not passed on, with or without a service, and a build without a service gets none of
                                      # the orchestrator's service variables either. Off: the environment is what it always was
+    session_state: tuple[tuple[Path, str], ...] = ()   # (a directory the orchestrator made for this session, a path relative to $HOME): bound read-write there, over whatever the
+                                     # private home holds at that name (a non-Claude CLI's configuration, credentials and history: `harnesses.Launch.state`)
+    workspace_ro: bool = False       # the workspace itself is bound read-only (a session that may only read it, on a CLI whose own limits are not what is trusted); a `writable`
+                                     # path inside it stays writable. No meaning with `ephemeral`, whose writes die with the process
     ca_cert_file: Path | None = None   # optional host CA bundle PEM file bound read-only into networked sandboxes (`/run/factory-ca.pem`) for corporate TLS proxies
 
 
@@ -298,6 +302,9 @@ def wrap(cmd: list[str], *, cwd: Path, policy: Policy, extra_writable: tuple[Pat
         cfg = policy.session_config.resolve()
         argv += ["--bind", str(cfg / ".claude"), str(real_home / ".claude"),
                  "--bind", str(cfg / "claude.json"), str(real_home / ".claude.json")]
+    for src, rel in policy.session_state:   # before `home_readable`, which shows the CLI's own program again below it
+        _no_symlinks(src)
+        argv += ["--bind", str(src), str(real_home / rel)]
     for src, rel in policy.home_cache:   # a session-filled cache, readable but never writable; it must really live in the home
         s, depth = src.resolve(), len(Path(rel).parts)
         if s.exists() and len(src.parents) >= depth and _covers(src.parents[depth - 1].resolve(), s):
@@ -318,7 +325,7 @@ def wrap(cmd: list[str], *, cwd: Path, policy: Policy, extra_writable: tuple[Pat
         if git_dir is not None:   # after the overlay: the export's empty `.git` becomes the workspace's, read-only
             argv += ["--ro-bind", str(git_dir), str(cwd / ".git")]
     else:
-        argv += ["--bind", str(cwd), str(cwd)]
+        argv += ["--ro-bind" if policy.workspace_ro else "--bind", str(cwd), str(cwd)]
         if git_dir is not None:
             argv += ["--ro-bind", str(git_dir), str(cwd / ".git")]
         elif (cwd / ".git").exists() and not policy.git_writable:   # agent code must not plant hooks or core.fsmonitor for the orchestrator's git
@@ -829,7 +836,8 @@ def clear_mount_parents(home: Path, policy: Policy, cwd: Path | None) -> None:
     homes = [Path.home().resolve(), Path.home()]
     dests: list[tuple[Path, bool]] = [] if cwd is None else [(cwd.resolve(), True)]
     dests += [(Path(os.path.abspath(p)), p.is_dir()) for p in (*policy.home_readable, *policy.writable)]
-    dests += [(homes[0] / rel, True) for _, rel in policy.home_cache]
+    dests += [(homes[0] / rel, True) for _, rel in (*policy.home_cache, *policy.session_state)]
+    dests += [(Path(os.path.abspath(p)), True) for p in policy.overlays]
     for dest, is_dir in dests:
         base = next((h for h in homes if _covers(h, dest) and dest != h), None)
         if base is None:
@@ -853,7 +861,7 @@ def clear_mount_parents(home: Path, policy: Policy, cwd: Path | None) -> None:
 # `CLAUDE.md`): the names the tree check refuses, so that what a build may not leave is also what a session may not inherit.
 INSTRUCTION_NAMES = treecheck.PROTECTED_FILE_NAMES
 INSTRUCTION_DIRS = treecheck.PROTECTED_DIR_NAMES
-HARNESS_STATE_DIRS = (".claude", ".opencode", ".pi", ".hermes")   # in the root of a session's home these are where a harness keeps its own state: the orchestrator's to manage, never removed there
+HARNESS_STATE_DIRS = (".claude",)   # in the root of a session's home this is a mount point the orchestrator manages: never removed there
 
 
 def clear_instruction_files(home: Path, cwd: Path | None) -> None:
@@ -861,9 +869,8 @@ def clear_instruction_files(home: Path, cwd: Path | None) -> None:
     (which is a directory of the private home too); the next session, which may be a less confined one, must not
     inherit them. Removed, each by its own name and never through a link, from the home's root and from every
     ancestor of the workspace as it appears inside the home. The root's `.claude` is the mount point the
-    orchestrator manages (what is in it is hidden by the bind), and the root's `.opencode`, `.pi` and `.hermes` are the
-    state directories the orchestrator will manage the same way for those harnesses (`HARNESS_STATE_DIRS`), so none of those is
-    removed from the root; one in an ancestor is removed, and `.agents` and `.cursor`, which are no harness's state, are removed from the root too."""
+    orchestrator manages (what is in it is hidden by the bind), so it stays; every other name is removed there too: a session of
+    another CLI is given its state directories fresh (`Policy.session_state`), never what an earlier one left."""
     places: list[Path] = [Path()]
     if cwd is not None:
         for base in (Path.home().resolve(), Path.home()):

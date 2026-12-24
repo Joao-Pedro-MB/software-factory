@@ -1,189 +1,96 @@
-"""OpenCode harness adapter (`opencode run --standalone --format json --auto`)."""
+"""OpenCode (`opencode run --standalone --format json`), written against 2.6.6 and proved on it (tests/test_harness_live.py).
+
+What a session may do is said by an agent of our own in the inline configuration (`OPENCODE_CONFIG_CONTENT`): everything denied, then the tools of the profile allowed. (A tool that
+needs one of the allowed actions comes with it: `edit` brings `opencode_worktree_remove`.) There is no permission variable. `--standalone` keeps it from handing the work to a server of the user's, `--title` saves a model request, and the
+project's own configuration and instruction files are not read. There is no final event: a session ended well when the last `step_finish` has a reason that is
+an end of the model's own (`stop`) and the process exited 0. It retries refusals and lost connections by itself, about ten times, and waits as long as a `Retry-After` says: the
+session's timeout is what bounds that (`Harness.timed_out`)."""
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
-from . import guards as guards_mod
-from . import schema as schema_mod
-from .base import Harness, SessionSpec, capability_profile, compute_cost, parse_retry_after, safe_float, safe_int
+from .. import models
+from .base import PROVIDERS, Harness, Launch, Outcome, SessionSpec, Unavailable, base_url, events, installed, model_id, provider_of, safe_float, safe_int, under_home
+from .guards import limits_for
 
-_EFFORT_TO_VARIANT = {"low": "low", "medium": "medium", "high": "high", "max": "high"}
+_READ = ("read", "glob", "grep")
+_ACTIONS = {"none": (), "read_only": _READ, "plan_write": (*_READ, "edit"), "review_exec": (*_READ, "shell"), "code_exec": (*_READ, "edit", "shell")}
+_STATE = (".config/opencode", ".local/share/opencode", ".local/state/opencode", ".cache/opencode", ".opencode")
+DEFAULT_CONTEXT, DEFAULT_OUTPUT = 128_000, 32_000
 
 
-def _permission_json(profile: str) -> str:
-    """Build `OPENCODE_PERMISSION` JSON mapping a coarse capability profile."""
-    if profile == "none":
-        return json.dumps({"*": "deny"})
-    if profile == "read_only":
-        return json.dumps({"read": "allow", "glob": "allow", "grep": "allow", "list": "allow",
-                           "edit": "deny", "write": "deny", "bash": "deny", "webfetch": "deny"})
-    if profile == "plan_write":
-        return json.dumps({"read": "allow", "glob": "allow", "grep": "allow", "list": "allow",
-                           "edit": "allow", "write": "allow", "bash": "deny"})
-    if profile == "review_exec":
-        return json.dumps({"read": "allow", "glob": "allow", "grep": "allow", "list": "allow",
-                           "edit": "deny", "write": "deny", "bash": "allow"})
-    # code_exec: bwrap + egress proxy enforce the real OS boundary; deny git-history mutations as defense in depth
-    return json.dumps({
-        "read": "allow", "glob": "allow", "grep": "allow", "list": "allow",
-        "edit": "allow", "write": "allow", "bash": "allow",
-        "bash(git commit*)": "deny", "bash(git push*)": "deny", "bash(git reset*)": "deny",
-    })
+def _body(spec: SessionSpec) -> dict:
+    """What a request carries beyond what OpenCode sends: the effort where the API has such a parameter, and for GLM to keep the reasoning of earlier turns."""
+    fam, effort = models.family(spec.model), "max" if spec.effort in ("xhigh", "max") else "high"
+    if provider_of(spec.model) == "openrouter":
+        return {"reasoning": {"effort": "low" if spec.effort == "low" else "medium" if spec.effort == "medium" else "high"}} if spec.effort else {}
+    if fam == "deepseek" and spec.effort:
+        return {"thinking": {"type": "enabled"}, "reasoning_effort": effort}
+    if fam == "glm":
+        return {"thinking": {"type": "enabled", "clear_thinking": False}}
+    return {}
 
 
 class OpenCodeHarness(Harness):
     name = "opencode"
     binary = "opencode"
-    needs_claude_login = False
-    native_schema = False
-    supports_plugins = False
 
-    def build_cmd(self, spec: SessionSpec) -> list[str]:
-        model_arg = spec.model
-        if spec.effort and "#" not in model_arg and (variant := _EFFORT_TO_VARIANT.get(spec.effort.lower())):
-            model_arg = f"{model_arg}#{variant}"
-        cmd = [
-            "opencode", "run",
-            "--standalone",
-            "--format", "json",
-            "--auto",
-            "--archived",
-            "-m", model_arg,
-        ]
-        return cmd
+    def launch(self, spec: SessionSpec, state: Path, key: str) -> Launch:
+        binary = installed("opencode", Path.home() / ".opencode/bin/opencode").resolve()
+        with binary.open("rb") as f:
+            if f.read(4) != b"\x7fELF":
+                raise Unavailable(f"the `opencode` CLI is installed in a way the factory does not know: {binary} is not the standalone program its installer puts at ~/.opencode/bin/opencode")
+        provider = provider_of(spec.model)
+        prov, var = PROVIDERS[provider].cli["opencode"]
+        mid, most = model_id(spec.model), limits_for(spec.model, spec.node, spec.cfg)
+        model: dict = {}
+        if most.max_completion_tokens:
+            model["limit"] = {"context": DEFAULT_CONTEXT, "output": most.max_completion_tokens}
+        if body := _body(spec):
+            model["body"] = body
+        if p := models.price(spec.model, spec.cfg):
+            model["cost"] = {"input": p["input"], "output": p["output"], "cache": {"read": p["cache_read"], "write": p["cache_write"]}}
+        rules = [("*", "deny"), *((a, "allow") for a in _ACTIONS[spec.profile]), ("external_directory", "deny")]
+        agent = {"mode": "primary", "permissions": [{"action": a, "resource": "*", "effect": e} for a, e in rules], **({"steps": most.max_turns} if most.max_turns else {})}
+        config = {"providers": {prov: {"settings": {"baseURL": base_url(provider, spec.cfg)}, "models": {mid: model}}}, "agents": {"factory": agent}}
+        dirs = []
+        for rel in _STATE:
+            (d := state / rel.replace("/", "-").strip(".")).mkdir()
+            dirs.append((d, rel))
+        env = {var: key, "OPENCODE_CONFIG_CONTENT": json.dumps(config), "OPENCODE_DISABLE_PROJECT_CONFIG": "1", "OPENCODE_DISABLE_CLAUDE_CODE": "1",
+               "OPENCODE_DISABLE_MODELS_FETCH": "1", "OPENCODE_DISABLE_AUTOUPDATE": "1"}
+        cmd = [str(binary), "run", "--standalone", "--format", "json", "--title", "factory", "-m", f"{prov}/{mid}", "--agent", "factory"]
+        return Launch(cmd, env, state=tuple(dirs), runtime=under_home(binary))
 
-    def extra_env(self, spec: SessionSpec) -> dict[str, str]:
-        profile = capability_profile(spec.tools, spec.allowed)
-        env = {"OPENCODE_PERMISSION": _permission_json(profile)}
-        g = guards_mod.for_model(spec.model, spec.node, spec.cfg)
-        if g.max_completion_tokens is not None:
-            env["OPENCODE_MAX_OUTPUT_TOKENS"] = str(g.max_completion_tokens)
-        if g.max_turns is not None:
-            env["OPENCODE_MAX_STEPS"] = str(g.max_turns)
-        if g.clear_thinking is False:
-            env["ZHIPU_CLEAR_THINKING"] = "false"
-        if g.tool_stream:
-            env["ZHIPU_TOOL_STREAM"] = "true"
-        return env
-
-    def prepare_prompt(self, prompt: str, spec: SessionSpec) -> str:
-        if spec.schema is not None:
-            return prompt.rstrip() + schema_mod.schema_instruction(spec.schema)
-        return prompt
-
-    def parse_output(self, stdout: str, returncode: int, budget: float, *,
-                     stderr: str = "", spec: SessionSpec | None = None):
-        from .. import llm
-        model = spec.model if spec else ""
-        cfg = spec.cfg if spec else None
-        schema = spec.schema if spec else None
-        g = guards_mod.for_model(model, spec.node if spec else "", cfg) if model else None
-
-        texts: list[str] = []
-        tokens = {"tokens_in": 0, "tokens_out": 0, "cache_read": 0, "cache_write": 0}
-        turns = 0
-        reported_cost = 0.0
-        used_models: list[str] = []
-        error_text = ""
-        error_status: int | None = None
-        retry_after_ms: float | None = None
-        finish_reason = ""
-
-        for raw in (stdout or "").splitlines():
-            raw = raw.strip()
-            if not raw:
-                continue
-            try:
-                ev = json.loads(raw)
-            except ValueError:
-                continue
-            if not isinstance(ev, dict):
-                continue
-            ev_type = ev.get("type", "")
-            part = ev.get("part") if isinstance(ev.get("part"), dict) else ev
-            if ev_type in ("text", "message") and isinstance(part.get("text"), str):
+    def read(self, stdout: str, returncode: int, state: Path) -> Outcome:
+        o, texts, reason = Outcome(), [], ""
+        for ev in events(stdout):
+            kind = ev.get("type")
+            part = ev["part"] if isinstance(ev.get("part"), dict) else {}
+            if kind == "step_start":   # a step that was broken off is sent again from its start: what it had said is not an answer
+                texts, reason = [], ""
+            elif kind == "text" and isinstance(part.get("text"), str):
                 texts.append(part["text"])
-                error_text = ""   # a subsequent assistant text means an earlier transient error recovered
-            elif ev_type == "step_finish":
-                turns += 1
-                if isinstance(part.get("reason"), str):
-                    finish_reason = part["reason"]
-                reported_cost += safe_float(part.get("cost"))
-                tok = part.get("tokens")
-                if isinstance(tok, dict):
-                    tokens["tokens_in"] += safe_int(tok.get("input"))
-                    tokens["tokens_out"] += safe_int(tok.get("output"))
-                    cache = tok.get("cache") if isinstance(tok.get("cache"), dict) else {}
-                    tokens["cache_read"] += safe_int(cache.get("read"))
-                    tokens["cache_write"] += safe_int(cache.get("write"))
-                if isinstance(part.get("model"), str) and part["model"] not in used_models:
-                    used_models.append(part["model"])
-            elif ev_type == "error":
-                err = ev.get("error")
-                if isinstance(err, dict):
-                    nested = err.get("data") if isinstance(err.get("data"), dict) else {}
-                    error_text = str(err.get("message") or nested.get("message") or err.get("name") or err)
-                    st = err.get("statusCode") or err.get("status") or nested.get("statusCode") or nested.get("status")
-                    if isinstance(st, int) and not isinstance(st, bool):
-                        error_status = st
-                    ra_ms = err.get("retryAfterMs") or nested.get("retryAfterMs")
-                    if isinstance(ra_ms, (int, float)) and not isinstance(ra_ms, bool) and ra_ms > 0:
-                        retry_after_ms = float(ra_ms)
-                elif isinstance(err, str):
-                    error_text = err
-
-        meta = {k: v for k, v in tokens.items() if v > 0}
-        if turns:
-            meta["turns"] = turns
-        has_tokens = any(tokens[k] > 0 for k in tokens)
-        idle_err = (returncode != 0 or bool(error_text)) and not has_tokens and not texts
-        charge = 0.0 if idle_err else compute_cost(reported_cost, meta, model, budget, cfg)[0]
-        combined_err = f"{error_text}\n{stderr}".strip()
-        retry_after = (retry_after_ms / 1000.0) if retry_after_ms is not None else parse_retry_after(combined_err)
-
-        if returncode != 0 or error_text:
-            fault = ""
-            if error_status in llm._FAULT_BY_STATUS:
-                fault = llm._FAULT_BY_STATUS[error_status]
-            elif error_status is not None and error_status in llm.TRANSIENT_STATUSES:
-                fault = "outage"
-            else:
-                fault = llm._fault_in(combined_err[:2000])
-            infra = fault in ("limit", "outage") or (error_status in llm.TRANSIENT_STATUSES if error_status else False)
-            why = llm.FAULT_WORDS[fault] if fault else (error_text or f"opencode exited {returncode}")
-            return llm.LLMResult(
-                ok=False, cost_usd=charge, error=why, ran=bool(turns or texts),
-                infra=infra, models=tuple(used_models[:llm.MAX_MODELS]), meta=meta,
-                idle=not has_tokens and not texts and returncode >= 0,
-                fault=fault, retry_after_s=retry_after,
-            )
-
-        full_text = "\n".join(texts).strip()
-        if guards_mod.is_empty_json_glitch(full_text, finish_reason, g):
-            return llm.LLMResult(
-                ok=False, cost_usd=charge, error="model returned empty/whitespace output with stop (retryable)",
-                ran=True, infra=True, models=tuple(used_models[:llm.MAX_MODELS]), meta=meta,
-                raw_text=full_text,
-            )
-        if schema is None:
-            return llm.LLMResult(
-                ok=True, structured={"text": full_text}, cost_usd=charge,
-                models=tuple(used_models[:llm.MAX_MODELS]), meta=meta, raw_text=full_text,
-            )
-        parsed = schema_mod.extract_json(full_text)
-        if parsed is None:
-            return llm.LLMResult(
-                ok=False, cost_usd=charge, error="no JSON object found in opencode output",
-                ran=True, infra=False, models=tuple(used_models[:llm.MAX_MODELS]), meta=meta,
-                raw_text=full_text,
-            )
-        if err := schema_mod.validate_schema(parsed, schema):
-            return llm.LLMResult(
-                ok=False, cost_usd=charge, error=f"schema validation failed: {err}",
-                ran=True, infra=False, models=tuple(used_models[:llm.MAX_MODELS]), meta=meta,
-                raw_text=full_text,
-            )
-        return llm.LLMResult(
-            ok=True, structured=parsed, cost_usd=charge,
-            models=tuple(used_models[:llm.MAX_MODELS]), meta=meta, raw_text=full_text,
-        )
+            elif kind == "step_finish":
+                o.turns += 1
+                o.error, o.status, o.retry_after, o.waits_until = "", None, None, None   # what was refused before was retried with success
+                reason = part["reason"] if isinstance(part.get("reason"), str) else ""
+                o.cost += safe_float(part.get("cost"))
+                tok = part["tokens"] if isinstance(part.get("tokens"), dict) else {}
+                cache = tok["cache"] if isinstance(tok.get("cache"), dict) else {}
+                o.count(tokens_in=tok.get("input"), tokens_out=safe_int(tok.get("output")) + safe_int(tok.get("reasoning")), cache_read=cache.get("read"), cache_write=cache.get("write"))
+            elif kind in ("retry", "error") and isinstance(err := ev.get("error"), dict):
+                o.error = f"{err.get('type') or ''}: {err.get('message') or ''}"
+                o.status = err["status"] if type(err.get("status")) is int else None
+                o.retry_after = safe_float(err.get("retryAfterMs")) / 1000 or None
+                o.waits_until = safe_float(ev.get("nextRetryAt")) / 1000 if kind == "retry" else None   # nothing is printed when the new try is accepted
+                if err.get("type") == "output-limit":
+                    o.stopped = "the answer was cut at the output limit"
+        o.text = "".join(texts)
+        o.ended = returncode == 0 and reason == "stop" and not o.error
+        if returncode == 0 and reason == "tool-calls":
+            o.stopped = "the session ended at its turn limit"
+        elif returncode == 0 and reason == "length":
+            o.stopped = "the answer was cut at the output limit"
+        return o

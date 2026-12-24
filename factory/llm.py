@@ -14,12 +14,14 @@ import re
 import socket
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Sequence
 
 from . import egress, harnesses, procio, safefs
 from . import sandbox as sb
+from .graph import MachineStopped
 from .harnesses import schema as schema_mod
 from .sandbox import SESSION_ENV_KEEP, Policy, wrap
 
@@ -40,7 +42,7 @@ class LLMResult:
     egress: object = None   # what the egress proxy refused during this session (`egress.Report`); None when the session had no allow-list
     fault: str = ""   # what the API failure was (`classify_fault`): "", "login", "credit", "limit" or "outage"; never set on a success
     retry_after_s: float | None = None   # optional provider Retry-After / reset delay in seconds
-    raw_text: str = ""   # raw assistant text from non-native-schema harnesses (for single schema-repair turn)
+    raw_text: str = ""   # the answer of a non-Claude session that ended well and does not match the schema: what its one repair turn is given; "" in every other result
 
     def __post_init__(self) -> None:
         if self.ok:
@@ -342,12 +344,11 @@ def session_argv(cmd: list[str], cwd: Path, policy: Policy | None) -> list[str]:
     return cmd if policy is None else wrap(cmd, cwd=cwd, policy=policy)
 
 
-def session_env(policy: Policy | None, *, harness: str = "claude", model: str = "") -> dict | None:
-    """None means inherit the orchestrator's environment (no sandbox)."""
+def session_env(policy: Policy | None) -> dict | None:
+    """The environment of a Claude session. None means inherit the orchestrator's environment (no sandbox)."""
     if policy is None:
         return None
-    keep = SESSION_ENV_KEEP if harness == "claude" and not model else harnesses.env_keep_for(harness, model)
-    return sb.env(policy, dict(os.environ), keep=keep)
+    return sb.env(policy, dict(os.environ), keep=SESSION_ENV_KEEP)
 
 
 def root_of(cwd: Path, log_path: Path) -> Path:
@@ -369,106 +370,101 @@ def claude_runner(prompt: str, *, model: str, schema: dict | None, tools: list[s
                   parse: Callable = None, settings: str | None = None, path_first: Path | None = None,
                   extra_env: dict[str, str] | None = None, harness: str = "claude",
                   cfg: dict | None = None, node: str = "") -> LLMResult:
-    """One session. Defaults to the `claude` harness; when `harness` names another registered adapter
-    (`opencode`, `hermes`, `pi`), delegates command building, prompt schema instructions, output parsing,
-    and up to one schema-repair turn to that adapter. `output_format` and `parse` are for the session
-    self-check and limit probe. `path_first` and `extra_env` apply when there is no sandbox."""
-    adapter = harnesses.get(harness)
-    usage_file: Path | None = None
-    if adapter.name == "hermes":
-        # Place usage_file inside sandbox's private home (writable under bwrap, never masked by state_dir tmpfs)
-        usage_root = sandbox.home if (sandbox is not None and sandbox.home is not None) else log_path.parent
-        usage_root.mkdir(parents=True, exist_ok=True)
-        usage_file = usage_root / f".factory-{log_path.stem}-usage.json"
-    spec = harnesses.SessionSpec(
-        model=model, effort=effort, schema=schema, tools=tools, allowed=allowed,
-        budget=budget, isolation=isolation, plugin_dir=plugin_dir, mcp_config=mcp_config,
-        persist=persist, fallback=fallback, output_format=output_format, settings=settings,
-        node=node, cfg=cfg, usage_file=usage_file,
-    )
-    if adapter.name == "claude":
-        cmd = build_cmd(model=model, effort=effort, schema=schema, tools=tools, allowed=allowed,
-                        budget=budget, isolation=isolation, plugin_dir=plugin_dir, mcp_config=mcp_config, persist=persist,
-                        fallback=fallback, output_format=output_format, settings=settings)
-        run_prompt = prompt
-        adapter_env: dict[str, str] = {}
-        parser = parse or parse_result
-    else:
-        cmd = adapter.build_cmd(spec)
-        run_prompt = adapter.prepare_prompt(prompt, spec)
-        adapter_env = adapter.extra_env(spec)
-        parser = parse or (lambda out, code, b, stderr="": adapter.parse_output(out, code, b, stderr=stderr, spec=spec))
-        if adapter.name == "hermes":
-            if len(run_prompt.encode("utf-8")) > 65536:
-                # Avoid Linux MAX_ARG_STRLEN (128 KiB) E2BIG on large prompts/skills by streaming over stdin
-                cmd = [*cmd, "chat", "--query-file", "-", "--oneshot", "-Q"]
-            else:
-                cmd = [*cmd, "-z", run_prompt]
-                run_prompt = ""
-
-    env = session_env(sandbox, harness=adapter.name, model=model if adapter.name != "claude" else "")
-    if env is None and (path_first is not None or extra_env or adapter_env):
+    """One Claude Code session, or, when `harness` names another registered CLI (`opencode`, `hermes`, `pi`), one of that CLI (`_other_runner`, for which `cfg` and `node`
+    are). `output_format` and `parse` are for the session self-check and limit probe. `path_first` and `extra_env` apply when there is no sandbox."""
+    if harnesses.get(harness).name != "claude":
+        return _other_runner(harnesses.get(harness), prompt, harnesses.SessionSpec(model=model, effort=effort, schema=schema, tools=tools, allowed=allowed, budget=budget, node=node, cfg=cfg),
+                             cwd=cwd, timeout=timeout, log_path=log_path, sandbox=sandbox)
+    cmd = build_cmd(model=model, effort=effort, schema=schema, tools=tools, allowed=allowed,
+                    budget=budget, isolation=isolation, plugin_dir=plugin_dir, mcp_config=mcp_config, persist=persist,
+                    fallback=fallback, output_format=output_format, settings=settings)
+    env = session_env(sandbox)
+    if env is None and (path_first is not None or extra_env):
         env = dict(os.environ)
         if path_first is not None:
             env["PATH"] = ":".join([str(path_first), *(e for e in env.get("PATH", "").split(":") if e and e != str(path_first))])
-        env = {**sb.service_free(env, extra_env), **(extra_env or {}), **adapter_env}
-    elif env is not None and adapter_env:
-        env = {**env, **adapter_env}
+        env = {**sb.service_free(env, extra_env), **(extra_env or {})}
     config = None
     if sandbox:   # a fresh login copy for this session only, outside the home an agent can write; removed again below
         try:
             config = sb.prepare_session_home(sandbox.home, env, policy=sandbox, cwd=cwd,
-                                             valid_for=timeout + sb.LOGIN_MARGIN_S,
-                                             require_claude_login=adapter.needs_claude_login)   # LoginExpiring stops the run
+                                             valid_for=timeout + sb.LOGIN_MARGIN_S)   # LoginExpiring stops the run
         except (ValueError, OSError) as e:   # a home that cannot be prepared fails this session, not the run
             return LLMResult(ok=False, error=safefs.text(e))
         sandbox = dataclasses.replace(sandbox, session_config=config)
+    return _contained(cmd, prompt, cwd=cwd, timeout=timeout, log_path=log_path, sandbox=sandbox, env=env, budget=budget, parse=parse or parse_result, config=config)
+
+
+REPAIR_MIN_USD, REPAIR_TIMEOUT_S = 0.05, 120   # a repair turn starts only with this much of the node's budget left
+
+
+def _other_runner(adapter: harnesses.Harness, prompt: str, spec: harnesses.SessionSpec, *, cwd: Path, timeout: int, log_path: Path, sandbox: Policy | None) -> LLMResult:
+    """One session of a CLI other than Claude Code, and, when it did its work and only its answer does not match the schema, one more that is given that answer and no tools to
+    put it right. Both are charged. Refused, before anything is started, without a sandbox or without the provider's key."""
+    if sandbox is None or sandbox.home is None:
+        raise MachineStopped(f'the `{adapter.name}` harness runs only in the sandbox: set [sandbox] mode = "bwrap"')
+    if not harnesses.reaches(adapter, spec.model):   # (a model chosen while the run goes on: the configured ones were checked at load)
+        raise MachineStopped(f"the `{adapter.name}` harness cannot use {spec.model}")
+    if not (key := harnesses.provider_key(spec.model, dict(os.environ))):
+        raise MachineStopped(f"no key for {spec.model} on the `{adapter.name}` harness: export {harnesses.key_words(spec.model)}")
+    how = {"cwd": cwd, "sandbox": sandbox, "key": key}
+    res = _other_session(adapter, adapter.prompt(prompt, spec), spec, timeout=timeout, log_path=log_path, **how)
+    left = spec.budget - res.cost_usd
+    if res.ok or not res.raw_text or left < REPAIR_MIN_USD:
+        return res
+    try:
+        fixed = _other_session(adapter, schema_mod.repair_prompt(spec.schema, res.error, res.raw_text), dataclasses.replace(spec, tools=[], allowed=[], budget=left),
+                               timeout=min(timeout, REPAIR_TIMEOUT_S), log_path=log_path.with_name(log_path.stem + "-repair.json"), **how)
+    except Exception as e:   # the first session is paid for: its cost must reach the run. What is wrong with the machine stops the next session
+        return dataclasses.replace(res, error=f"{res.error}; the repair turn could not be run: {safefs.text(e)[:300]}", raw_text="")
+    cost = res.cost_usd + fixed.cost_usd
+    meta = {k: res.meta.get(k, 0) + fixed.meta.get(k, 0) for k in {**res.meta, **fixed.meta}}
+    if fixed.ok:
+        return dataclasses.replace(fixed, cost_usd=cost, meta=meta, egress=res.egress)
+    # a refusal of the API during the repair is the API's, and is waited out or reported as any
+    return dataclasses.replace(res, cost_usd=cost, meta=meta, error=f"{res.error}; the repair turn failed: {fixed.error}", raw_text="",
+                               **({"fault": fixed.fault, "infra": fixed.infra, "retry_after_s": fixed.retry_after_s} if fixed.fault else {}))
+
+
+def _other_session(adapter: harnesses.Harness, prompt: str, spec: harnesses.SessionSpec, *, cwd: Path, timeout: int, log_path: Path, sandbox: Policy, key: str) -> LLMResult:
+    """One process of the CLI. What it reads as its own configuration, login and history is a directory made for it here, beside the private home and hidden from every
+    session but this one, and removed after; its program is shown read-only and nothing else of the operator's installation is. Its environment holds one key, the
+    provider's. A profile that may not write gets the workspace read-only, whatever the CLI's own tool limits do."""
+    try:
+        config = sb.prepare_session_home(sandbox.home, {}, policy=sandbox, cwd=cwd, require_claude_login=False)
+    except (ValueError, OSError) as e:
+        return LLMResult(ok=False, error=safefs.text(e))
+    try:
+        state = config / "state"
+        state.mkdir(mode=0o700)
+        launch = adapter.launch(spec, state, key)
+        env = harnesses.clean_env(sb.env(sandbox, dict(os.environ)))
+        env.update(launch.env)
+        policy = dataclasses.replace(
+            sandbox, session_config=config, session_state=launch.state, home_readable=(*sandbox.home_readable, *launch.runtime), overlays=(*sandbox.overlays, *launch.overlays),
+            egress=(*sandbox.egress, harnesses.egress_entry(spec.model, spec.cfg)) if sandbox.egress else (),
+            workspace_ro=sandbox.workspace_ro or (not sandbox.ephemeral and spec.profile in harnesses.READ_ONLY_PROFILES))
+        sb.clear_mount_parents(sandbox.home, policy, cwd)
+    except BaseException as e:
+        sb.clear_session_home(config)
+        if isinstance(e, (ValueError, OSError)):
+            return LLMResult(ok=False, error=safefs.text(e))
+        raise
+    return _contained(launch.cmd, prompt, cwd=cwd, timeout=timeout, log_path=log_path, sandbox=policy, env=env, budget=spec.budget, config=config,
+                      parse=lambda out, code, b, stderr="": adapter.finished(out, code, b, stderr=stderr, spec=spec, state=state),
+                      on_timeout=lambda out, why: adapter.timed_out(out, spec.budget, why, spec=spec, state=state))
+
+
+def _contained(cmd: list[str], prompt: str, *, cwd: Path, timeout: int, log_path: Path, sandbox: Policy | None, env: dict | None, budget: float, parse: Callable,
+               config: Path | None, on_timeout: Callable | None = None) -> LLMResult:
+    """`_run` between the start and the end of what surrounds a session: its egress proxy, and its config directory, which is removed however it ends."""
     proxy, seen = None, None
     try:
         if sandbox and sandbox.egress:   # an allow-list: the session has no network of its own; its proxy runs until it ends, however it ends
             proxy, sandbox, cmd = egress.begin(sandbox, cmd)
-        res = _run(cmd, run_prompt, cwd=cwd, timeout=timeout, log_path=log_path, sandbox=sandbox, env=env, budget=budget,
-                   parse=parser)
-        # Single schema-repair turn for non-native-schema harnesses when the agent finished cleanly but emitted invalid JSON
-        if (isinstance(res, LLMResult) and not res.ok and not adapter.native_schema and schema is not None
-                and res.ran and not res.infra and not res.fault and res.raw_text and parse is None):
-            left = max(budget - res.cost_usd, 0.0)
-            if left >= 0.05:
-                repair_usage = usage_file.with_name(usage_file.stem + "-repair.json") if usage_file is not None else None
-                repair_spec = dataclasses.replace(spec, tools=[], allowed=[], budget=left, usage_file=repair_usage)
-                repair_cmd = adapter.build_cmd(repair_spec)
-                repair_text = schema_mod.repair_prompt(schema, res.error, res.raw_text)
-                if adapter.name == "hermes":
-                    if len(repair_text.encode("utf-8")) > 65536:
-                        repair_cmd = [*repair_cmd, "chat", "--query-file", "-", "--oneshot", "-Q"]
-                    else:
-                        repair_cmd = [*repair_cmd, "-z", repair_text]
-                        repair_text = ""
-                if proxy is not None:
-                    repair_cmd = egress.launcher(repair_cmd)
-                repair_log = log_path.with_name(log_path.stem + "-repair.json")
-                repair_parser = lambda out, code, b, stderr="": adapter.parse_output(out, code, b, stderr=stderr, spec=repair_spec)  # noqa: E731
-                try:
-                    fixed = _run(repair_cmd, repair_text, cwd=cwd, timeout=min(timeout, 120), log_path=repair_log,
-                                 sandbox=sandbox, env=env, budget=left, parse=repair_parser)
-                finally:
-                    if repair_usage is not None:
-                        try:
-                            repair_usage.unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                if isinstance(fixed, LLMResult):
-                    total_cost = min(res.cost_usd + fixed.cost_usd, budget)
-                    if fixed.ok:
-                        res = dataclasses.replace(fixed, cost_usd=total_cost, models=res.models or fixed.models)
-                    else:
-                        res = dataclasses.replace(res, cost_usd=total_cost, error=f"{res.error}; repair turn failed: {fixed.error}")
+        res = _run(cmd, prompt, cwd=cwd, timeout=timeout, log_path=log_path, sandbox=sandbox, env=env, budget=budget,
+                   parse=parse, **({"on_timeout": on_timeout} if on_timeout else {}))
     finally:
-        if usage_file is not None:
-            try:
-                usage_file.unlink(missing_ok=True)
-            except OSError:
-                pass
         try:   # the proxy's end may fail; the directory that holds the copied login is cleared whatever happens to it
             if proxy is not None:
                 try:
@@ -494,6 +490,14 @@ def claude_runner(prompt: str, *, model: str, schema: dict | None, tools: list[s
 
 
 EXIT_GRACE = procio.EXIT_GRACE
+STILLBORN_S = 1.0   # the crashes seen came 0.2 to 0.4 s after the start; the fastest refusal of a request took 0.9 s
+
+
+def most_spent(budget: float, stdout: str, returncode: int | None, seconds: float) -> float:
+    """What a session that has ended is charged when it reports no cost: its whole budget, the most it may have spent, or nothing when it died as it started (the CLI, its
+    loader or a name lookup aborts). The time is what tells the two apart: within it at most one request was sent, and no tool call of a model can have been run. That nothing
+    was printed only excludes a session that did report something: `claude` prints its one document at the end, so a session killed at any time looks the same."""
+    return 0.0 if returncode != 0 and not stdout.strip() and seconds < STILLBORN_S else budget
 
 
 def _talk(proc: subprocess.Popen, out_sock: socket.socket, err_sock: socket.socket, prompt: bytes | None,
@@ -510,13 +514,14 @@ def _talk(proc: subprocess.Popen, out_sock: socket.socket, err_sock: socket.sock
 
 
 def _run(cmd: list[str], prompt: str, *, cwd: Path, timeout: int, log_path: Path,
-         sandbox: Policy | None, env: dict | None, budget: float, parse: Callable = None) -> LLMResult:
+         sandbox: Policy | None, env: dict | None, budget: float, parse: Callable = None, on_timeout: Callable = None) -> LLMResult:
     """Run one session. Its stdout and stderr are ends of socket pairs, not pipes: a process the session starts can
     open `/proc/<claude pid>/fd/1` of a pipe for reading and writing (read the real result, write a forged one), but
     it cannot open a socket that way (ENXIO). No thread is started, so nothing is alive at any later fork."""
     root = cwd if safefs.covers(cwd.resolve(), log_path.parent.resolve()) else log_path.parent   # state_dir is the orchestrator's
     data = safefs.text(prompt).encode("utf-8", errors="backslashreplace")
     (out_p, out_c), (err_p, err_c) = socket.socketpair(), socket.socketpair()
+    began = time.monotonic()
     try:
         try:
             argv = session_argv(cmd, cwd, sandbox)
@@ -529,6 +534,7 @@ def _run(cmd: list[str], prompt: str, *, cwd: Path, timeout: int, log_path: Path
             err_c.close()
         try:
             out, err = _talk(proc, out_p, err_p, data, timeout)
+            lasted = time.monotonic() - began
         except subprocess.TimeoutExpired as e:
             procio.kill_group(proc)   # claude *and* any test processes it spawned; quiet when it is already gone; the child is reaped, within a bound
             def text(b: bytes | str | None) -> str:
@@ -540,6 +546,8 @@ def _run(cmd: list[str], prompt: str, *, cwd: Path, timeout: int, log_path: Path
                 more_out, more_err = text(e2.output), text(e2.stderr)
             out, err = out + more_out, err + more_err
             safefs.write_quiet(root, log_path, f"TIMEOUT after {timeout}s\n--- stdout\n{out}\n--- stderr\n{err}")
+            if on_timeout is not None:   # a CLI whose stream says what it had used, or that the API was refusing it all along
+                return on_timeout(out, f"timed out after {timeout}s")
             return LLMResult(ok=False, cost_usd=budget, error=f"timed out after {timeout}s", infra=True)   # it may have spent all of it
         except BaseException:   # Ctrl-C, SIGTERM or an error of ours: the session must not go on working (and spending) without the orchestrator
             procio.kill_group(proc)
@@ -554,7 +562,7 @@ def _run(cmd: list[str], prompt: str, *, cwd: Path, timeout: int, log_path: Path
         return LLMResult(ok=False, cost_usd=0.0, error="the sandbox could not start the session's memory scope", infra=True, idle=True, env=True)
     if sandbox and sandbox.egress and egress.relay_failed(err, proc.returncode):   # the launcher could not set the relay up: the machine's failure, not the session's
         raise sb.EnvironmentFailed("the egress relay could not be started in the session's sandbox")
-    return (parse or parse_result)(out, proc.returncode, budget, stderr=err)
+    return (parse or parse_result)(out, proc.returncode, most_spent(budget, out, proc.returncode, lasted), stderr=err)
 
 
 def _stderr_tail(stderr: str) -> str:

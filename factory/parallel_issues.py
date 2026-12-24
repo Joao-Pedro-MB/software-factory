@@ -130,4 +130,6 @@ def check_config(cfg: dict) -> str | None:
         return None
     if isinstance(val, bool) or not isinstance(val, int) or not 1 <= val <= MAX_PARALLEL_ISSUES:
         return f"max_parallel_issues must be an integer from 1 to {MAX_PARALLEL_ISSUES} (got {val!r})"
+    if val > 1:   # `implement` takes one issue at a time: a setting that changes nothing would be believed
+        return "max_parallel_issues above 1 does nothing yet (the implement step runs one issue at a time): set it to 1 or leave it out"
     return None

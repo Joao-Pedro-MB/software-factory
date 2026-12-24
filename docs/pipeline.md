@@ -45,10 +45,26 @@ under [Stacks and staged gates](stacks.md)).
 ## Why it can run unattended
 
 - **The orchestrator owns ground truth.** It runs the test command itself and
-  decides "green": exit 0, at least one test, the passing count never drops,
-  and no new skip/xfail markers. An agent saying "done" is not enough.
+  decides "green": exit 0, at least one test, the passing count never drops
+  (one exception, below), and no new skip/xfail markers. An agent saying "done" is not enough.
+  Only a `factory change` of a project without a stack lets an added marker line through, judged from lines alone: an equal line
+  (whitespace folded) was removed from the same file (one removal pays for one addition), it starts like a comment (`#`, `//`,
+  `/*`, `*`), it names `skipIf(`, `skipUnless(`, `skipif(` or `importorskip(` with a condition that is not a literal, or it is a
+  `t.Skip` / `pytest.skip` line directly under a less indented `if` with a real condition. The code review
+  is shown every marker line added since the project as it was, with the reason and three lines on either side, and a list too
+  long to show whole turns the gate red. Skip forms the gate does not judge (`self.skipTest`, `SkipTest`, `pytestmark`, `.only`,
+  `assumeTrue`, `@DisabledOnOs`, ...) are named to it as `path:line` (the first 20). The final report and the pull request name the
+  first 50 of both as `path:line: reason` (the pull request as many as fit in its notes). That covers added lines only, as git's diff of the two trees has them: a changed condition
+  above an old skip adds no marker line, nor does a two-step edit that leaves the marker line unchanged in that diff. Builds with a
+  stack and `factory new` refuse every new skip.
+  In a change run without a stack an issue with `revises: [base]` may end with fewer passing tests, when the test files it modified
+  or deleted, put back as the last commit had them, really fail, and in no such run (all of them, each alone, and the test
+  configuration as it was) more tests pass than in the attempt. A run whose output does not
+  say how many tests passed, or whose command ends at the first failure (`pytest -x`), refuses the removal; a runner that skips
+  its later modules after a failure (Cargo's test targets, Maven's modules) is not recognised. The review is told of those files. A single test that still passes,
+  removed beside an edited one of the same file, cannot be told apart.
   The count is read from the output by a list of known summary lines (vitest, jest,
-  cargo, node, unittest, pytest) and then, last, by the top-level `--- PASS: ` lines of
+  cargo, Maven Surefire less what was skipped, node, unittest, pytest) and then, last, by the top-level `--- PASS: ` lines of
   `go test -v` (a subtest line is indented and not counted). A contract's
   `test_count_regex` is tried first: with one capture group the captured numbers are
   added up; with no group the matches are added up when every one is a whole number (`\d+(?= passed)`, as before), else each match counts one (a runner that prints a line
@@ -345,7 +361,7 @@ under [Stacks and staged gates](stacks.md)).
   counts the trial `stopped` and `bench resume` runs it again); a timeout, an untrusted ending or an exit by signal can be the build's own
   doing (a hanging test, a session that kills its claude) and stay `failed` and `factory resume <slug> --retry` continues it. The
   pause is checkpointed first and Ctrl-C ends it like any interrupt. This does not weaken G6: an untrusted ending is
-  still charged the whole session budget, still counts a step, and the cap bounds how many a session can buy.
+  still charged the whole session budget (unless it failed within one second of its start with nothing printed, `llm.most_spent`), still counts a step, and the cap bounds how many a session can buy.
 - **An API failure is named.** `llm.classify_fault` reads the result document of a session that ended in an error (an
   exit status of 1, or `is_error` true; never a success) and names the failure: `login` (status 401), `credit` (402),
   `limit` (429, the CLI's `usage_limit_reached`, or words such as "hit your weekly limit", "5-hour limit reached", "too many requests", read by one bounded regular expression; a text that only mentions a limit, as "reached maximum number of turns", "file size limit" or "the session limit is enforced", is not one), `outage` (408, 5xx, a connection error) or none. The status wins, then

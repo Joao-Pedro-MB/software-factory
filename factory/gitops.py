@@ -59,7 +59,8 @@ def _argv(args: tuple[str, ...]) -> list[str]:
     if args[i:i + 1] and args[i] in ("status", "diff"):
         args = (*args[:i + 1], "--ignore-submodules=all", *args[i + 1:])
     return ["git", "--literal-pathspecs", f"--attr-source={EMPTY_TREE}", "-c", "core.quotepath=off", "-c", "core.fsmonitor=false",
-            "-c", "core.hooksPath=/dev/null", "-c", "diff.ignoreSubmodules=all", *args]
+            "-c", "core.hooksPath=/dev/null", "-c", "diff.ignoreSubmodules=all",
+            "-c", "gc.auto=0", "-c", "maintenance.auto=false", *args]   # a commit starts no `git maintenance --detach`: it would go on writing in `.git/objects` after the command (and the run) ended
 
 
 def _kill_group(proc: subprocess.Popen) -> None:
@@ -142,10 +143,26 @@ def git(ws: Path, *args: str, check: bool = True, stdin: str | bytes | None = No
         err_text = "\n".join(l for l in lines if not l.startswith("bwrap:")).strip()   # bwrap lines name mounts
         if not err_text:   # nothing of git's own to say: a process that was killed (a signal is a negative status) or a wrapper that could not start git
             err_text = f"exit status {proc.returncode}" + (" (the sandbox wrapper's own message is not shown)" if any(l.startswith("bwrap:") for l in lines) else "")
+        if full := _FULL_RE.search(err_text):
+            raise DiskFull(errno.ENOSPC if full[1] else errno.EDQUOT, full[1] or full[2])
         raise RuntimeError(f"git {' '.join(args)} failed: {err_text}")
     if raw:
         return out
     return dec(out).strip() if strip else dec(out)
+
+
+FULL_DISK = (errno.ENOSPC, errno.EDQUOT)
+# git's own words for them, at the end of one of its lines (a path that holds them is followed by the rest of the sentence)
+_FULL_RE = re.compile(r"(?:: |\()(?:(No space left on device)|(Disk quota exceeded))\)?$", re.MULTILINE)
+
+
+class DiskFull(OSError):
+    """git could not write because the disk, or the quota, is full."""
+
+
+def disk_full(e: BaseException) -> bool:
+    """Whether `e` is an error of the orchestrator's own writes or git calls on a full disk: the machine's, and no reason to run a session again."""
+    return isinstance(e, OSError) and e.errno in FULL_DISK
 
 
 def orchestrated(fn):
@@ -155,6 +172,8 @@ def orchestrated(fn):
         try:
             return fn(*a, **k)
         except (RuntimeError, OSError) as e:
+            if disk_full(e):
+                raise
             raise NodeError(f"{fn.__name__} failed: {str(e)[:300]}") from None
     return inner
 
@@ -687,6 +706,36 @@ def added_between(ws: Path, a: str, b: str, text: bool = False) -> list[tuple[st
     return out
 
 
+@orchestrated
+def added_at(ws: Path, a: str, b: str, wanted: re.Pattern | None = None) -> list[tuple[str, list[str], list[int], list[str]]]:
+    """(file, its lines, the numbers (from 1) of the lines `b` adds to `a`, the lines it removes) for each changed file, with the lines and
+    the files that `added_between` reads for a build without a stack (not a binary file, not one over `treecheck.MAX_FILE_BYTES`). `wanted`: a file
+    that adds no line in which it is found is still named, with no lines (its blobs are not read): it is looked for in git's own rows, so it may not
+    be anchored nor look behind."""
+    raw = [r for r in _raw_changes(ws, a, b) if r.new_mode in (treecheck.REG, treecheck.EXEC, treecheck.LINK) and r.old_oid != r.new_oid]
+    sizes = _sizes(ws, [oid for r in raw for oid in (r.new_oid, r.old_oid if r.compares else "") if oid], treecheck.MAX_FILE_BYTES)
+    whole = _blobs(ws, [r.new_oid for r in raw if not r.compares], treecheck.MAX_FILE_BYTES)
+    out = []
+    for r in raw:
+        if sizes[r.new_oid] is None or (r.compares and sizes[r.old_oid] is None) or (not r.compares and b"\0" in whole[r.new_oid][:BINARY_PROBE]):
+            continue
+        path = r.path.decode("utf-8", "backslashreplace")
+        rows = git(ws, *_DIFF_FLAGS, r.old_oid, r.new_oid, raw=True, strip=False).split(b"\n") if r.compares else []
+        if wanted and not (any(wanted.search(_decode(row, True)) for row in rows if row.startswith(b"+")) if r.compares else wanted.search(_decode(whole[r.new_oid], True))):
+            out.append((path, [], [], []))
+            continue
+        blobs = _blobs(ws, [r.old_oid, r.new_oid], treecheck.MAX_FILE_BYTES) if r.compares else whole
+        lines, before = _lines(blobs[r.new_oid], True), _lines(blobs[r.old_oid], True) if r.compares else []
+        added, removed = [] if r.compares else list(range(1, len(lines) + 1)), []
+        for row in rows:
+            if m := _HUNK.match(row):   # a row of content starts with `+`, `-` or `\`, never with `@`
+                was, gone, now, came = (int(n) if n is not None else 1 for n in m.groups())
+                removed += before[was - 1:was - 1 + gone]
+                added += range(now, now + came)
+        out.append((path, lines, added, removed))
+    return out
+
+
 class RawChange(NamedTuple):
     status: str       # git's letter: A added, M modified (content or mode), D deleted, T type changed
     old_mode: int
@@ -844,7 +893,8 @@ def clone_at(src: Path, dest: Path, rev: str) -> str:
     Refused (`Refused`, one line, `dest` left as it was): `src` is not the top level of a repository with a work tree (a subdirectory,
     a bare repository, a work tree whose git directory says another one), is shallow (its history is not whole), is not sha1, `rev` names
     no commit of it, or a commit that no branch of it reaches; `dest` is not empty or lies inside `src`. A `.git` file (a linked worktree,
-    a submodule checkout) is cloned like any other: the clone has its own `.git` directory and shares nothing with it."""
+    a submodule checkout) is cloned like any other: the clone has its own `.git` directory and shares nothing with it.
+    A clone that fails or a git call that times out is a plain RuntimeError, not `Refused`: nothing is wrong with what was asked."""
     src, dest = Path(os.path.abspath(src)), Path(os.path.abspath(dest))
     if not isinstance(rev, str) or not rev or rev.startswith("-") or any(c in rev for c in "\0\n\r"):
         raise Refused("the revision is not a name git can resolve to a commit")
@@ -870,14 +920,14 @@ def clone_at(src: Path, dest: Path, rev: str) -> str:
             if rc != 0 or not _SHA1.fullmatch(sha):
                 raise Refused("the revision does not name a commit of the source repository")
         except RuntimeError as e:
-            if isinstance(e, Refused):
+            if isinstance(e, Refused) or "timed out" in str(e):   # a timeout says nothing of the source
                 raise
             raise Refused(f"the source repository cannot be read: {str(e)[:200]}") from None
         dest.parent.mkdir(parents=True, exist_ok=True)
         rc, _, err = host_git(dest.parent, "clone", "--quiet", "--no-local", "--no-hardlinks", "--no-checkout", "--no-tags",
                               "--no-recurse-submodules", "--reject-shallow", "--template=", "--", str(src), str(dest), overrides=SOURCE_OVERRIDES)
         if rc != 0:
-            raise Refused(f"the clone failed: {err[:200]}")
+            raise RuntimeError(f"the clone failed: {err[:200]}")
         if host_git(dest, "cat-file", "-e", f"{sha}^{{commit}}")[0] != 0:
             raise Refused("the commit is reachable from no branch of the source, so a clone does not have it")
         for gone in ("objects/info/alternates", "shallow"):

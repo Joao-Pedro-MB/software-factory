@@ -14,6 +14,8 @@ import re
 from pathlib import Path
 from typing import Any, Callable
 
+from ..graph import MachineStopped
+
 _SKILL_REF_RE = re.compile(r"`?factory:([a-z0-9-]+)`?")
 _SUBAGENT_NAMES = ("spec-checker", "bug-hunter", "shortcut-hunter")
 _FRONTMATTER_RE = re.compile(r"\A---\s*\n.*?\n---\s*\n", re.DOTALL)
@@ -101,7 +103,7 @@ def run_review_panel(
 ) -> dict[str, dict[str, Any]]:
     """Run independent read-only review panelists in parallel via `run_one(panelist_name, prompt)`.
     Failures of individual panelists are isolated (recorded as error summaries) so one failing
-    panelist never aborts the review round."""
+    panelist never aborts the review round; `MachineStopped` (no key, a CLI that is not installed) is raised once all have ended."""
     prompts: dict[str, str] = {}
     for name in panelists:
         body = load_agent_body(plugin_dir, name)
@@ -120,6 +122,8 @@ def run_review_panel(
                     results[name] = res
                 else:
                     results[name] = {"summary": "(no structured report)", "findings": []}
+            except MachineStopped:
+                raise   # (the pool's exit waits for the others)
             except Exception as e:
                 results[name] = {"summary": f"(panelist failed: {type(e).__name__})", "findings": []}
     return results

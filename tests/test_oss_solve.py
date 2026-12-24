@@ -112,6 +112,39 @@ class PrReadinessTests(unittest.TestCase):
             self.assertFalse(conf.ok)
             self.assertFalse(conf.merge_clean)
 
+    def test_lockfiles_do_not_count_towards_the_size_of_a_pull_request(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            _init_repo(repo)
+            subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "init"], cwd=repo, check=True)
+            subprocess.run(["git", "checkout", "-q", "-b", "work"], cwd=repo, check=True)
+            (repo / "web").mkdir()
+            (repo / "web" / "package-lock.json").write_text("x\n" * 50)
+            (repo / "app.py").write_text("x\n" * 5)
+            subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "deps"], cwd=repo, check=True)
+            rep = pr_ready.check_merge_readiness(repo, "HEAD~1", "work", max_lines=10)
+            self.assertEqual((rep.problems, rep.insertions), ((), 55))
+            self.assertFalse(pr_ready.check_merge_readiness(repo, "HEAD~1", "work", max_lines=4).ok)
+
+    def test_names_that_git_would_quote_and_renames_are_read_as_they_are(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            _init_repo(repo)
+            (repo / "old.txt").write_text("x\n" * 20)
+            subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+            subprocess.run(["git", "checkout", "-q", "-b", "work"], cwd=repo, check=True)
+            (repo / "é").mkdir()
+            (repo / "é" / "package-lock.json").write_text("x\n" * 50)
+            (repo / "é" / "CLAUDE.md").write_text("x\n")
+            (repo / "old.txt").rename(repo / "né.txt")
+            subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "work"], cwd=repo, check=True)
+            rep = pr_ready.check_merge_readiness(repo, "HEAD~1", "work", max_lines=10)
+            self.assertEqual(rep.problems, ("leaked factory/protected path in diff: é/CLAUDE.md",))
+            self.assertEqual(sorted(rep.files_changed), ["né.txt", "é/CLAUDE.md", "é/package-lock.json"])
+
     def test_render_pr_body(self):
         body = pr_ready.render_pr_body(
             summary="Fix leap year bug",
@@ -144,7 +177,7 @@ class SolveAndGateFixesTests(unittest.TestCase):
             }), stderr="")
             with mock.patch("subprocess.run", return_value=fake_gh):
                 issue = solve.fetch_github_issue("https://github.com/org/repo/issues/77", repo)
-            self.assertEqual(issue.ref, "#77")
+            self.assertEqual(issue.ref, "org/repo#77")   # no origin says that this is that repository
             self.assertEqual(issue.title, "Support RFC 3339")
 
             with mock.patch.object(solve, "fetch_github_issue", return_value=issue):
@@ -153,7 +186,7 @@ class SolveAndGateFixesTests(unittest.TestCase):
 
     def test_gate_counts_gradle_maven_and_catches_go_kotlin_skips(self):
         self.assertEqual(gate.count_tests("Tests run: 14, Failures: 0, Errors: 0, Skipped: 0", None), 14)
-        self.assertIsNone(gate.count_tests("Tests run: 14, Failures: 0, Errors: 0, Skipped: 2", None))
+        self.assertEqual(gate.count_tests("Tests run: 14, Failures: 0, Errors: 0, Skipped: 2", None), 12)
         self.assertEqual(gate.count_tests("22 tests completed, 0 failed", None), 22)
         self.assertIsNone(gate.count_tests("22 tests completed, 0 failed, 1 skipped", None))
         for skipped in ('t.Skip("later")', 't.Skipf("x=%d", 1)', "t.SkipNow()", "@Disabled", "@Ignore",

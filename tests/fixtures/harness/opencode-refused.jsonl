@@ -1,0 +1,2 @@
+{"type":"step_start","timestamp":1798045185174,"sessionID":"ses_1","part":{"id":"prt_1","sessionID":"ses_1","messageID":"msg_1","type":"step-start"}}
+{"type":"error","timestamp":1798045185185,"sessionID":"ses_1","error":{"type":"provider.auth","message":"invalid api key","status":401,"response":{"body":"{\"error\": {\"message\": \"invalid api key\", \"type\": \"error\", \"code\": \"401\"}}"}}}

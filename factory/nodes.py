@@ -28,7 +28,7 @@ from typing import Iterable
 
 from . import evidence, experiments, export, fidelity, inflight, leftovers, limits, timings
 from . import gate as gate_mod
-from . import gitops, harnesses as harnesses_mod, mutate as mutate_mod, parallel_issues, safefs, services, skills_config, stacks, toolbox, treecheck
+from . import gitops, harnesses as harnesses_mod, mutate as mutate_mod, parallel_issues, pbt, safefs, services, skills_config, stacks, toolbox, treecheck
 from . import llm as llm_mod
 from . import models as models_mod
 from . import sandbox as sandbox_mod
@@ -108,7 +108,7 @@ from .planlines import (  # noqa: F401
     open_problem_rows, open_problems_appendix,
 )
 from .promptparts import (  # noqa: F401
-    FEW_SITES, PLAIN_GIT, change_appendix, change_issues_text, change_red_text, change_scope_text, mutation_facts,
+    FEW_SITES, PLAIN_GIT, change_appendix, change_issues_text, change_red_text, change_scope_text, change_skip_text, mutation_facts,
     run_facts, service_text, stage_lines, survivor_block,
 )
 from .refiles import (  # noqa: F401
@@ -132,7 +132,7 @@ from .retries import (  # noqa: F401
 from .sessionrecords import (  # noqa: F401
     AgentFailed, DENIED_CHARS, FAULT_REMEDY, MAX_DENIED_NAMES, MAX_RECORD_TEXT, MAX_SESSION_RECORDS, SERVICE_NODES,
     SessionFault, add_seconds, denied_text, failure_by_probe, first_line, line, preflight, record_session,
-    research_vars, service_hook, spent, uncharge_attempt,
+    remedy, research_vars, service_hook, spent, uncharge_attempt,
 )
 from .sessiontools import (  # noqa: F401
     CODE, CODE_BASH, DONE, FROZEN_VERDICTS_SCHEMA, IMPLEMENT, INTROSPECT_BASH, PLAN_REVIEW, READ, RESEARCH, REVIEW,
@@ -328,7 +328,7 @@ def _call(ctx, state: dict, node: str, prompt: str, schema: dict, tools: list[st
         extra["cfg"] = cfg
         extra["node"] = node
         plugins = None   # non-Claude harnesses do not load Claude plugin directories
-        text = harnesses_mod.skills.inline_skills(text, ctx.plugin, supports_plugins=False)
+        text = harnesses_mod.skills.inline_skills(text, plugin, supports_plugins=False)   # (none for a bare session, as on Claude Code)
     started = timings.now(ctx)
     try:
         res = ctx.llm(text, model=model, schema=schema,
@@ -353,7 +353,7 @@ def _call(ctx, state: dict, node: str, prompt: str, schema: dict, tools: list[st
         ctx.log(f"  ⚠ {node}: answered by {', '.join(used)}, asked for {model}")
     if not res.ok and getattr(res, "env", False):   # the session never started (no memory scope could be made): nothing was spent, the attempt is handed back by the graph
         raise sandbox_mod.EnvironmentFailed("the sandbox could not start the session: no memory scope could be made")
-    cost = spent(res.cost_usd, budget)
+    cost = spent(res.cost_usd, budget, capped=harness_name == harnesses_mod.DEFAULT_HARNESS)   # another CLI does not stop at the budget: what it spent is what is charged
     state["cost_usd"] = state.get("cost_usd", 0.0) + cost
     state.setdefault("cost_by_node", {})
     state["cost_by_node"][node] = round(state["cost_by_node"].get(node, 0.0) + cost, 4)
@@ -364,7 +364,7 @@ def _call(ctx, state: dict, node: str, prompt: str, schema: dict, tools: list[st
         state.setdefault("denials", []).append({"node": node, "denied": names})
         ctx.log(f"  ⚠ {node}: {len(res.denials)} tool calls denied (see state.json 'denials')")
     if not res.ok and (fault := getattr(res, "fault", "")) in FAULT_REMEDY:   # the words are fixed ones: nothing the session wrote is in them
-        raise SessionFault(f"{node}: {llm_mod.FAULT_WORDS[fault]} (the session's log: logs/{log_path.name}); {FAULT_REMEDY[fault]}, "
+        raise SessionFault(f"{node}: {llm_mod.FAULT_WORDS[fault]} (the session's log: logs/{log_path.name}); {remedy(fault, model)}, "
                            f"then `factory resume {line(state.get('slug', ctx.ws.name))} --retry`")
     if not res.ok:
         error, transient, fault = failure_by_probe(ctx, res)
@@ -396,9 +396,8 @@ def limit_probe(ctx, budget: float, model: str = "") -> "limits.Probe":
     nothing usable. Its cost is the caller's to charge (`Probe.cost_usd`)."""
     policy, scratch, cwd = ctx.session_sandbox, None, None
     probe_model = ctx.cfg.get("models", {}).get("limit_probe") or model or limits.PROBE_MODEL
-    prov = models_mod.provider(probe_model)
-    if harnesses_mod.name_for(ctx.cfg, "") != "claude" or (prov is not None and prov != "anthropic"):
-        return limits.Probe("unknown", None, 0.0)   # Claude stream-json probe only applies to Claude/Anthropic
+    if not harnesses_mod.any_uses_claude(ctx.cfg) or any(models_mod.provider(m) not in (None, "anthropic") for m in (model, probe_model)):
+        return limits.Probe("unknown", None, 0.0)   # the limit is another provider's: Claude Code can say nothing about it
     try:
         parent = policy.home.parent if policy is not None and policy.home is not None else None
         if parent is not None:
@@ -436,7 +435,22 @@ def put(ws: Path, path: Path, text: str) -> None:
     try:
         safefs.write(ws, rel, text)
     except OSError as e:
+        if gitops.disk_full(e):
+            raise
         raise NodeError(f"{safefs.fsname(rel)} cannot be written: {e.strerror or type(e).__name__}") from None
+
+
+def kept_base(state: dict) -> str:
+    """What a change run's own files with a protected name are judged by ("" for a build): the intake commit, which holds what intake left (so a run
+    whose intake removed them does not miss them); before there is one, the tree the run started from."""
+    ch = state.get("change") or {}
+    return ch.get("intake_commit") or ch.get("target_tree") or ""
+
+
+def tree_problems(ws: Path, tree: str, base: str) -> list[str]:
+    """`treecheck.problems` of `tree`, where what `treecheck.kept_files` names in `base` (`kept_base`) may be held, as it is there."""
+    kept = treecheck.kept_files(gitops.tree_entries(ws, base)) if base else {}
+    return treecheck.problems(gitops.tree_entries(ws, tree), kept)
 
 
 def commit(ctx, message: str, *, gated: str | None = None, own: tuple[str, ...] = (), by: str | None = None) -> bool:
@@ -459,7 +473,7 @@ def commit(ctx, message: str, *, gated: str | None = None, own: tuple[str, ...] 
         raise StagingFailed(f"refusing to commit: staging failed ({e})") from None
     refused = False
     try:
-        if problems := treecheck.problems(gitops.tree_entries(ctx.ws, tree)):
+        if problems := tree_problems(ctx.ws, tree, ctx.kept_base):
             refused = True
             raise NodeError("refusing to commit: " + "; ".join(problems))
         if gated is not None:
@@ -531,14 +545,14 @@ def bound_hit(ctx, state: dict, name: str) -> None:
 MAX_EVENT_METRICS = 8   # metrics a `gate` event carries: an event line is bounded, and `ok` must never be what is cut
 
 
-def gate(ctx, state: dict, tree: str | None = None, mutation: bool = True, uncharge: str = "", clean_of: str | None = None) -> GateResult:
+def gate(ctx, state: dict, tree: str | None = None, mutation: bool = True, uncharge: str = "", clean_of: str | None = None, may_drop: bool = False) -> GateResult:
     """`_gate` with its time and its event. `mutation`: the mutation check runs when the stack has it (the scaffold's gate judges a walking
     skeleton, which has no feature code to change: it says False). `uncharge`: the issue whose `implement` attempt this gate judges; a service
     that is gone (`ServiceFailed`) is the factory's failure, so that attempt is not charged. `clean_of`: see `_gate`."""
     started = timings.now(ctx)
     g = None
     try:
-        g = _gate(ctx, state, tree, mutation, clean_of)
+        g = _gate(ctx, state, tree, mutation, clean_of, may_drop)
     except services.ServiceFailed:
         if uncharge:
             uncharge_attempt(state, uncharge)
@@ -562,7 +576,7 @@ def gate(ctx, state: dict, tree: str | None = None, mutation: bool = True, uncha
     return g
 
 
-def _gate(ctx, state: dict, tree: str | None = None, mutation: bool = True, clean_of: str | None = None) -> GateResult:
+def _gate(ctx, state: dict, tree: str | None = None, mutation: bool = True, clean_of: str | None = None, may_drop: bool = False) -> GateResult:
     """Judge one tree: the workspace staged (`tree=None`), or a tree that already is one (`review` gates HEAD's). In order:
     the tree's listing is checked as data; the contract it holds is the pinned one; its `setup_cmd` has been run in an
     export of it; its `test_cmd` runs in a throwaway view of that export. The workspace itself is never run. Staging the
@@ -587,7 +601,7 @@ def _gate(ctx, state: dict, tree: str | None = None, mutation: bool = True, clea
         return GateResult(False, 0, reason + note, tail, tree=tree, contract_sha=sha, stage=stage)
 
     entries = gitops.tree_entries(ws, tree)
-    if not clean_of and (problems := treecheck.problems(entries)):
+    if not clean_of and (problems := tree_problems(ws, tree, kept_base(state))):
         return red("not committable: " + "; ".join(problems))
     if state.get("change") and state.get("node") != "survey" and not clean_of:   # the factory's own paths in a change run: nothing a session changes there is delivered
         from . import change
@@ -623,7 +637,7 @@ def _gate(ctx, state: dict, tree: str | None = None, mutation: bool = True, clea
     served: services.Running | None = None
     try:
         if stack is None:
-            g = run_gate(exp, contract=contract, min_count=state.get("committed_test_count", 0),
+            g = run_gate(exp, contract=contract, min_count=0 if may_drop else state.get("committed_test_count", 0),
                          timeout=ctx.cfg["test_timeout_s"], sandbox=export.view(ctx.command_sandbox, ws))
         else:
             with serving(ctx, state, "gate", gate_limit(ctx, stack)) as served:   # the policies below are built inside: they carry the service
@@ -632,7 +646,7 @@ def _gate(ctx, state: dict, tree: str | None = None, mutation: bool = True, clea
                                             mins=quality_cfg(ctx).get("min"), path_first=ctx.host_path_first, env=ctx.host_env, **service_hook(ctx))
                 if g.ok and not clean_of and (marked := marker_problem(ws, tree, stack)):   # a tree that is red on a marker does not pay for the mutants
                     g = dataclasses.replace(g, ok=False, reason=marked)
-                if g.ok and not clean_of and quality_cfg(ctx).get("require_pbt"):
+                if g.ok and not clean_of and state.get("node") == "implement" and quality_cfg(ctx).get("require_pbt"):   # the session that is told of it; a scaffold has no logic to check, and a project's own baseline is not judged by it
                     pbt_rep = gate_mod.check_pbt_gate(exp, stack.name)
                     if not pbt_rep.ok:
                         g = dataclasses.replace(g, ok=False, reason=f"property-based testing gate: {pbt_rep.reason}")
@@ -646,7 +660,7 @@ def _gate(ctx, state: dict, tree: str | None = None, mutation: bool = True, clea
     if served is not None:
         g = dataclasses.replace(g, service_resets=served.resets, service_seconds=served.ready_s + served.init_s + served.reset_seconds)
     if g.ok and stack is None and not clean_of:   # (a stack's gate scanned the markers before the mutation check)
-        if marked := marker_problem(ws, tree, stack):
+        if marked := marker_problem(ws, tree, stack, base=(state.get("change") or {}).get("base_tree")):
             g = dataclasses.replace(g, ok=False, reason=marked)
     if not g.ok:
         g = dataclasses.replace(g, reason=g.reason + note)
@@ -833,7 +847,10 @@ def commit_green(ctx, state: dict, message: str, g: GateResult, own: tuple[str, 
     last = state.get("frozen_tests") if isinstance(state.get("frozen_tests"), dict) else {}
     was = gitops.head_tree(ctx.ws) if ids is not None else ""
     commit(ctx, message, gated=g.tree, own=own)
+    lowered = g.count < state.get("committed_test_count", 0)
     state["committed_test_count"] = g.count
+    if lowered and (save := getattr(ctx, "checkpoint", None)) is not None:
+        save(state)   # a run killed from here must not come back with the old floor, which HEAD can no longer reach
     if ids is not None:   # the tests that passed in this commit, each with the issue whose commit first made it pass
         now = gitops.head_tree(ctx.ws)
         state["frozen_tests"] = {"tree": now, "ids": frozen_at(ctx, ids, last.get("ids"), was, now)}
@@ -1454,6 +1471,8 @@ def stack_appendix(ctx, state: dict, node: str, stack: stacks.Stack | None = Non
         raise RunStopped(f"{e}; start the run again with prompts that have it") from None
     guide = stack_guide(ctx, stack, node) if node in stacks.GUIDE_NODES else ""
     more = service_text(ctx, state, node)   # a run that has the service is told one line more
+    if node == "implement" and quality_cfg(ctx).get("require_pbt") and (rule := pbt.pbt_guidance((stack or run_stack(ctx, state)).name)):
+        more += f"\nThis build's gate refuses a tree without a property-based test. {rule} Add its library to the project's test dependencies when it is not there; one that is there stays.\n"
     return stacks.appendix(guide, text.rstrip("\n") + "\n" + more if more else text)
 
 
@@ -2583,7 +2602,7 @@ def red_check(ctx, state: dict, issue_text: str, g: GateResult) -> gate_mod.RedC
         if ctx.command_sandbox is None:   # nothing is cached without the sandbox: this export was for this check only
             export.dispose(exp)
     outcome, kind, count = gate_mod.judge_red(code, out, stack, g.count, contract.get("test_count_regex"))
-    if (stack is None and outcome == "not_red" and g.count <= state.get("committed_test_count", 0)
+    if (stack is None and outcome == "not_red" and g.count == state.get("committed_test_count", 0)   # (fewer: tests were removed, and the count says nothing)
             and all(c.status == "A" for c in tests)):   # only new test files, and the command counts no new test: it does not run them, so nothing is judged. A modified test file is always judged, whatever the command (`--test-cmd` may name the whole suite): an assert that passes without the code is `not_red`, and a test put in a file a narrowed command does not run is told to the implementer, who moves it
         return gate_mod.RedCheck("skipped", paths, detail=change.RED_SKIP_NOT_COUNTED)
     return gate_mod.RedCheck(outcome, paths, kind, count, round(timings.now(ctx) - started, 1), tree)
@@ -2623,6 +2642,9 @@ def red_checked(ctx, state: dict, issue: Path, issue_text: str, g: GateResult, h
         reason += f" (a test is a file whose path this expression matches: `{change.test_pattern(state)}`)"
         if issue_kind(issue_text) == "chore":
             reason += " (the issue is a chore, which is exempt only while the attempt changes no source code file: this one did)"
+    if check.outcome in ("no_tests", "not_red") and g.count < state.get("committed_test_count", 0):   # tests were removed (`change.kept_tests_checked` judges that): what is gone can be shown too
+        reason += ("; where this issue removes something, add a test that shows it is gone (the command is refused, the import or the route fails): it fails on the "
+                   "code as it was, and passes now")
     return dataclasses.replace(g, ok=False, reason=reason, output_tail="", stage="red_check")
 
 
@@ -3060,7 +3082,8 @@ def implement(ctx, state):
         return "implement"
     own = restore_issues(ctx)   # before the gate: issues/ is HEAD's in the tree it judges, so that is what is committed
     restore_prd(ctx)
-    g = gate(ctx, state, uncharge=issue.name)
+    may_drop = bool(state.get("change")) and stack is None and "base" in issue_revises(issue_text, issue.name, base_grant(state))   # it may retire tests of the project: `kept_tests_checked` names them for the review
+    g = gate(ctx, state, uncharge=issue.name, may_drop=may_drop)
     note_red_unapplied(ctx, state)
     if g.ok and red_check_on(ctx, state):   # before anything is committed: a failed check is a failed attempt like any red gate
         g = red_checked(ctx, state, issue, issue_text, g, hint=extra and not told_extra, tidy=told_extra)
@@ -3073,6 +3096,9 @@ def implement(ctx, state):
     if g.ok and state.get("change") and not frozen_on(ctx, state, stack):   # a stackless change: the project's own tests as they were (`change.kept_tests_checked`)
         from . import change
         g, kept = change.kept_tests_checked(ctx, state, issue, issue_text, g)
+    if g.ok and out["done"] and state.get("change") and len(todo) == 1:   # the last open issue of a bug run: the held reproduction must pass on this tree
+        from . import change
+        g = change.repro_checked(ctx, state, g, issue.name)
     edits = gitops.modified_test_files_between(ctx.ws, gitops.head_tree(ctx.ws), g.tree, re.compile(stack.test_paths) if stack and stack.test_paths else None) if g.ok else []
     edits = sorted({*edits, *kept})
     before = gitops.head(ctx.ws)
@@ -4074,16 +4100,25 @@ def review_call(ctx, state: dict, stack: stacks.Stack | None, exp: Path, prompt:
     of its own that is deleted after), its Bash is `review_bash(stack)` and it may dispatch subagents. `factory stacks prove-session`
     runs a small prompt through this function, so what it proves is what a review has.
     When `review_panel = true` (or `"auto"` on a non-Claude harness), runs `spec-checker`, `bug-hunter`, and `shortcut-hunter`
-    as orchestrator-level parallel read-only sessions and injects their reports into the review appendix."""
+    as orchestrator-level parallel sessions, each in a view and a home of its own, and injects their reports into the review appendix. They share
+    three quarters of what is left of the total budget (at most $0.50 each); with too little left there is no panel. A panelist that fails is said in the
+    log and to the reviewer, and its cost is charged; a failure that stops the machine stops the run here as anywhere."""
     panel_mode = ctx.cfg.get("review_panel", False)
     harness_name = harnesses_mod.name_for(ctx.cfg, "review")
     want_panel = panel_mode is True or (panel_mode == "auto" and harness_name != harnesses_mod.DEFAULT_HARNESS)
-    if want_panel and prompt == "review":
-        import dataclasses
+    remaining = ctx.cfg["total_budget_usd"] - state.get("cost_usd", 0.0) if want_panel else 0.0
+    if want_panel and prompt == "review" and remaining < 4 * MIN_LEFT:
+        ctx.log(f"  review panel skipped: ${max(remaining, 0.0):.2f} is left of the budget")
+    elif want_panel and prompt == "review":
         import threading
         panel_ctx = f"Baseline: {vars.get('baseline', '')}\nGate:\n{str(vars.get('gate', ''))[-2000:]}"
         cost_lock = threading.Lock()
         panel_cost = [0.0]
+        missing: dict[str, str] = {}
+
+        if ctx.session_sandbox is not None and ctx.session_sandbox.home is not None:   # what a killed run's panel left: a CLI's state, or a copy of the login (this run holds the lock, and no panel of it is running)
+            for left in ctx.session_sandbox.home.parent.glob(".panel-*"):
+                safefs.remove_tree(left)
 
         def _run_panelist(name: str, text: str) -> dict | None:
             panel_sb = export.view(ctx.session_sandbox, ctx.ws) if ctx.session_sandbox else None
@@ -4097,11 +4132,11 @@ def review_call(ctx, state: dict, stack: stacks.Stack | None, exp: Path, prompt:
                     text,
                     model=(ctx.cfg.get("review_panel_models") or {}).get(name) or ctx.cfg["models"].get("review", ctx.cfg["models"]["default"]),
                     schema=harnesses_mod.skills.PANEL_REPORT_SCHEMA,
-                    tools=READ + ["Bash"],
-                    allowed=review_bash(stack, change_bash(state)),
+                    tools=READ + ["Bash"] if panel_sb is not None else READ,   # with no sandbox there is no view: three shells would write in one export
+                    allowed=review_bash(stack, change_bash(state)) if panel_sb is not None else [],
                     cwd=exp,
                     timeout=min(ctx.cfg["timeouts_s"].get("review", ctx.cfg["timeouts_s"]["default"]), 300),
-                    budget=min(0.50, max(ctx.cfg["total_budget_usd"] - state.get("cost_usd", 0.0), 0.10) / 4),
+                    budget=min(0.50, remaining / 4),
                     log_path=ctx.log_dir / f"{state.get('steps', 0):03d}-panel-{name}.json",
                     isolation=ctx.cfg.get("session_isolation", "project"),
                     plugin_dir=None,
@@ -4109,6 +4144,11 @@ def review_call(ctx, state: dict, stack: stacks.Stack | None, exp: Path, prompt:
                     persist=False,
                     **(dict(harness=harness_name, cfg=ctx.cfg, node="review") if harness_name != harnesses_mod.DEFAULT_HARNESS else {}),
                 )
+            except MachineStopped:
+                raise
+            except Exception as e:   # one reviewer less is not the review's failure
+                missing[name] = line(f"{type(e).__name__}: {e}")
+                return None
             finally:
                 if panel_root is not None:
                     safefs.remove_tree(panel_root)
@@ -4116,13 +4156,20 @@ def review_call(ctx, state: dict, stack: stacks.Stack | None, exp: Path, prompt:
             if isinstance(c, (int, float)) and not isinstance(c, bool) and c > 0:
                 with cost_lock:
                     panel_cost[0] += float(c)
-            return res.structured if getattr(res, "ok", False) else None
+            if getattr(res, "ok", False):
+                return res.structured
+            missing[name] = line(getattr(res, "error", "") or "no usable result")
+            return None
 
-        reports = harnesses_mod.skills.run_review_panel(_run_panelist, ctx.plugin, context_block=panel_ctx)
-        if panel_cost[0] > 0:
-            state["cost_usd"] = round(state.get("cost_usd", 0.0) + panel_cost[0], 4)
-            by_node = state.setdefault("cost_by_node", {})
-            by_node["review_panel"] = round(by_node.get("review_panel", 0.0) + panel_cost[0], 4)
+        try:
+            reports = harnesses_mod.skills.run_review_panel(_run_panelist, ctx.plugin, context_block=panel_ctx)
+        finally:   # what the others spent is charged also when one stopped the run
+            if panel_cost[0] > 0:
+                state["cost_usd"] = round(state.get("cost_usd", 0.0) + panel_cost[0], 4)
+                by_node = state.setdefault("cost_by_node", {})
+                by_node["review_panel"] = round(by_node.get("review_panel", 0.0) + panel_cost[0], 4)
+        for name, why in sorted(missing.items()):
+            ctx.log(f"  ⚠ review panel: no report of {name}: {why}")
         if rendered := harnesses_mod.skills.format_panel_reports(reports):
             vars["appendix"] = (vars.get("appendix", "") + "\n\n" + rendered).strip()
     return call(ctx, state, "review", prompt, schema, READ + ["Bash", "Agent"], review_bash(stack, change_bash(state)) + ["Agent"],
@@ -4209,7 +4256,7 @@ def review(ctx, state):
         ctx.log("  uncommitted changes in the workspace discarded before the review")
     tree = gitops.head_tree(ctx.ws)   # the review judges what is committed, and nothing else
     reviewed = gitops.head(ctx.ws)   # the commit this round reviews: the next round reads what changed after it
-    if problems := treecheck.problems(gitops.tree_entries(ctx.ws, tree)):
+    if problems := tree_problems(ctx.ws, tree, kept_base(state)):
         raise NodeError("HEAD itself tracks paths that must not be committed, so it is not reviewed: " + "; ".join(problems)
                         + f". Remove them from the repository by hand (`git rm` in {ctx.ws}, then commit the removal), "
                         f"then run `factory resume {state['slug']} --retry`. At most {treecheck.MAX_REPORTED} are listed: "
@@ -4237,7 +4284,7 @@ def review(ctx, state):
                                   conflict_report=conflict_report(state), followups=followups_text(shown, {p.name: s for p, s in found}), test_edits="\n".join([*(f"- {e['issue']}: {', '.join(e['files'])}"
                                                for e in state.get("test_edits", [])), *frozen_note_lines(state)]) or "(none)",
                                   frozen_cases=frozen_cases_text(state) if frozen_on(ctx, state, stack) else "(none)",
-                                  appendix=review_appendix(ctx, state, stack, g) + change_appendix(state, "review") + change_red_text(ctx, state, "review") + open_problems_appendix(state, "review", rnd) + leftovers.appendix(leftover_list(ctx, state)),
+                                  appendix=review_appendix(ctx, state, stack, g) + change_appendix(state, "review") + change_red_text(ctx, state, "review") + change_skip_text(ctx, state, stack, tree) + open_problems_appendix(state, "review", rnd) + leftovers.appendix(leftover_list(ctx, state)),
                                   scope=(change_scope_text(rnd, *scope) if state.get("change") else scope_text(rnd, *scope)) if scope else "")
             raw_out = copy.deepcopy(out)   # the answer as the session gave it: kept if the ask for a better one is refused
         except AgentFailed:
@@ -5658,6 +5705,6 @@ def build_graph(kind: str = "product") -> Graph:
         from . import change   # it imports this module
         for gone in ("intake", "research", "decide"):
             del table[gone]
-        table.update({"change.intake": change.intake, "survey": change.survey, "ship": change.ship})
+        table.update({"change.intake": change.intake, "survey": change.survey, "diagnose": change.diagnose, "ship": change.ship})
         return Graph(table, start="change.intake", skip=change.skipped)
     return Graph(table, start="intake", skip=experiments.skipped)

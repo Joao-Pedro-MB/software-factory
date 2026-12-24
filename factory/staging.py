@@ -80,6 +80,8 @@ def stage(ctx) -> str:
     except sandbox_mod.EnvironmentFailed:   # the sandbox wrapper could not start git: the machine's, not a tree that cannot be staged (the work stays where it is, nothing is charged)
         raise
     except Exception as e:
+        if gitops.disk_full(e):
+            raise
         why = str(e) if isinstance(e, NodeError) else f"{type(e).__name__}: {e}"
         raise StagingFailed(" ".join(safefs.text(why.removeprefix("stage_all failed: ")).split())[:300]) from None
 

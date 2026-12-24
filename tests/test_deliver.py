@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from factory import deliver, gitops
+from factory import deliver, gitops, treecheck
 from factory.graph import NodeError
 
 
@@ -1040,6 +1040,11 @@ class VerifyClean(ChangeCase):
         tree = self.git(self.ws, "write-tree", env=index)
         os.unlink(self.root / "forge.index")
         return self.git(self.ws, "commit-tree", "-p", parent or self.target, "-m", "forged", tree)
+
+    def test_the_owners_many_conventions_files_do_not_crowd_out_what_else_the_tree_already_had(self):
+        owner = self.forge({**{f"d{i:02}/CONVENTIONS.md": "c\n" for i in range(treecheck.MAX_REPORTED + 2)}, "z/CLAUDE.md": "mine\n"})
+        clean = self.forge({"x.py": "1\n"}, parent=owner)
+        self.assertEqual(deliver.verify_clean(self.ws, clean, target_tree=self.tree_of(owner), is_factory_path=is_factory, target_commit=owner)[1], [])
 
     def test_a_branch_the_clean_branch_made_is_sound_and_its_tree_is_returned(self):
         tree, problems = self.verify(target_commit=self.target)

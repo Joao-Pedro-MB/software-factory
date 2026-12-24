@@ -22,7 +22,7 @@ MAX_SKILLS_PER_NODE = 12
 
 NODE_KEYS = (
     "default", "research", "decide", "prd", "prd_change", "plan_review",
-    "scaffold", "holdout", "issues", "implement", "review", "ship", "survey",
+    "scaffold", "holdout", "issues", "implement", "review", "ship", "survey", "diagnose",
 )
 STACK_KEYS = ("python", "go", "kotlin")
 LIST_KEYS = (*NODE_KEYS, *STACK_KEYS)

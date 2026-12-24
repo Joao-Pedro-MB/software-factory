@@ -1,6 +1,7 @@
 """Tests for operator-configurable skills (`factory/skills_config.py`), `factory doctor`, `factory init`, and `[quality] require_pbt`."""
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -86,6 +87,20 @@ class DoctorAndInitTests(unittest.TestCase):
         self.assertTrue(any(c.name == "skills" and c.status == "ok" for c in checks))
         report = doctor.format_doctor(checks)
         self.assertIn("Summary:", report)
+
+    def test_doctor_says_when_a_configured_cli_cannot_be_started_the_way_its_adapter_starts_it(self):
+        cfg = {"harness": "opencode", "models": {"default": "deepseek/deepseek-chat"}}
+        with tempfile.TemporaryDirectory() as d:
+            program = Path(d) / "opencode"
+            program.write_text("#!/bin/sh\nexit 1\n")
+            program.chmod(0o755)
+            with mock.patch.dict(os.environ, {"PATH": d}), mock.patch.object(doctor, "_cmd_version", return_value="1.0"):
+                (got,) = [c for c in doctor.run_doctor(cfg) if c.name == "harness:opencode"]
+                self.assertEqual(got.status, "fail")
+                self.assertIn("standalone program", got.detail)
+                program.write_bytes(b"\x7fELF")   # what its installer puts there: nothing is started to find out
+                (got,) = [c for c in doctor.run_doctor(cfg) if c.name == "harness:opencode"]
+                self.assertEqual(got.status, "ok", got.detail)
 
     def test_cli_skills_check_and_list(self):
         with mock.patch("builtins.print"):

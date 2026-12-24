@@ -5,7 +5,6 @@ import argparse
 import dataclasses
 import errno
 import fcntl
-import hashlib
 import json
 import math
 import os
@@ -30,7 +29,7 @@ from . import llm
 from . import escalation, revise, services, tickets
 from . import models as modelnames
 from .llm import ISOLATION_FLAGS, claude_runner
-from .nodes import (ESCALATION_NODES, JUDGES, MAX_ESCALATION_STEPS, GateRefused, build_graph, limit_probe, cli_version, cli_version_change, commit_operator_edit, fenced, line,
+from .nodes import (ESCALATION_NODES, JUDGES, MAX_ESCALATION_STEPS, GateRefused, build_graph, limit_probe, cli_version, cli_version_change, commit_operator_edit, fenced, kept_base, line,
                     release_age_days, release_env_of, require_unchanged, run_stack, slugify, tools_problem)
 
 # The audit trail (`<run_dir>/events.jsonl`): one JSON document per line, each bounded, each of a kind named here.
@@ -41,6 +40,7 @@ EVENT_KINDS = frozenset({"node_start", "node_end", "gate", "commit", "issue_stat
 EVENT_KINDS = EVENT_KINDS | services.EVENT_KINDS
 EVENT_KINDS = EVENT_KINDS | {"reask_escalated"}   # the arbiter's second ask on the next model up (`nodes.second_ask`)
 EVENT_KINDS = EVENT_KINDS | {"egress_refused"}   # what the `[sandbox] egress` allow-list refused to a session (`egress.note`)
+EVENT_KINDS = EVENT_KINDS | {"repro_check"}   # whether the held reproduction of a bug runs and passes on the finished fix (`change.repro_checked`)
 EVENT_KINDS = EVENT_KINDS | {"frozen_check", "prd_amended", "prd_judged", "holdout_arbitrated", "holdout_probed", "holdout_shared", "holdout_triaged", "leftovers_told", "leftovers_kept", "issue_dropped", "issue_judged", "finding_check_corrected", "delivery", "holdout_batch", "holdout_topup", "holdout_rewrite", "prd_docs_restored", "tests_kept_closed", "extra_review_round", "holdout_support"}   # the check of the frozen tests (`nodes.frozen_checked`); a PRD amended from the brief (`nodes.amend`) and the judge's word on it
 MAX_EVENT_BYTES = 1000          # one line, whatever the fields hold
 MAX_EVENT_LOG_BYTES = 8 * 1024 * 1024   # the whole file: past it events are dropped, never the run
@@ -67,6 +67,7 @@ class Ctx:
     stack_plugin: bool = False    # the run has a stack, so its sessions load `plugin_stack` and the sandbox shows it (`nodes.call` says so)
     service: "services.Running | None" = None   # the service of the judging context that is running now (`nodes.serving` sets it, and puts it back)
     run_services: tuple[str, ...] = ()          # the services this run has (`state["services"]`, set by `nodes.run_stack`): what the guide tells a session
+    kept_base: str = ""   # `nodes.kept_base` of a change run's state, set by `run`: what `nodes.commit` judges the project's own files by
     probe_api: bool = False   # set by `run` for the real command paths (the runner is the real one): a session that did nothing may then be told apart from a dead network by a connection check. Off everywhere else
     wiring_test_without_sandbox: bool = False   # TEST ONLY: a test of the service wiring that runs a mocked Docker with the sandbox off says so here; nothing else sets it
 
@@ -551,6 +552,8 @@ def check_login(ctx: Ctx, state: dict) -> None:
     inhibitor (`run`), with the run's state: a login about to lapse is waited out and renewed (`loginwait.settle`) with the wait timed, the
     renewal charged and the lock held, so a second command for the same run is refused at once and the machine stays awake. Exits with the
     refusal when the login stays short (or `login_wait` is off)."""
+    if problem := harnesses.key_problem(ctx.cfg):   # a node on another CLI needs its provider's key in the environment
+        sys.exit(problem)
     if (ctx.cfg.get("sandbox", {}).get("mode", "off") != "bwrap"
             or not harnesses.any_uses_claude(ctx.cfg)
             or any(k in os.environ for k in sandbox.SESSION_ENV_KEEP)):
@@ -984,7 +987,8 @@ def run(ws: Path, state: dict, cfg: dict, interventions: tuple[dict, ...] = (), 
         cfg = {**cfg, **change.limits(cfg)}
     prompts, plugin = session_dirs(cfg)
     ctx = Ctx(ws=ws, cfg=cfg, llm=claude_runner, prompts=prompts, plugin=plugin, plugin_stack=stack_plugin(plugin),
-              wiring_test_without_sandbox=wiring_test_without_sandbox, probe_api=claude_runner is llm.claude_runner)
+              wiring_test_without_sandbox=wiring_test_without_sandbox, probe_api=claude_runner is llm.claude_runner,
+              kept_base=kept_base(state))
     try:
         release_age_days(cfg)   # a bad setting stops the command here, not at the first install
     except ValueError as e:
@@ -1039,7 +1043,32 @@ def run(ws: Path, state: dict, cfg: dict, interventions: tuple[dict, ...] = (), 
             check_login(ctx, state)   # inside the lock and the inhibitor: a wait for the login is not made unlocked, uncharged or with the machine free to sleep
             state = build_graph("change" if state.get("change") else "product").run(ctx, state)
     print_status(state, ws)
-    return exit_code(state)
+    return finish_solve(cfg, ws, state) if state.get("solve") else exit_code(state)
+
+
+def finish_solve(cfg: dict, ws: Path, state: dict) -> int:
+    """The end of a run that `factory solve` began, whichever command brought it there (`solve`, `resume`, `approve`): `solve.finish` under the run's lock, saved and told.
+    The run's own exit status, or 2 when the run is complete and the pull request that was asked for could not be opened."""
+    rc = exit_code(state)
+    if state["node"] != END:
+        return rc
+    prompts, plugin = session_dirs(cfg)
+    ctx = Ctx(ws=ws, cfg=cfg, llm=claude_runner, prompts=prompts, plugin=plugin)
+    with Lock(ctx.run_dir, ws):
+        res = solve.finish(ws, state, rc)
+        ctx.checkpoint(state)
+    rd = res["readiness"]
+    print(f"solve: branch={res['branch'] or '(none)'} merge_ready={not res['problems']}" + (f" files={len(rd.files_changed)} (+{rd.insertions}/-{rd.deletions})" if rd else ""))
+    if res["signed"]:
+        print("  the project asks for sign-offs: your name was added to the branch's commits as Signed-off-by; read them before you publish the branch")
+    for prob in res["problems"]:
+        print(f"  not ready: {prob}")
+    if res["pr_url"]:
+        print(f"  pull request: {res['pr_url']}")
+    elif state["solve"].get("open_pr") and rc == 0:
+        print(f"  no pull request was opened; once the cause is gone: factory resume {ws.name}")
+        return 2
+    return rc
 
 
 def new_services_problem(cfg: dict, names: list[str], stack: str | None, *, wiring_test_without_sandbox: bool = False) -> str:
@@ -1245,9 +1274,10 @@ def queue_command(a) -> int:
         if path is not None:
             sys.exit("factory change --queue DIR [PATH]: no request is given with --queue, the tickets are the requests")
         path = a.request
-    for flag, bad in (("--slug", a.slug), ("--no-deliver", a.no_deliver), ("--pause-after", a.pause_after), ("--pause-if-changes", a.pause_if_changes)):
+    for flag, bad in (("--bug", a.bug), ("--slug", a.slug), ("--no-deliver", a.no_deliver), ("--pause-after", a.pause_after), ("--pause-if-changes", a.pause_if_changes)):
         if bad:
-            sys.exit(f"{flag} cannot be used with --queue (each ticket is named by the queue, delivered, and run without stopping at a gate)")
+            sys.exit(f"{flag} cannot be used with --queue (each ticket is named by the queue, delivered, and run without stopping at a gate)" if flag != "--bug"
+                     else "--bug cannot be used with --queue: `factory watch` runs a directory of bugs (`kind: bug` in each)")
     cfg = load_config(a.profile)
     if problem := change.sandbox_problem(cfg):
         sys.exit(problem)
@@ -1323,6 +1353,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="stop after the plan review when the PRD alters behaviour the project already has, until `factory approve` (the default is to go on: the plan review alone approves it)")
     c.add_argument("--red-baseline", action="store_true",
                    help="the request is to fix failing tests: the project's tests may fail at the start, and the run's first green gate is the one that makes them pass")
+    c.add_argument("--bug", action="store_true",
+                   help="the request reports a bug: reproduce it as a failing test and find its cause before planning, and accept only a fix that makes that test pass")
     c.add_argument("--test-cmd", metavar="CMD",
                    help="the project's test command, as it is to be run (one line); used instead of the one the survey finds, and said so in the report")
     c.add_argument("--no-deliver", action="store_true",
@@ -1439,18 +1471,22 @@ def build_parser() -> argparse.ArgumentParser:
     sg.add_argument("--yes", action="store_true", help="with --all: do not ask")
     s = sub.add_parser("status", help="show a run's state")
     s.add_argument("target")
-    w = sub.add_parser("watch", help="supervise a directory of task specs unattended (runs services.gc on startup and failure)")
-    w.add_argument("queue_dir", help="directory containing .md/.txt idea spec files")
+    w = sub.add_parser("watch", help="run a directory of specs unattended: new projects, and features and bugs of projects that exist")
+    w.add_argument("queue_dir", help="directory of .md/.txt specs; one that begins with `kind: feature|bug` and `repo: PATH` between two `---` lines changes that project")
+    w.add_argument("--repo", metavar="PATH", help="the project every spec that names none is for (without it, such a spec is a new project)")
+    w.add_argument("--open-pr", action="store_true", help="push the branch of each complete feature or fix and open a draft pull request")
+    w.add_argument("--max-spend", type=float, metavar="USD", help="never spend more than this on the queue in all: a spec starts only when its whole budget still fits")
+    w.add_argument("--max-attempts", type=int, default=watch.MAX_ATTEMPTS, help=f"with --retry-failed: runs of one spec in all (default {watch.MAX_ATTEMPTS})")
     w.add_argument("--poll", type=float, default=10.0, help="seconds between directory scans (default 10)")
-    w.add_argument("--once", action="store_true", help="process currently pending specs once and exit")
-    w.add_argument("--retry-failed", action="store_true", help="re-run specs previously recorded as failed")
+    w.add_argument("--once", action="store_true", help="try each pending spec once and exit; two faults of the machine in a row end the pass (exit 75 after any such fault, 130 if interrupted)")
+    w.add_argument("--retry-failed", action="store_true", help="take up the specs recorded as failed again, where their run stopped, and those set aside as blocked (a run out of budget: `factory resume SLUG --retry --budget N`)")
     w.add_argument("--rerun-changed", action="store_true", help="re-run specs whose file contents changed since last run")
     w.add_argument("--profile", default=None, help="config profile to load")
-    w.add_argument("--budget", type=float, default=None, help="override total_budget_usd for each queued run")
+    w.add_argument("--budget", type=float, default=None, help="the budget of each spec that names none, in place of the configuration's")
     doc = sub.add_parser("doctor", help="verify AFK readiness (sandbox, harnesses, credentials, stacks, skills)")
     doc.add_argument("--profile", default=None, help="config profile to check")
     ini = sub.add_parser("init", help="generate a starter config.local.toml for AFK runs")
-    ini.add_argument("--preset", choices=doctor.PRESETS, default="deepseek-kimi", help="model/harness pairing preset")
+    ini.add_argument("--preset", choices=doctor.PRESETS, default="claude", help="which models and CLIs to set up (default: claude, the only one tried with real models)")
     ini.add_argument("--stack", choices=("python", "go", "kotlin"), default="python", help="primary language stack")
     ini.add_argument("--harness", choices=tuple(harnesses.HARNESSES), default=None, help="override implementer harness")
     ini.add_argument("--skills-dir", default="", help="optional directory of custom project skills")
@@ -1471,6 +1507,9 @@ def build_parser() -> argparse.ArgumentParser:
     slv.add_argument("--profile", default=None, help="config profile to load")
     slv.add_argument("--budget", type=float, default=None, help="override change_budget_usd")
     slv.add_argument("--test-cmd", default=None, help="explicit test command override")
+    slv.add_argument("--bug", action=argparse.BooleanOptionalAction, default=None,
+                     help="reproduce the reported bug as a failing test before planning a fix (default: on when the issue has a bug label)")
+    slv.add_argument("--red-baseline", action="store_true", help="the project's tests fail today and the request is to fix them")
     slv.add_argument("--open-pr", action="store_true", help="push clean branch and open GitHub PR when complete & merge-ready")
     slv.add_argument("--ready", action="store_true", help="with --open-pr: open as ready-for-review instead of draft")
     slv.add_argument("--base", default=None, help="target base branch for --open-pr")
@@ -1536,6 +1575,8 @@ def _main(argv: list[str] | None = None) -> int:
 
     if a.cmd == "change" and a.accept_tip and not (a.revise or a.refresh):
         sys.exit("--accept-tip is for --revise or --refresh RUN_OR_BRANCH")
+    if a.cmd == "change" and a.bug and (a.revise or a.refresh):
+        sys.exit("--bug is for a new change: --revise and --refresh go on with one that was delivered")
     if a.cmd == "change" and a.refresh:
         return revise.refresh_command(a, load_config, run)
     if a.cmd == "change" and a.revise:
@@ -1555,7 +1596,7 @@ def _main(argv: list[str] | None = None) -> int:
         request = Path(a.request[1:]).expanduser().read_text() if a.request.startswith("@") else a.request
         try:
             ws, state = change.prepare(cfg, request, a.path, rev=a.rev, slug=a.slug, profile=a.profile, budget=a.budget, pause_after=a.pause_after,
-                                       red_baseline=a.red_baseline, test_cmd=a.test_cmd, pause_if_changes=a.pause_if_changes, to_owner=not a.no_deliver)
+                                       red_baseline=a.red_baseline, test_cmd=a.test_cmd, pause_if_changes=a.pause_if_changes, to_owner=not a.no_deliver, bug=a.bug)
         except change.Refused as e:
             sys.exit(f"refused: {e}")
         if note := change.dirty_notice(state):
@@ -1590,25 +1631,20 @@ def _main(argv: list[str] | None = None) -> int:
         cfg = load_config(a.profile)
         try:
             req_text = Path(a.request[1:]).expanduser().read_text() if a.request.startswith("@") else a.request
-            res = solve.run_solve(
+            got = solve.prepare(
                 cfg, Path(a.path), request=req_text, issue_ref=a.issue, ref_files=a.ref,
                 slug=a.slug, profile_name=a.profile, budget=a.budget, test_cmd=a.test_cmd,
-                open_pr=a.open_pr, draft=not a.ready, base_branch=a.base, dry_run=a.dry_run, run_fn=run,
+                open_pr=a.open_pr, draft=not a.ready, base_branch=a.base, bug=a.bug, red_baseline=a.red_baseline, dry_run=a.dry_run,
             )
-        except (change.Refused, ValueError, RuntimeError, OSError, UnicodeDecodeError) as e:
+        except (change.Refused, ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as e:
             sys.exit(f"solve: {e}")
-        if res.get("dry_run"):
-            print(f"solve dry-run on {res['repo']} (request: {res['request_chars']} chars)")
-            print(res["request_preview"])
+        if got["dry_run"]:
+            print(f"solve dry-run on {got['repo']} (request: {got['request_chars']} chars, {'a bug: it will be reproduced first' if got['bug'] else 'a feature or a change'})")
+            print(got["request_preview"])
             return 0
-        rd = res["readiness"]
-        print(f"solve: branch={res['branch']} merge_ready={rd.ok} files={len(rd.files_changed)} (+{rd.insertions}/-{rd.deletions})")
-        if not rd.ok:
-            for prob in rd.problems:
-                print(f"  readiness problem: {prob}")
-        if res["pr_url"]:
-            print(f"  PR opened: {res['pr_url']}")
-        return int(res["exit_code"])
+        ws, state = got["ws"], got["state"]
+        cfg["total_budget_usd"] = state["budget_usd"]
+        return run(ws.resolve(), state, cfg)
 
     if a.cmd == "doctor":
         cfg = load_config(a.profile)
@@ -1651,48 +1687,28 @@ def _main(argv: list[str] | None = None) -> int:
 
     if a.cmd == "watch":
         cfg = load_config(a.profile)
-        if a.budget is not None:
-            if not math.isfinite(a.budget) or a.budget <= 0:
-                sys.exit(f"--budget must be a positive number (got {a.budget!r})")
-            cfg["total_budget_usd"] = a.budget
+        for name, value in (("--budget", a.budget), ("--max-spend", a.max_spend)):
+            if value is not None and (not math.isfinite(value) or value <= 0):
+                sys.exit(f"{name} must be a positive number (got {value!r})")
         if not math.isfinite(a.poll) or a.poll < 0:
             sys.exit(f"--poll must be a non-negative number (got {a.poll!r})")
-        hook_url = ((cfg.get("gates") or {}).get("notify_webhook") or "") if isinstance(cfg.get("gates"), dict) else ""
-        run_cfg = {**cfg, "gates": {}}   # unattended watch runs never pause at interactive gates
-
-        def _run_spec(spec_path: Path) -> bool:
-            idea = spec_path.read_text(encoding="utf-8").strip()
-            slug = slugify(spec_path.stem or idea, 30)
-            ws_dir = Path(cfg["builds_dir"]).expanduser() / slug
-            st_file = sandbox.run_dir(cfg, ws_dir.resolve()) / "state.json"
-            st: dict | None = None
-            if st_file.is_file():
-                try:
-                    prev = json.loads(st_file.read_text(encoding="utf-8"))
-                    if prev.get("idea") == idea and prev.get("node") != END:
-                        st = prev
-                        if st.get("node") == FAILED:
-                            reopen(st)
-                    else:
-                        # Edited spec (--rerun-changed) or colliding stem: allocate a distinct slug
-                        tag = hashlib.sha256(f"{spec_path.name}\0{idea}".encode()).hexdigest()[:8]
-                        slug = f"{slug[:21]}-{tag}"
-                        ws_dir = Path(cfg["builds_dir"]).expanduser() / slug
-                except (OSError, ValueError):
-                    st = None
-            ws_dir.mkdir(parents=True, exist_ok=True)
-            if st is None:
-                st = {"slug": slug, "idea": idea, "profile": a.profile, "cost_usd": 0.0, "budget_usd": cfg["total_budget_usd"]}
-            st.pop("gates", None)
-            return run(ws_dir.resolve(), st, dict(run_cfg)) == 0
-
-        summary = watch.watch_queue(
-            Path(a.queue_dir), _run_spec, poll_s=a.poll, once=a.once,
-            retry_failed=a.retry_failed, rerun_changed=a.rerun_changed,
-            gc_fn=lambda: start_gc(cfg), webhook_url=hook_url,
-        )
-        print(f"watch: {len(summary.processed)} processed, {len(summary.succeeded)} succeeded, {len(summary.failed)} failed (gc runs: {summary.gc_runs})")
-        return 0 if not summary.failed else 1
+        if a.max_attempts < 1:
+            sys.exit("--max-attempts must be at least 1")
+        if a.repo and not Path(a.repo).expanduser().is_dir():
+            sys.exit(f"--repo {a.repo} is not a directory")
+        runner = watch.Runner(lambda: load_config(a.profile), run, slugify, profile=a.profile, repo=str(Path(a.repo).expanduser().resolve()) if a.repo else "",
+                              budget=a.budget, open_pr=a.open_pr)
+        try:
+            summary = watch.watch_queue(
+                Path(a.queue_dir).expanduser(), runner, poll_s=a.poll, once=a.once, retry_failed=a.retry_failed, rerun_changed=a.rerun_changed,
+                max_attempts=a.max_attempts, max_spend=a.max_spend, need=runner.need, gc_fn=lambda: start_gc(cfg),
+                webhook_url=str(runner.config()["gates"].get("notify_webhook") or ""), log=lambda text: print(f"watch: {text}", flush=True),
+            )
+        except RuntimeError as e:   # another supervisor holds the queue, or its record cannot be read
+            sys.exit(f"watch: {e}")
+        print(f"watch: {len(summary.processed)} processed, {len(summary.succeeded)} succeeded, {len(summary.partial)} partial, {len(summary.failed)} failed (gc runs: {summary.gc_runs})"
+              + {"machine": "; a fault of the machine: run it again once that is mended", "ceiling": "; stopped at the spending ceiling", "signal": "; stopped by a signal"}.get(summary.stopped, ""))
+        return summary.exit_code
 
     if a.cmd == "stacks" and a.stacks_cmd == "prove-session":
         return sessionproof.prove(load_config("cheap"), a.name, a.node, workdir=a.workdir, keep=a.keep, mode=a.mode)
@@ -1768,6 +1784,8 @@ def _main(argv: list[str] | None = None) -> int:
     if state["node"] == END:
         partial = state.get("outcome") == "partial"
         print("already shipped (partial)" if partial else "already shipped")
+        if state.get("solve") and not partial and state["solve"].get("open_pr") and not state["solve"].get("pr_url"):
+            return finish_solve(cfg, ws, state)   # the run is done; its pull request is not
         if partial:
             print_status(state, ws)
         return exit_code(state)

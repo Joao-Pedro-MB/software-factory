@@ -45,12 +45,15 @@ from .sandbox import Policy, wrap
 
 CONTRACT = Path(".factory/contract.json")
 
+# Maven Surefire and Failsafe: the total of a module (the line of a class goes on with a time). What failed or was skipped (groups 2 to 4) is taken off.
+SUREFIRE = (r"^(?:[\d:.,TZ+ -]*\[\w+\] +)?Tests run: (\d+), Failures: (\d+), Errors: (\d+)(?:, Skipped: (\d+))?(?:, Flakes: \d+)?\s*$")
+
 # Most specific first; the first pattern that matches wins and its matches are summed.
 COUNT_PATTERNS = [
     r"Tests\s+(\d+) passed",              # vitest
     r"Tests:.*?(\d+) passed",             # jest
     r"test result: ok\. (\d+) passed",    # cargo
-    r"Tests run: (\d+), Failures: 0, Errors: 0(?!,\s*Skipped:\s*[1-9])",   # Maven Surefire / JUnit
+    SUREFIRE,                             # Maven: the totals of the modules
     r"(\d+) tests? completed, 0 failed(?!,\s*[1-9]\d*\s+skipped)",  # Gradle JUnit summary
     r"(?:^#|ℹ) pass (\d+)",               # node --test (tap / spec reporter)
     r"^Ran (\d+) tests?",                 # python unittest
@@ -64,6 +67,13 @@ SKIP_MARKERS = re.compile(
     r"|\b(it|test|describe)\.(skip|todo)\(|\bx(it|describe|test)\(|\{\s*skip\s*:\s*true"
     r"|\bt\.(?:skip|Skip|Skipf|SkipNow)\(|@(?:[\w.]*\.)?(?:Disabled|Ignore)\b"
 )
+
+
+# Skips that are not refused (they never were) but that a change run without a stack shows the review: forms that many honest tests use.
+SOFT_SKIPS = re.compile(r"\bskipTest\(|\bSkipTest\b|\bpytest\.mark\.(?:skip|xfail)|@skip(?:If|Unless)?\b|\b(?:it|test|describe)\.(?:only|skipIf|runIf)\("
+                        r"|\bassum(?:e|ing)(?:True|False|That|Not\w*)\(|@(?:Enabled|Disabled)(?:If|On|For)\w*")
+SOFT = "the gate does not judge this form"
+SHOWN_SKIPS = re.compile(f"{SKIP_MARKERS.pattern}|{SOFT_SKIPS.pattern}")
 
 
 class StageRun(NamedTuple):
@@ -95,6 +105,8 @@ class GateResult:
     setup_retried: bool = False              # a stack's gate whose setup command failed once and was run again (`export.prepared_retrying`)
     setup_first_s: float = 0.0               # ... and the seconds the first attempt took
     tests_failed: bool = False               # red because the tests ran, were counted and the command exited non-zero (and for no other reason): readers use this, never the words of `reason`
+    command_failed: bool = False             # the test command itself exited non-zero, whether or not a count could be read (`tests_failed` says it was)
+    output: str = field(default="", repr=False)   # a red test command's whole output, for a reader that looks for one text in it (`output_tail` is what is shown)
     setup_failed: bool = False               # the setup command failed (once or, for a stack, twice): the one fact every reader of "the setup was lost" uses, never the reason's text
 
     def summary(self) -> str:
@@ -267,7 +279,7 @@ def count_tests(output: str, custom: str | None) -> int | None:
             return None
         if any(m.group(1) is None for m in found):   # the group did not take part (`(?:(\d+) passed|ok)` matched `ok`)
             raise ValueError(f"the count pattern {pat!r} matched without its capture group: {found[0].group(0)!r}")
-        return sum(int(m.group(1)) for m in found)
+        return sum(int(m.group(1)) - (sum(int(n or 0) for n in m.groups()[1:]) if pat is SUREFIRE else 0) for m in found)
     return None
 
 
@@ -523,11 +535,14 @@ def run_gate(directory: Path, *, contract: dict, min_count: int, timeout: int, s
             # for them) stopped the chain, or the tests could not start. Say so: the agent has to fix what is printed.
             return GateResult(False, 0, f"test command exited {code}{mem} before any test result was printed: a linter or "
                               "type checker chained before the tests probably failed (fix what it reports), or the "
-                              "tests could not start", tail)
-        return GateResult(False, count, f"test command exited {code}{mem}", tail, tests_failed=True)
+                              "tests could not start", tail, command_failed=True, output=out)
+        return GateResult(False, count, f"test command exited {code}{mem}", tail, tests_failed=True, command_failed=True, output=out)
     if count is None:
         return GateResult(False, 0, "could not find a passing-test count in the output; "
                           "add 'test_count_regex' to the contract (one capture group holding the number, or no group to count each matching line, such as '^--- PASS: ' for go test -v)", tail)
+    counted_by = contract.get("test_count_regex") or next(p for p in [*COUNT_PATTERNS, *LINE_PER_TEST] if re.search(p, out, flags=re.MULTILINE))
+    if counted_by is SUREFIRE and any(int(m.group(2)) + int(m.group(3)) for m in re.finditer(SUREFIRE, out, flags=re.MULTILINE)):   # `testFailureIgnore`: Maven exits 0
+        return GateResult(False, count, "tests failed, though the test command exited 0", tail, tests_failed=True, output=out)
     if count == 0:
         return GateResult(False, 0, "zero tests ran", tail)
     if count < min_count:
@@ -642,7 +657,7 @@ def run_stack_gate(directory: Path, *, stack: stacks.Stack, min_count: int, time
             count = (count_with(out, stack.count) or 0) if stage.name == stacks.TEST_STAGE else 0
             broken = services.fault_in(out, "stage")   # the stage's own database: what it did to it is its failure
             return GateResult(False, count, f"stage {stage.name} failed (exit {code})" + (f": {broken}" if broken else ""), out[-TAIL_CHARS:],
-                              stage=stage.name, stages=ran)
+                              stage=stage.name, stages=ran, output=out)
         if stage.refuse and not refusals_on_count_line(stage.refuse, stack.count if stage.name == stacks.TEST_STAGE else None) \
                 and (why := cut_reason(out, "an outcome the stack refuses cannot be ruled out")):   # it may have been printed in the part that was cut
             ran[-1] = StageRun(stage.name, False, ran[-1].seconds)
@@ -981,7 +996,9 @@ def run_mutation(directory: Path, *, stack: stacks.Stack, sources: Mapping[str, 
                     run_m_cmd = kotlin_mutation.scoped_gradle_cmd(m.cmd, filters)
             code, out = _run_mutant(directory, site.path, mutated, sources[site.path], run_m_cmd, limit, run_sandbox, scratch, path_first, run_env, **_hook(before))
             if code != 0 and run_m_cmd != m.cmd and "No tests found for given includes" in out:
-                # Scoped filter matched no tests; fall back to full mutant command rather than falsely counting as noticed
+                # the filter named no test: the whole suite says whether the change is noticed
+                code, out = _run_mutant(directory, site.path, mutated, sources[site.path], m.cmd, limit, run_sandbox, scratch, path_first, run_env, **_hook(before))
+            elif code == 0 and run_m_cmd != m.cmd:   # the tests nearest to the change did not notice it; only the whole suite can say that no test does
                 code, out = _run_mutant(directory, site.path, mutated, sources[site.path], m.cmd, limit, run_sandbox, scratch, path_first, run_env, **_hook(before))
             if code == 124 and out.rstrip().endswith(f"timed out after {limit}s"):
                 outcome = "noticed" if limit < timeout else "unjudged"
@@ -1202,6 +1219,58 @@ def stack_tree_problem(stack: stacks.Stack, entries: Iterable[treecheck.Entry]) 
     return "\n".join(lines)
 
 
+NO_EARLY_RETURN = "Do not replace a skip with an early return, which makes the test pass without testing anything."
+_CONDITIONAL_SKIP = re.compile(r"@?(?:(?:unittest\.skip(?:If|Unless)|pytest\.mark\.skipif)\(([^,]*)|pytest\.importorskip\()")
+_SKIP_CALL = re.compile(r"\s*(?:t\.Skip(?:f|Now)?|pytest\.skip)\(")
+
+
+def _literal(condition: str) -> bool:
+    return not re.search(r"[A-Za-z_]", re.sub(r"\"[^\"]*\"|'[^']*'|\b(?:True|False|None|true|false|nil|not|and|or)\b", "", condition))
+
+
+def _skip_reason(lines: list[str], i: int) -> str:
+    """Why the marker on `lines[i]` passes the gate of a change run without a stack, "" when nothing told from the lines lets it."""
+    line = lines[i].lstrip()
+    if line.startswith(("#", "//", "/*", "*")):
+        return "it starts like a comment"
+    marks = [_CONDITIONAL_SKIP.match(line, m.start()) for m in SKIP_MARKERS.finditer(line)]   # every marker of the line is a conditional one, not one that a comment or a string names
+    firsts = [(m.group(1) or "").strip() for m in marks if m]
+    if marks and all(marks) and not any(f and _literal(f[1:-1] if f[0] in "\"'" and f[-1] == f[0] else f) for f in firsts):
+        return "it names a conditional skip"
+    above = next((lines[j] for j in range(i - 1, -1, -1) if lines[j].strip()), "")
+    if _SKIP_CALL.match(lines[i]) and above.lstrip().startswith("if ") and len(above) - len(above.lstrip()) < len(lines[i]) - len(line):
+        if not _literal(re.split(r"\s(?:#|//)", above.lstrip()[3:])[0].rstrip(" {:").split(";")[-1]):
+            return "it is under an `if`"
+    return ""
+
+
+def change_skips(files: Iterable[tuple[str, list[str], list[int], list[str]]]) -> list[tuple[str, int, list[tuple[int, str]], int, str]]:
+    """Every added line with a skip marker in `files` (`gitops.added_at`), for a change run without a stack: (file, line number, the file's
+    lines as (number, text), the marker's place among them, why the gate lets it through or "" when it does not). This one decides both what
+    the gate refuses and what the code review is shown. A line is also cut wherever `str.splitlines` cuts it, so that code after a lone CR
+    is not taken for part of a comment."""
+    found = []
+    for path, lines, added, removed in files:
+        if path.endswith(".md"):
+            continue
+        parts = [(n, part) for n, line in enumerate(lines, 1) for part in line.splitlines() or [""]]
+        texts = [part for _, part in parts]
+        gone = collections.Counter(" ".join(part.split()) for line in removed for part in line.splitlines())
+        new = set(added)
+        for i, (number, part) in enumerate(parts):
+            if number not in new or not SHOWN_SKIPS.search(part):
+                continue
+            moved = gone[folded := " ".join(part.split())] > 0
+            if moved:
+                gone[folded] -= 1
+            if not SKIP_MARKERS.search(part):
+                why = SOFT
+            else:
+                why = "an equal line was removed from this file" if moved else _skip_reason(texts, i)
+            found.append((path, number, parts, i, why))
+    return found
+
+
 def marker_problem(added: Iterable[tuple[str, str]], stack: stacks.Stack | None) -> str:
     """Why the lines in `added` ((file, line) pairs a tree adds to HEAD's) are refused, "" when they are not: a skip/xfail
     marker (`SKIP_MARKERS`, and the stack's `skip_markers`) or, with a stack, a suppression marker (its `suppress_markers`: a
@@ -1214,7 +1283,7 @@ def marker_problem(added: Iterable[tuple[str, str]], stack: stacks.Stack | None)
     skips = skip_hits(added, stack, exempt) if stack is not None else marker_hits(added, SKIP_MARKERS, exempt, fold)
     parts = []
     if skips:
-        parts.append("new skip/xfail markers added:\n" + "\n".join(skips[:MAX_MARKER_HITS]))
+        parts.append("new skip/xfail markers added:\n" + "\n".join(skips[:MAX_MARKER_HITS]) + "\n" + NO_EARLY_RETURN)
     if stack and (silenced := marker_hits(added, stack.suppress_re, exempt, fold)):
         parts.append("new suppression markers added (an inline comment that silences a check; fix what it silences "
                      "instead):\n" + "\n".join(silenced[:MAX_MARKER_HITS]))

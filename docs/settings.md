@@ -209,7 +209,7 @@ The settings in `config.toml` and how to tune the prompts.
   new model ships); `[effort]` sets the reasoning effort per node
   (`low`..`max`), falling back to `effort.default`. A profile can set
   `model_all` and `effort_all`. `survey` (a change run's one session that reads the project; model, a `node_budget_usd` of 2.0, and the default
-  timeout unless `timeouts_s.survey` says otherwise) is a node like the others.
+  timeout unless `timeouts_s.survey` says otherwise) is a node like the others, and so is `diagnose` (a bug run's one session that reproduces the bug; its budget is the default one).
 - **`session_isolation`** is what each agent session inherits from your own
   Claude Code setup. `project` (default): only settings inside the build repo
   (`--setting-sources project --strict-mcp-config`), so your personal plugins,
@@ -271,6 +271,27 @@ The settings in `config.toml` and how to tune the prompts.
   - `max_criteria`: not an operator setting; a change run sets it from `change_max_criteria` (`change.limits`) to cap its PRD.
   - `lessons_log` (`docs/lessons-log.md`): the file `factory lessons record` appends to; set in `config.toml`, described in its comments.
   - `[services.postgres] cpus` (2.0): the container's `--cpus`, beside `memory` and `data`; set in `config.toml`.
+
+## Other coding CLIs and models
+
+`harness` (one for all) and `[harnesses]` (`node = "name"`, or `default`) choose the program that runs a node's sessions: `claude` (the default), `opencode`, `hermes` or `pi`.
+A model for the last three is written `provider/model`, with `deepseek`, `moonshot`, `zhipu` or `openrouter` as the provider, and its key must be in the environment
+(`DEEPSEEK_API_KEY` and so on): a run, and `factory doctor`, say which one is missing. A login that such a program keeps in your home directory is not used and not shown to a session. Each
+session gets a fresh state directory, the key of its own provider and nothing of the others, and, when `[sandbox] egress` is set, only that provider's host is added to the allowed ones.
+`[provider_urls]` maps a provider to another base URL (https, or http on this machine when `egress` is not set); two names of one provider (`moonshot`, `moonshotai`) have one URL, and a bench
+variant may not set it.
+
+Refused when the configuration is loaded, for a node on one of these programs: a sandbox that is not `bwrap`, `session_isolation = "bare"`, `[mcp]`, `[fallback_models]`, an Anthropic model, a
+provider that is not known, `[max_turns]` on Pi and `[max_completion_tokens]` on Hermes. The `cheap` profiles are made of Claude models, so they do not go with the other presets.
+
+What is weaker than with Claude Code:
+
+- None of them stops at a sum of dollars. The factory adds up what a session reports, by `[model_prices]`, and charges the whole of it, so one session can pass its own budget; the time limit
+  ends it. A session that reports no use is charged its whole budget. Set the prices from the provider's own page.
+- The lists of allowed commands (`Bash(...)`) are not enforced there. The sandbox and the egress proxy are the boundary, and a session that is only to read has its workspace mounted read-only.
+- `research` has no web search.
+- Pi has no limit on the number of turns, and OpenCode waits out a long `Retry-After` by itself, until the session's time limit.
+- Hermes reports an answer cut at the output limit as it does a lost connection: both count as an outage, are tried again and are charged the session's budget.
 
 ## Tuning
 

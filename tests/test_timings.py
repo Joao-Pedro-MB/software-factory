@@ -45,8 +45,8 @@ class Clocked:
             self.addCleanup(patch.stop)
 
     def timed_gate(self, real):
-        def gate(ctx, state, tree=None, mutation=True, clean_of=None):
-            g = real(ctx, state, tree, mutation, clean_of)
+        def gate(*args, **kw):
+            g = real(*args, **kw)
             self.clock.t += GATE_S
             ran = [StageRun(name, True, secs) for name, secs in STAGES]
             if not g.ok:

@@ -159,7 +159,8 @@ def chain_info(found: dict, name: str) -> dict:
     if len(prd) > MAX_PRD:
         raise change.Refused(f"the criteria of the earlier revisions are {len(prd)} characters; the limit is {MAX_PRD}")
     passed = [i for i in ((st.get("holdout") or {}).get("passed_ids") or []) if isinstance(i, str)][:MAX_IDS]
-    return {"slug": ws.name, "ws": str(ws), "ref": found["ref"], "n": n, "root": before.get("root") or ws.name, "request": _line(request, MAX_TEXT),
+    bug_open = change.unproven(st) or (bool(change.repro_paths(st)) and st["change"].get("repro_passes") is not True)
+    return {"unproven": before.get("unproven") or (ws.name if bug_open else None), "slug": ws.name, "ws": str(ws), "ref": found["ref"], "n": n, "root": before.get("root") or ws.name, "request": _line(request, MAX_TEXT),
             "history": history, "delivered_sha": found["delivered"], "tip": found["tip"], "accepted_tip": bool(found["accepted"]),
             "outcome": st.get("outcome"), "passed": passed, "prd": prd}
 
