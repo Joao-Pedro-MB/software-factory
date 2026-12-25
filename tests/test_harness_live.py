@@ -48,7 +48,7 @@ class Live:
         self.assertAlmostEqual(res.cost_usd, ((1600 + 400) * 1.0 + 200 * 2.0) / 1e6, places=7)
 
     def test_every_provider_is_asked_at_its_address_by_its_own_model_name_with_its_own_key(self):
-        for model, key in (("deepseek/deepseek-chat", "dummy-deepseek"), ("moonshot/kimi-k2.5", "dummy-moonshot"), ("zhipu/glm-5", "dummy-zhipu"), ("zai/glm-5", "dummy-zai"),
+        for model, key in (("deepseek/deepseek-flash", "dummy-deepseek"), ("deepseek/deepseek-v4-pro", "dummy-deepseek"), ("moonshot/kimi-k3.1-pro", "dummy-moonshot"), ("zhipu/glm-5", "dummy-zhipu"), ("zai/glm-5", "dummy-zai"),
                            ("openrouter/vendor/some-model", "dummy-openrouter")):
             path = "/api/paas/v4" if "glm" in model else "/v1"
             with self.subTest(model):
@@ -56,8 +56,7 @@ class Live:
                 self.assertTrue(res.ok, res)
                 self.assertEqual({r["path"] for r in p.requests}, {path + "/chat/completions"})
                 self.assertEqual({r["headers"]["authorization"] for r in p.requests}, {"Bearer " + key})
-                want = harnesses.base.model_id(model)
-                self.assertIn(p.requests[0]["body"]["model"], (want, "deepseek-flash") if self.cli == "hermes" and "deepseek" in model else (want,))
+                self.assertEqual({r["body"]["model"] for r in p.requests}, {harnesses.base.model_id(model)})
 
     def test_a_session_sees_one_key_and_none_of_the_operators_settings(self):
         res, p = self.rig.run(call(SHELL[self.cli], command="env > env.txt"), say("done"), env={"HERMES_YOLO_X": "1", "PI_PACKAGE_DIR": "/x", "OPENCODE_CONFIG": "/x", "XDG_CONFIG_HOME": "/x",

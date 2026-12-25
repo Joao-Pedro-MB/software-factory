@@ -43,6 +43,7 @@ class LLMResult:
     fault: str = ""   # what the API failure was (`classify_fault`): "", "login", "credit", "limit" or "outage"; never set on a success
     retry_after_s: float | None = None   # optional provider Retry-After / reset delay in seconds
     raw_text: str = ""   # the answer of a non-Claude session that ended well and does not match the schema: what its one repair turn is given; "" in every other result
+    assumed: bool = False   # `cost_usd` is not what the session reported (or its tokens cost) but the most it may have spent: it counts in full, and prices no later session
 
     def __post_init__(self) -> None:
         if self.ok:
@@ -417,12 +418,12 @@ def _other_runner(adapter: harnesses.Harness, prompt: str, spec: harnesses.Sessi
                                timeout=min(timeout, REPAIR_TIMEOUT_S), log_path=log_path.with_name(log_path.stem + "-repair.json"), **how)
     except Exception as e:   # the first session is paid for: its cost must reach the run. What is wrong with the machine stops the next session
         return dataclasses.replace(res, error=f"{res.error}; the repair turn could not be run: {safefs.text(e)[:300]}", raw_text="")
-    cost = res.cost_usd + fixed.cost_usd
+    cost, assumed = res.cost_usd + fixed.cost_usd, res.assumed or fixed.assumed   # a sum with an assumed part is no price of a session either
     meta = {k: res.meta.get(k, 0) + fixed.meta.get(k, 0) for k in {**res.meta, **fixed.meta}}
     if fixed.ok:
-        return dataclasses.replace(fixed, cost_usd=cost, meta=meta, egress=res.egress)
+        return dataclasses.replace(fixed, cost_usd=cost, assumed=assumed, meta=meta, egress=res.egress)
     # a refusal of the API during the repair is the API's, and is waited out or reported as any
-    return dataclasses.replace(res, cost_usd=cost, meta=meta, error=f"{res.error}; the repair turn failed: {fixed.error}", raw_text="",
+    return dataclasses.replace(res, cost_usd=cost, assumed=assumed, meta=meta, error=f"{res.error}; the repair turn failed: {fixed.error}", raw_text="",
                                **({"fault": fixed.fault, "infra": fixed.infra, "retry_after_s": fixed.retry_after_s} if fixed.fault else {}))
 
 
@@ -548,7 +549,7 @@ def _run(cmd: list[str], prompt: str, *, cwd: Path, timeout: int, log_path: Path
             safefs.write_quiet(root, log_path, f"TIMEOUT after {timeout}s\n--- stdout\n{out}\n--- stderr\n{err}")
             if on_timeout is not None:   # a CLI whose stream says what it had used, or that the API was refusing it all along
                 return on_timeout(out, f"timed out after {timeout}s")
-            return LLMResult(ok=False, cost_usd=budget, error=f"timed out after {timeout}s", infra=True)   # it may have spent all of it
+            return LLMResult(ok=False, cost_usd=budget, assumed=budget > 0, error=f"timed out after {timeout}s", infra=True)   # it may have spent all of it
         except BaseException:   # Ctrl-C, SIGTERM or an error of ours: the session must not go on working (and spending) without the orchestrator
             procio.kill_group(proc)
             raise
@@ -583,7 +584,7 @@ def parse_result(stdout: str, returncode: int, budget: float, *, stderr: str = "
     a signal (a negative status, or 128 and more from the wrapper) or any other status, a document in stdout may
     have been written by a tool process that then killed the session, so it is charged the whole `budget`, as
     when there is no cost to trust: that is the most it could have spent."""
-    def failed(why: str, cost: float, **kw) -> LLMResult:
+    def failed(why: str, cost: float, assumed: bool = False, **kw) -> LLMResult:
         if returncode != 0:
             if note := sb.memory_note(stderr):   # the memory ceiling killed it: the build's own failure, said in the factory's words
                 why = (f"{note}; the previous attempt was killed for using more memory than the limit (the program or test it ran most likely did it, "
@@ -593,19 +594,19 @@ def parse_result(stdout: str, returncode: int, budget: float, *, stderr: str = "
             tail = _stderr_tail(stderr)
             why = f"{why}; stderr: {tail}" if tail else why
         kw.setdefault("infra", True)   # nothing trustworthy came back
-        return LLMResult(ok=False, cost_usd=cost, error=why, **kw)
+        return LLMResult(ok=False, cost_usd=cost, assumed=assumed and cost > 0, error=why, **kw)   # nothing is assumed of a session charged nothing (`most_spent`)
     try:
         data = json.loads(stdout)
     except ValueError:
         return failed(f"non-JSON output (exit {returncode}): {(stderr or stdout)[-800:]}" if returncode == 0
-                      else f"non-JSON output (exit {returncode})", budget, idle=returncode in (0, 1))
+                      else f"non-JSON output (exit {returncode})", budget, assumed=True, idle=returncode in (0, 1))
     if not isinstance(data, dict):
-        return failed("untrusted session result (not a single JSON object)", budget, idle=returncode in (0, 1))
+        return failed("untrusted session result (not a single JSON object)", budget, assumed=True, idle=returncode in (0, 1))
     if returncode not in (0, 1):
-        return failed(f"untrusted session result (exit {returncode})", budget)
+        return failed(f"untrusted session result (exit {returncode})", budget, assumed=True)
     cost = data.get("total_cost_usd")
     if isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(cost) or cost < 0:
-        return failed("untrusted session result (no usable cost)", budget)
+        return failed("untrusted session result (no usable cost)", budget, assumed=True)
     charge = min(float(cost), budget)
     if returncode != 0:   # claude's own error exit: its document is not believed, but what its API failure was (a fault) says whether waiting helps
         fault = classify_fault(data)

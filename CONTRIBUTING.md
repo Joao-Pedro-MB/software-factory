@@ -1,30 +1,48 @@
 # Contributing
 
-Issues and pull requests are welcome. This file says how to set up, what to run before you propose a change, and
-what the project's conventions are, as far as they can be read from the repository. Contributions are accepted under the
-MIT License (see [LICENSE](LICENSE)).
+Issues, questions and pull requests are welcome, small ones too. This file says how to set up, what to run before you propose a change, and
+what the project's conventions are. Contributions are accepted under the MIT License (see [LICENSE](LICENSE)), and everyone taking part follows the
+[code of conduct](CODE_OF_CONDUCT.md).
+
+## Your first contribution
+
+1. **Find something.** [docs/next-steps.md](docs/next-steps.md) marks items that are good to pick up. Trying the [getting-started guide](docs/getting-started.md) on another Linux distribution and
+   reporting where it fails is just as useful. For anything large, open an issue first, so that we can agree on the approach before you spend time on it.
+2. **Fork, clone and make a branch.** Nothing needs to be installed except [ruff](https://docs.astral.sh/ruff/installation/), the linter.
+3. **Make the change, with a test that fails without it.**
+4. **Run the lint and the tests of the part you touched:**
+
+   ```bash
+   ruff check factory tests
+   python3 -B tests/run_parallel.py test_skills_doctor test_harnesses
+   ```
+
+   The names pick test files or classes; without names the whole suite runs. No test calls a model or costs money.
+5. **Open a pull request** that says what changes for the user and what you did not test. CI runs the lint and part of the suite on Python 3.11 to 3.14.
+
+You may use AI tools. You are responsible for what you send: read it, test it, and say so in the pull request if most of it was generated.
 
 ## Setting up
 
-You need Linux, Python 3.11 or later, and git 2.40 or later. The orchestrator uses only the Python standard library, so
+You need Linux, Python 3.11 or later, and git 2.41 or later. The orchestrator uses only the Python standard library, so
 there is nothing to `pip install`. Work from a clone and run it as `bin/factory`. To run the checks below that exercise
-a stack you also need that stack's tools and toolbox: see "Requirements" and "Install and first build" in the
-[README](README.md), and [docs/development.md](docs/development.md).
+a stack you also need that stack's tools and toolbox: see [docs/getting-started.md](docs/getting-started.md) and
+[docs/development.md](docs/development.md).
 
 ## What to run, and what it costs
 
 None of the commands in this table calls a model, so none of them spends money on your Claude account. `ruff` is a
 development tool only (`pipx install ruff`): the orchestrator stays standard-library Python and runs without it.
 
-**Real builds cost money.** `bin/factory new`, `change`, `resume`, `approve`, `bench run` and `bench resume` start real
-Claude sessions on your login and spend what the run's caps allow (see "What a run costs" in the [README](README.md)).
+**Real builds cost money.** `bin/factory new`, `change`, `solve`, `watch`, `resume`, `approve`, `reject`, `another-round`, `bench run`, `bench resume` and `stacks prove-session --mode real` start real
+Claude sessions on your login and spend what the run's caps allow (see [money, models and files](docs/getting-started.md#7-money-models-and-files)).
 Do not run them to check a change that the test suite can check, and do not point one at a change you have not tested.
 
 | command | what it does | time |
 |---|---|---|
-| `python3 -B tests/run_parallel.py` | the same suite over worker processes (`-j N`, default 4 or fewer when memory is short; class names after the options pick classes) | about 9 minutes with 3 workers |
-| `ruff check factory tests/run_parallel.py` | the lint preflight (`ruff.toml`: pyflakes and bugbear, no line length, no formatting); `tests/test_lint.py` runs the same and is skipped when `ruff` is not installed | seconds |
-| `python3 -m unittest discover -s tests -v` | the whole test suite, serially, with a fake model, real git and a real test gate | about 22 minutes |
+| `python3 -B tests/run_parallel.py` | the same suite over worker processes (`-j N`, default 4 or fewer when memory is short; names after the options pick test files or classes) | about 19 minutes with 8 workers for 5,570 tests on a 16-core laptop |
+| `ruff check factory tests` | the lint preflight (`ruff.toml`: pyflakes and bugbear, no line length, no formatting); `tests/test_lint.py` runs the same and is skipped when `ruff` is not installed | seconds |
+| `python3 -m unittest discover -s tests -v` | the whole test suite, serially, with a fake model, real git and a real test gate | much longer |
 | `bin/factory sandbox-check` | probes bubblewrap under the session, command and setup policies | short |
 | `bin/factory stacks check python` | the Python stack's fixture and seeded defects through the real gate | about 20 minutes |
 | `bin/factory stacks check go` | the same for Go | roughly 75 to 90 minutes |
@@ -91,4 +109,4 @@ with `python3 -B bench/check_reference.py`. The rules and the checks are in [ben
 
 ## Reporting problems
 
-Open an issue for a bug or a question. For a security problem, follow [SECURITY.md](SECURITY.md) instead.
+Open an issue for a bug or a question; the forms ask for what is needed. For a security problem, follow [SECURITY.md](SECURITY.md) instead.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from . import gitops, leftovers, safefs, stacks
+from .escalation import average_implement
 from .graph import NodeError
 
 
@@ -104,7 +105,7 @@ def leftover_session_fits(ctx, state: dict, others: int) -> bool:
     """Whether the extra session that is told about leftovers can be afforded as `hint_failing`'s extra attempt is: a run left for it and for each of the `others`
     issues still open, and budget left for it and for them at twice the average cost of an implement session so far. Not then: the files are listed, nothing is asked."""
     runs = state.get("implement_runs", 0)
-    session = float(state.get("cost_by_node", {}).get("implement", 0) or 0) / max(runs, 1)
+    session = average_implement(state)
     need = max((2 * (others + 1) + 4) * session, (2 if others == 0 else 3) * 0.10)
     return runs + 1 + others <= ctx.cfg["max_implement_runs"] and ctx.cfg["total_budget_usd"] - state.get("cost_usd", 0.0) >= need   # and four sessions of what follows (review, ship)
 

@@ -48,6 +48,11 @@ CONTRACT = Path(".factory/contract.json")
 # Maven Surefire and Failsafe: the total of a module (the line of a class goes on with a time). What failed or was skipped (groups 2 to 4) is taken off.
 SUREFIRE = (r"^(?:[\d:.,TZ+ -]*\[\w+\] +)?Tests run: (\d+), Failures: (\d+), Errors: (\d+)(?:, Skipped: (\d+))?(?:, Flakes: \d+)?\s*$")
 
+# unittest's total holds single skipped tests, and its `skipped=` also classes and subtests that are not in the total: the two cannot be subtracted.
+UNITTEST = r"^Ran (\d+) tests?"
+_UNITTEST_END = re.compile(r"^(?:OK|FAILED)(?: \((.*)\))?\r?$", re.MULTILINE)
+_UNITTEST_NOT_RUN = re.compile(r"\b(?:skipped|expected failures)=(\d+)")
+
 # Most specific first; the first pattern that matches wins and its matches are summed.
 COUNT_PATTERNS = [
     r"Tests\s+(\d+) passed",              # vitest
@@ -56,7 +61,7 @@ COUNT_PATTERNS = [
     SUREFIRE,                             # Maven: the totals of the modules
     r"(\d+) tests? completed, 0 failed(?!,\s*[1-9]\d*\s+skipped)",  # Gradle JUnit summary
     r"(?:^#|ℹ) pass (\d+)",               # node --test (tap / spec reporter)
-    r"^Ran (\d+) tests?",                 # python unittest
+    UNITTEST,                             # python unittest
     # pytest and friends: a summary line ("2 passed in 0.01s", "=== 1 failed, 3 passed ==="). Anchored to the start of
     # the line so that a linter's "All 7 checks passed" or "3 files passed" in the chain before the tests is not a count.
     r"^(?:=+ )?(?:\d+ \w+, )*(\d+) passed",
@@ -96,6 +101,7 @@ class GateResult:
     stages: list[StageRun] = field(default_factory=list)       # a stack's gate: every stage that ran, in order
     metrics: dict[str, float] = field(default_factory=dict)    # a stack's gate: the value of each metric that was read
     mutation: "MutationResult | None" = None                    # a stack's gate that ran the mutation check: what it found
+    skipped: int = 0       # `run_gate`: the tests the output says were not run (`skips_of`)
     service_resets: int = 0        # a gate that had a service: how many resets it ran (the first, at the start, included)
     service_seconds: float = 0.0   # ... and what the service cost: its start and its resets
     test_ids: dict[str, int] | None = None   # a stack whose test stage has `ids`: the tests that passed, by id, with their number of cases
@@ -282,6 +288,31 @@ def count_tests(output: str, custom: str | None) -> int | None:
             raise ValueError(f"the count pattern {pat!r} matched without its capture group: {found[0].group(0)!r}")
         return sum(int(m.group(1)) - (sum(int(n or 0) for n in m.groups()[1:]) if pat is SUREFIRE else 0) for m in found)
     return None
+
+
+def _unittest_not_run(output: str, found: list[re.Match]) -> list[int]:
+    """For each `Ran N` of `found` (a chain prints several), the skipped and expected-failure tests of the outcome line that follows it."""
+    ends = [m.start() for m in found[1:]] + [len(output)]
+    lines = [_UNITTEST_END.search(output, m.end(), end) for m, end in zip(found, ends, strict=False)]   # (`ends` has one even for none found)
+    return [sum(int(n) for n in _UNITTEST_NOT_RUN.findall(line.group(1) or "")) if line else 0 for line in lines]
+
+
+# The tests a runner says it skipped (or expected to fail), in its own summary.
+_SKIPPED = [
+    (re.compile(r"^(?:=+ )?\d+ [a-z ]+(?:, \d+ [a-z ]+)* in [\d.]+s.*$", re.M), re.compile(r"(\d+) (?:subtests )?(?:skipped|xfailed)")),   # pytest
+    (re.compile(r"^[ \t]*Tests:?[ \t]+\d.*$", re.M), re.compile(r"(\d+) (?:skipped|todo)")),                                    # vitest, jest
+    (re.compile(r"^test result: .*$", re.M), re.compile(r"(\d+) ignored")),                                               # cargo
+    (re.compile(r"\d+ tests? completed, .*$", re.M), re.compile(r"(\d+) skipped")),                                        # Gradle
+    (re.compile(r"^(?:#|ℹ) (?:skipped|todo) \d+", re.M), re.compile(r"(\d+)")),                                            # node --test
+]
+
+
+def skips_of(output: str) -> int:
+    """How many tests `output` says were not run (0 when it says nothing of it)."""
+    ran = list(re.finditer(UNITTEST, output, flags=re.MULTILINE))
+    total = sum(_unittest_not_run(output, ran)) + len(re.findall(r"^[ \t]*--- SKIP: ", output, flags=re.MULTILINE))
+    total += sum(int(m.group(4) or 0) for m in re.finditer(SUREFIRE, output, flags=re.MULTILINE))
+    return total + sum(int(n) for line, count in _SKIPPED for found in line.findall(output) for n in count.findall(found))
 
 
 SANDBOX_PYCACHE = "/tmp/.factory-pycache"   # on the sandbox's private /tmp tmpfs: gone with the process
@@ -534,6 +565,12 @@ def run_gate(directory: Path, *, contract: dict, min_count: int, timeout: int, s
     outcome: it exits 0, at least one test ran and the count did not drop below `min_count`. Nothing here looks at who
     wrote what: `nodes.gate` has already judged the tree and the contract."""
     code, out = run_cmd(contract["test_cmd"], directory, timeout, sandbox)
+    judged = _judged(code, out, contract, min_count, timeout)
+    return dataclasses.replace(judged, skipped=skips_of(out))
+
+
+def _judged(code: int, out: str, contract: dict, min_count: int, timeout: int) -> GateResult:
+    """`run_gate`'s verdict of a command that exited `code` and printed `out`."""
     tail = out[-3000:]
     count = count_tests(out, contract.get("test_count_regex"))
     if timed_out(code, out, "test command", timeout):

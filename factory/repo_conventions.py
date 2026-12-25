@@ -38,6 +38,19 @@ AI_TERM = (r"\bA\.?I\b|\bGen-?AI\b|\bGPT(?:-?\d[\w.]*)?\b|\bCodex\b|\bCursor\b(?
 AI_TERM_RE = re.compile(AI_TERM)
 _GENERATED_RE = re.compile(r"\bgenerated code\b|\b(?:machine|auto|tool)[- ]generated\b", re.IGNORECASE)   # about contributions only with a word for one
 _OFFERED_RE = re.compile(r"\b(?:accept\w*|submi\w*|contribut\w*|pull requests?|PRs?|patch(?:es)?)\b", re.IGNORECASE)
+# An AGENTS.md is written to agents, so to name them is no rule there: it counts where it speaks of what is offered to the project, of work that
+# AI made, or forbids AI. A rule that is missed is worse than a question too many.
+_AI = f"(?:{AI_TERM})"
+_AGENTS_RULE_RE = re.compile(
+    rf"(?i:\b(?:accept\w*|reject\w*|submi\w*|contribut\w*|pull[- ]requests?|merge[- ]requests?|PRs?|MRs?|patch(?:es)?|disclos\w*|declar\w*|attribut\w*|co-?author\w*"
+    rf"|assisted-by|polic(?:y|ies)|by (?:a )?human|human[- ](?:written|authored))\b)"
+    rf"|{_AI}[- ](?i:generated|written|assisted|authored|produced|made|created)\b"
+    rf"|(?i:\b(?:generated|written|assisted|authored|produced|made|created|not) (?:by|with|using|through)) (?:\w+ ){{0,2}}?{_AI}"
+    rf"|(?i:\b(?:no|(?:do not|don['’]t|never|(?:must|may|should|shall|can) ?not) (?:be )?use[d]?|cannot use|avoid(?: using)?|refrain from using"
+    rf"|without(?: using| any| the (?:use|help|assistance) of)?|(?:do(?:es)?|did|will) ?(?:not|n['’]t) (?:want|take|allow|like|need|merge)|ban(?:s|ned)?)) (?:(?!asking)\w+[- ]){{0,2}}?{_AI}"
+    rf"|(?i:\bkeep)[^.]{{0,40}}?{_AI}[^.]{{0,20}}?(?i:\bout\b)|{_AI}[^.]{{0,60}}?(?i:\bno place\b|\b(?:do|may|must|should|shall|can) ?not (?:touch (?:this|the|our) (?:repo\w*|project|code\w*)|be here)\b)"
+    rf"|{_AI}[^.]{{0,60}}?(?i:\b(?:not|n['’]t) want\b)"
+    rf"|{_AI}[^.]{{0,60}}?(?i:\b(?:prohibited|forbidden|banned|disallowed|unwelcome|not (?:be )?(?:allowed|accepted|permitted|welcomed?|used)))\b")
 _DCO_TERM_RE = re.compile(r"signed-off-by|\bsign(?:ed)?[- ]?offs?\b|\bDCO\b|developer certificate of origin", re.IGNORECASE)
 _DCO_NOT_RE = re.compile(r"(?:\bnot\b|n['’]t\b|\bno longer\b)\s+(?:\w+\s+){0,2}?(?:require[ds]?|need(?:ed|s)?|necessary|mandatory|use[ds]?)\b"
                          r"|\bno (?:need|requirement)\b|\bno (?:signed-off-by|DCO|sign-?off)\b|\boptional\b", re.IGNORECASE)
@@ -130,8 +143,10 @@ def _ai_rules(files: list[tuple[str, str]]) -> tuple[tuple[str, str], ...]:
     """Up to MAX_AI_RULES sentences about AI-written contributions, each with the path that says it. What they mean is for the reader."""
     found: list[tuple[str, str]] = []
     for path, text in files:
+        agents = path.rsplit("/", 1)[-1].lower() == "agents.md"
         for s in _sentences(text, headings=True):
-            if (AI_TERM_RE.search(s) or (_GENERATED_RE.search(s) and _OFFERED_RE.search(s))) and not any(s[:300] == have for _, have in found):
+            if ((AI_TERM_RE.search(s) or (_GENERATED_RE.search(s) and _OFFERED_RE.search(s))) and (not agents or _AGENTS_RULE_RE.search(s))
+                    and not any(s[:300] == have for _, have in found)):
                 found.append((path, s[:300]))
     first = {p: s for p, s in reversed(found)}   # one of every file before a second of any
     ordered = [(p, first[p]) for p in dict.fromkeys(p for p, _ in found)]

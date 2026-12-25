@@ -771,7 +771,7 @@ class BudgetGuard(tf.Base):
     def test_the_stop_is_a_partial_reason_with_its_own_bench_code(self):
         from factory import bench
         state = self.run_costing(0.5, 5.5)
-        self.assertEqual(bench.partial_codes(state), ["review_budget"])
+        self.assertEqual(bench.partial_codes(state), ["unfixed_findings", "review_budget"])
 
     def test_a_budget_that_covers_the_work_is_not_stopped_and_the_build_is_what_it_was(self):
         state = self.run_costing(0.5, 25.0)

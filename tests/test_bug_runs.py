@@ -252,6 +252,116 @@ class LeftOutByAConfiguration(BugBase):
         self.bent({"conftest.py": "collect_ignore = ['tests/test_repro.py']\n"}, cmd=self.PYTEST)
 
 
+SKIPS_THE_BUG = "import unittest\n\n\ndef greet(name):\n    if name != name.strip():\n        raise unittest.SkipTest('padded')\n    return f'hello {name}'\n"
+ONE_MORE = "import unittest\n\n\nclass M(unittest.TestCase):\n    def test_more(self):\n        self.assertTrue(True)\n"
+CONTROL = "\n    def test_a_plain_name(self):\n        self.assertEqual(greet('a'), 'hello a')\n"
+ELSEWHERE = "\n    def test_elsewhere(self):\n        self.skipTest('other platform')\n"
+
+
+class SkippedReproduction(BugBase):
+    """The held test is read and the fixed code is never tried by it: the app skips it. That is no proof."""
+    cmd = None
+
+    def holding(self, extra: str):
+        def diagnose(ws, n):
+            tf.write(ws, "tests/test_repro.py", REPRO + extra)
+            return answer()
+        return diagnose
+
+    def skipping(self, extra: str = ""):
+        self.cfg["max_attempts_per_issue"] = 2
+
+        def implement(ws, n):
+            if n > 1:
+                return self.fix(ws, n)
+            tf.write(ws, "tests/test_repro.py", (ws / HELD).read_text())
+            tf.write(ws, "app.py", SKIPS_THE_BUG)
+            tf.write(ws, "tests/test_more.py", ONE_MORE)
+            return {"done": True, "summary": "fixed"}
+        self.go(diagnose=self.holding(extra), implement=implement, **({"survey": tc.surveyor(self.cmd)} if self.cmd else {}))
+        told = [p for n, p in self.llm.prompts if n == "implement"]
+        self.assertGreater(len(told), 1, "the first attempt was accepted with the bug still there\n" + self.out)
+        self.assertIn(change.BUG_UNPROVED, told[1], self.out)
+        self.assertEqual(self.state()["outcome"], "complete", self.state().get("partial_reasons"))
+
+    def honest(self):
+        """The held file skips a test of its own, and the fix brings a skipped test too: that is how the project is."""
+
+        def implement(ws, n):
+            tf.write(ws, "tests/test_later.py", ONE_MORE.replace("self.assertTrue(True)", "self.skipTest('later')") + CONTROL.replace("greet('a'), 'hello a'", "1, 1"))
+            return self.fix(ws, n)
+        self.assertEqual(self.go(diagnose=self.holding(ELSEWHERE), implement=implement, **({"survey": tc.surveyor(self.cmd)} if self.cmd else {})), 0, self.out + self.err)
+        self.assertEqual(self.llm.calls.count("implement"), 1, self.out)
+        self.assertEqual((self.state()["outcome"], self.state()["change"]["repro_passes"]), ("complete", True))
+
+    def test_a_reproduction_the_app_skips_proves_nothing(self):
+        self.skipping()
+
+    def test_a_right_fix_of_a_reproduction_with_a_skip_of_its_own_is_accepted(self):
+        self.honest()
+
+
+@unittest.skipUnless(importlib.util.find_spec("pytest"), "pytest is not installed")
+class SkippedReproductionUnderPytest(SkippedReproduction):
+    cmd = "python3 -m pytest -q -p no:cacheprovider tests 2>&1"
+
+    def test_a_skipped_case_beside_one_that_raises_the_count_proves_nothing(self):
+        self.skipping(CONTROL)
+
+    def test_a_subtest_that_skips_beside_one_that_passes_proves_nothing(self):
+        self.skipping("\n    def test_in_parts(self):\n        with self.subTest('plain'):\n            self.assertEqual(greet('a'), 'hello a')\n"
+                      "        with self.subTest('padded'):\n            self.assertEqual(greet(' a '), 'hello a')\n")
+
+
+WHOLE_CLASS = ("\n\nclass Win(unittest.TestCase):\n    @classmethod\n    def setUpClass(cls):\n        raise unittest.SkipTest('needs Windows')\n\n"
+               "    def test_win(self):\n        self.assertEqual(greet(' a '), 'hello a')\n")
+SUBTESTS = "\n    def test_locales(self):\n        for loc in ('xx', 'yy'):\n            with self.subTest(loc):\n                self.skipTest('no such locale')\n"
+
+
+class HonestSkips(BugBase):
+    """A right fix in a project with skips, which a review of the rule above found refused: each is accepted at its first attempt."""
+
+    def fixes(self, held=REPRO, cmd=None, brings=None, has=None):
+        for path, text in (has or {}).items():
+            tf.write(self.target, path, text)
+        if has:
+            tc.sh(self.target, "add", "-A")
+            tc.sh(self.target, "commit", "-qm", "the project's own")
+            self.before = self.snapshot(self.target)
+
+        def diagnose(ws, n):
+            tf.write(ws, "tests/test_repro.py", held)
+            return answer()
+
+        def implement(ws, n):
+            for path, text in (brings or {}).items():
+                tf.write(ws, path, text)
+            return self.fix(ws, n)
+        code = self.go(diagnose=diagnose, implement=implement, **({"survey": tc.surveyor(cmd)} if cmd else {}))
+        self.assertEqual(code, 0, self.out + self.err)
+        self.assertEqual((self.state()["outcome"], self.state()["change"]["repro_passes"], self.llm.calls.count("implement")), ("complete", True, 1), self.state().get("partial_reasons"))
+
+    def test_a_held_file_with_a_class_skipped_as_a_whole(self):
+        self.fixes(REPRO + WHOLE_CLASS)
+
+    def test_a_held_file_with_skipped_subtests(self):
+        self.fixes(REPRO + SUBTESTS)
+
+    def test_a_fix_that_brings_skipped_classes(self):
+        self.fixes(brings={"tests/test_win.py": "import unittest\n" + WHOLE_CLASS.replace("greet(' a '), 'hello a'", "1, 1") + "\n\nclass More(Win):\n    pass\n"})
+
+    def test_a_project_that_skips_more_classes_than_it_has_tests(self):
+        self.fixes(has={"tests/test_db.py": "import unittest\n" + WHOLE_CLASS.replace("greet(' a '), 'hello a'", "1, 1") + "".join(f"\n\nclass W{i}(Win):\n    pass\n" for i in range(4))})
+
+    def test_a_command_that_ends_at_the_first_failure(self):
+        self.fixes(REPRO + "\n    def test_z_windows(self):\n        self.skipTest('needs Windows')\n", cmd="python3 -m unittest discover -f -s tests 2>&1")
+
+    def test_a_held_file_run_by_a_second_runner_that_counts_nothing(self):
+        held = "import pathlib\nimport sys\n\nsys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))\nfrom app import greet\n\nif greet(' a ') != 'hello a':\n    raise SystemExit(f\"AssertionError: {greet(' a ')!r} != 'hello a'\")\n"
+        script = "import glob, subprocess, sys\nfor f in sorted(glob.glob('tests/test_r*.py')):\n    if subprocess.run([sys.executable, f]).returncode:\n        sys.exit(1)\n"
+        self.fixes(held, "python3 -m unittest tests.test_app 2>&1 && python3 tools/scripts.py 2>&1", has={"tools/scripts.py": script})
+
+
 class NotProvable(BugBase):
     """The bug is reproduced and the factory cannot prove it: the run goes on, and is never `complete`."""
 

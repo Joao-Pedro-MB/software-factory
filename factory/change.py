@@ -501,7 +501,7 @@ def intake(ctx, state):
     entries = gitops.tree_entries(ws, gitops.head_tree(ws))
     paths = [os.fsdecode(e.path) for e in entries if e.mode != treecheck.DIR]
     for pattern in IGNORED:
-        if pattern not in ("/build/", "/dist/", "/target/") or not any(p.startswith(pattern[1:]) and is_source_path(p) for p in paths):
+        if not _holds_source(pattern, paths):
             gitops.exclude(ws, pattern)
             continue
         gitops.exclude(ws, f"{pattern}*/")   # the project keeps source code in it: a new file beside it is part of the change, a new directory is what a build leaves
@@ -896,9 +896,16 @@ def _adopted(ws: Path, ch: dict) -> None:
         ch.update(test_paths=found["test_paths"], has_tests=found["has_tests"])
 
 
+def _holds_source(pattern: str, paths: Iterable[str]) -> bool:
+    """Whether `pattern` is a build directory in which the project keeps source code, so that the directory itself is not ignored."""
+    return pattern in ("/build/", "/dist/", "/target/") and any(p.startswith(pattern[1:]) and is_source_path(p) for p in paths)
+
+
 _HERE = r"[\"']?(?:\$PWD|\$\{PWD\}|\$\(pwd\))[\"']?/|\./"
 _OUT_VAR = re.compile(r"(?:^|[\s;&|\"'])(?:GO(?:TMPDIR|PATH|BIN)|\w*(?:CACHE|cache)(?:_DIR|_HOME|_PATH)?|GRADLE_USER_HOME|CARGO_(?:TARGET_DIR|HOME)|COVERAGE_FILE|TMPDIR|-Dmaven\.repo\.local)="
                       rf"[\"']?((?:{_HERE}|(?=\.\w))[\w./-]+)")
+# These can only name a path, so a plain relative value (`CARGO_TARGET_DIR=cargo-out`) is one too.
+_OUT_PLAIN = re.compile(r"(?:^|[\s;&|\"'])(?:CARGO_(?:TARGET_DIR|HOME)|GRADLE_USER_HOME|COVERAGE_FILE)=[\"']?(\w[\w./-]*)(?=[\"'\s;&|]|$)")
 _OUT_FILE = re.compile(rf"\bgo (?:build|test)\b[^&|;]*?\s-o[ =][\"']?((?:{_HERE})?[\w./-]+)")
 
 
@@ -907,16 +914,19 @@ def output_paths(contract: dict, tracked: Iterable[str]) -> list[str]:
     runs those commands in the work tree, so without this a Go change held a thousand files of a build cache. Exactly the path a command names, nothing beside
     it, and never one the project tracks files at; a new directory with the name of a built program is the change's own."""
     text = "\n".join(contract[k] for k in ("setup_cmd", "test_cmd", "run_cmd") if isinstance(contract.get(k), str))
+    tracked = list(tracked)
     kept = {"/".join(parts[:n]) for t in tracked for parts in [t.split("/")] for n in range(1, len(parts) + 1)}
     out: list[str] = []
-    for rx in (_OUT_VAR, _OUT_FILE):
+    for rx in (_OUT_VAR, _OUT_PLAIN, _OUT_FILE):
         for m in rx.finditer(text):
             path = "/".join(x for x in re.sub(f"^(?:{_HERE})", "", m.group(1)).split("/") if x not in ("", "."))
             if not path or m.group(1).startswith("/") or ".." in path.split("/") or path in kept or is_source_path(path) or f"/{path}" in out:
                 continue
-            if any(f"/{'/'.join(path.split('/')[:n])}/" in IGNORED for n in range(1, path.count("/") + 2)):
+            above = [f"/{'/'.join(path.split('/')[:n])}/" for n in range(1, path.count("/") + 2)]
+            beside_source = _holds_source(above[0], tracked)   # intake leaves such a directory's own files visible
+            if any(a in IGNORED and not (beside_source and a == above[0]) for a in above):
                 continue   # ignored already, and a `!` line would take that back
-            if rx is _OUT_VAR:
+            if rx is not _OUT_FILE or (beside_source and not m.group(1).endswith("/")):   # (`!/build/app/` would take `/build/*/` back)
                 out.append(f"/{path}")
             elif m.group(1).endswith("/"):   # `-o bin/`: programs, by the names of their packages; a new file with an extension there is the change's own
                 out += [f"/{path}/*", f"!/{path}/*.*", f"!/{path}/*/"]
@@ -1290,8 +1300,8 @@ def bug_text(state: dict, node: str) -> str:
 def repro_judged(ctx, state: dict, tree: str, g=None) -> tuple[str, str, str]:
     """(problem, why, output) of the held reproduction on `tree`; problem is "" when it holds, else `BUG_UNFIXED`, `BUG_UNPROVED` or `BUG_MISSING`. The held copies come from the
     diagnosis commit, not from the tree that is judged. It holds when the project has each file, the project's tests pass with the files as they are held, and they
-    are really run: the project's tests are green without them too and fewer pass, or `_held_run_anyway` where the count cannot say it (a runner that counts
-    packages). `g`: the green gate result of `tree`, when the caller has it."""
+    are really run: none of them is skipped, and the project's tests are green without them too and fewer pass, or `_held_run_anyway` where the count cannot
+    say it (a runner that counts packages). `g`: the green gate result of `tree`, when the caller has it."""
     ws, ch = ctx.ws, state["change"]
     before = gitops.git(ws, "rev-parse", f"{ch['diagnosis_commit']}^{{tree}}")
     held = {os.fsdecode(e.path): e for e in gitops.tree_entries(ws, before)}
@@ -1307,12 +1317,27 @@ def repro_judged(ctx, state: dict, tree: str, g=None) -> tuple[str, str, str]:
         return BUG_UNFIXED, nodes.first_line(g.reason), g.output_tail
     gone = [gitops.TreeChange(w.path, "D", 0, "0" * len(w.oid)) for w in want]
     without = nodes._gate(ctx, {**state, "committed_test_count": 0}, gitops.tree_taking(ws, tree, gone, ctx.export_root), mutation=False)
+    if g.skipped > without.skipped and _skips_more(ctx, state, tree, before, want, g, without):
+        return BUG_UNPROVED, "with the held files more tests are skipped than they skip on the code before the fix, so nothing shows that the fix is tried: do not skip in it", g.output_tail
     if without.ok and without.count < g.count:   # (a red run stopped at something of its own, and its count says nothing)
         return "", "", ""
     if _held_run_anyway(ctx, state, tree, before, want):
         return "", "", ""
     return BUG_UNPROVED, (f"{g.count} tests pass with the held files and " + (f"{without.count} without them" if without.ok else "the run without them is red for another reason")
                           + ", so nothing shows that they run (an ignore list, a filter, a loader keeps them out?): remove what does"), g.output_tail
+
+
+def _skips_more(ctx, state: dict, tree: str, before: str, want: list, g, without) -> bool:
+    """Whether the held files are skipped more on `tree` than on the code before the fix, where they were proven to fail: a skip of their own
+    (another platform) is in both. A red run that was cut short (`-x`, a panic) does not say what it would have skipped, so nothing is said then."""
+    ws, free = ctx.ws, {**state, "committed_test_count": 0}
+    old = nodes._gate(ctx, free, before, mutation=False)
+    held = nodes._gate(ctx, free, gitops.tree_taking(ws, before, want, ctx.export_root), mutation=False)
+    cmd = nodes.gate_mod.contract_of(ws, before, False, False)[0]["test_cmd"]
+    if _still_pass(held, cmd) is None or held.skipped < old.skipped or re.search(r"^panic: ", held.output or held.output_tail, re.M):
+        return False
+    base = without.skipped if without.ok else max(without.skipped, old.skipped)   # (a red run may not have said what it skipped)
+    return g.skipped - base > held.skipped - old.skipped
 
 
 def _held_run_anyway(ctx, state: dict, tree: str, before: str, want: list) -> bool:
@@ -2170,12 +2195,90 @@ def _says_what_runs(path: str) -> bool:
     return name == "conftest.py" or ".config." in name or not is_source_path(path)
 
 
+_TEST_DIRS = {"test", "tests", "__tests__", "spec"}
+# The files a tool starts the tests from: read when the command, or a file it starts, names the tool.
+_TOOL_FILES = {"make": ("Makefile", "GNUmakefile", "makefile"), "just": ("justfile", "Justfile"), "task": ("Taskfile.yml", "Taskfile.yaml"), "tox": ("tox.ini",),
+               "nox": ("noxfile.py",), **{tool: ("package.json",) for tool in ("npm", "yarn", "pnpm", "bun")}}
+MAX_START_DEPTH, MAX_START_FILES, MAX_START_BYTES = 4, 20, 256 * 1024   # how far the files that start the tests are followed
+
+
+def _make_text(text: str, words: set[str]) -> str:
+    """Of a Makefile, the variables and the rules that the targets among `words` reach, by prerequisites and by calls of `make` (the first target when none
+    is named): a `run:` rule names the product."""
+    rules: dict[str, list[str]] = {}
+    order: list[str] = []
+    other: list[str] = []
+    current: list[str] = []
+    for line in text.splitlines():
+        if line.startswith("\t"):
+            for target in current:
+                rules[target].append(line)
+        elif m := re.match(r"([^\s:=#][^:=#]*?)\s*::?(?!=)(.*)", line):
+            current = m.group(1).split()
+            for target in current:
+                if not target.startswith("."):
+                    order.append(target)
+                rules.setdefault(target, []).append(m.group(2))
+        else:
+            other.append(line)
+    todo, seen = [t for t in words if t in rules] or order[:1], set()
+    while todo:
+        if (target := todo.pop()) not in seen:
+            seen.add(target)
+            todo += [w for line in rules[target] if not line.startswith("\t") or re.search(r"\bmake\b|\bMAKE\b", line) for w in re.split(r"[\s;&|]+", line) if w in rules]
+    return "\n".join(other + [line for t in seen for line in rules[t]])
+
+
+def _start_text(path: str, text: str, words: set[str]) -> str:
+    """The part of a starting file that says what it runs, when it was reached by `words`."""
+    name = path.rsplit("/", 1)[-1]
+    if name in _TOOL_FILES["make"]:
+        return _make_text(text, words)
+    if name != "package.json":
+        return text
+    try:
+        scripts = json.loads(text)["scripts"]   # not `main` or `exports`, which name the product
+        wanted, said = set(words), {}
+        while new := {k: str(v) for k, v in scripts.items() if k not in said and (k in wanted or k.removeprefix("pre").removeprefix("post") in wanted)}:
+            said |= new
+            for line in new.values():
+                wanted |= set(re.findall(r"\b(?:npm|yarn|pnpm|bun)\s+(?:run(?:-script)?\s+)?([\w:.-]+)", line))
+        return "\n".join(said.values())
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return ""
+
+
+def _started_by(ws: Path, trees: tuple[str, str], paths: set[str], cmd: str) -> set[str]:
+    """The files of `trees` that start the tests: those `cmd` names (by path, as a `-m` module, or by the tool that reads them) and those that these name."""
+    named: set[str] = set()
+    texts = [cmd]
+    for _ in range(MAX_START_DEPTH):
+        found: dict[str, set[str]] = {}
+        for text in texts:
+            text = re.sub(r"\$(?:\{\w+\}|\(\w+\)|\w+)/", "", text)
+            words = set(re.findall(r"[\w.:/-]+", text))
+            mentioned = {w.removeprefix("./") for w in words}
+            mentioned |= {m.replace(".", "/") + ".py" for m in re.findall(r"-m\s+([\w.]+)", text)}
+            mentioned |= {f for tool, files in _TOOL_FILES.items() if tool in words for f in files}
+            for p in mentioned & paths:
+                found.setdefault(p, set()).update(words)
+        new = sorted(set(found) - named)[:MAX_START_FILES - len(named)]
+        named.update(new)
+        texts = []
+        for tree in trees:
+            blobs = gitops.tree_blob_ids(ws, tree, new) if new else {}
+            read = gitops.blob_texts(ws, [oid for _, oid in blobs.values()], MAX_START_BYTES)
+            texts += [_start_text(p, read[oid] or "", found[p]) for p, (_, oid) in blobs.items()]
+    return named
+
+
 def _fewer_tests(ctx, state: dict, issue: Path, issue_text: str, g):
     """A green attempt that passes fewer tests than the last commit did. It stands only for an issue with `revises: [base]` (and `base_grant`) that removed
     what those tests check. The new code is run with things put back as HEAD has them (HEAD, not the project as it was, so that an earlier issue's removal
     excuses nothing now): all test files it modified or deleted, which must really fail; each of them alone; and what decides which tests run. In none of these
     runs may more tests pass than in the attempt: those would be tests that were removed or hidden though they still pass. One such test beside an edited one
-    of the same file cannot be told apart. `(result, files)`; the files go to `altered`, so the review is told."""
+    of the same file cannot be told apart. The source files that start the tests (`_started_by`, the `__init__.py` of a test directory) are put
+    back the same way, apart from the others; where the old one no longer runs beside the new code, that run says nothing. `(result, files)`; the files go to `altered`, so the review is told."""
     ws, ch, floor = ctx.ws, state["change"], state.get("committed_test_count", 0)
     head = gitops.head_tree(ws)
     back = gitops.changes_between(ws, g.tree, head) if g.tree else []
@@ -2201,11 +2304,24 @@ def _fewer_tests(ctx, state: dict, issue: Path, issue_text: str, g):
     whole = _still_pass(_with_old(ctx, state, g.tree, head, set(setup)), cmd) if setup else 0
     if not whole and len(setup) > MAX_PUT_BACK:
         return red(f": more than {MAX_PUT_BACK} files that are no source code changed, too many to check one at a time")
-    for n in [whole] if whole else (_still_pass(_with_old(ctx, state, g.tree, head, {p}), cmd) for p in setup):   # together they do not start, or no test passes: each alone
+    # Source files that start the tests are checked apart: put back with the others, a product file among them could make old tests fail and so cover what is hidden.
+    trees = (head, g.tree)
+    paths = {os.fsdecode(e.path) for tree in trees for e in gitops.tree_entries(ws, tree) if e.mode != treecheck.DIR}
+    changed = {c.path for c in back}
+    starts = _started_by(ws, trees, paths, cmd) | {p for p in changed if p.endswith("/__init__.py") and _TEST_DIRS & set(p.split("/")[:-1])}
+    more = sorted(changed & starts - set(setup))
+    if len(more) > MAX_PUT_BACK:
+        return red(f": more than {MAX_PUT_BACK} files that start the tests changed, too many to check one at a time")
+    groups = [[p] for p in more] + ([both] if more and len(both := sorted({*setup, *more})) > 1 else [])   # (a test can be hidden twice)
+    alone = [] if whole else [[p] for p in setup]   # together they do not start, or no test passes: each alone
+    for put in ([setup] if whole else []) + alone + groups:
+        n = whole if put is setup else _still_pass(_with_old(ctx, state, g.tree, head, set(put)), cmd)
+        if n is None and put in groups:
+            continue
         if n is None:
             return red(unread)
         if n > g.count:
-            return red(": with the test configuration as it was more tests run and pass: do not hide them (" + ", ".join(safefs.text(p)[:100] for p in setup[:MAX_KEPT_SHOWN]) + ")")
+            return red(": with the test configuration as it was more tests run and pass: do not hide them (" + ", ".join(safefs.text(p)[:100] for p in put[:MAX_KEPT_SHOWN]) + ")")
     for f in files if len(files) > 1 else []:
         if (n := _still_pass(_with_old(ctx, state, g.tree, head, {f}), cmd)) is None:
             return red(unread)

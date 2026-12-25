@@ -161,7 +161,7 @@ def shadow(ctx, state: dict, node: str, nxt: str) -> dict | None:
     """What a gate in `shadow` mode would have done on the edge node -> nxt: `{"gate", "would_pause", "reasons"}`, or None
     when no gate there is in shadow. A shadow gate is judged as the strictest useful form of its gate: `pause_if_partial` for
     `before_ship`, `pause` for the others. Like `evaluate` it reads and changes nothing, and its reasons are the same ones
-    (ids and counts); the caller only records the answer. It never pauses and never raises."""
+    (ids, counts, titles and quotes of the idea); the caller only records the answer. It never pauses and never raises."""
     for name, g in GATES.items():
         if g["edge"] != (node, nxt) or mode(ctx.cfg, state, name) != "shadow":
             continue

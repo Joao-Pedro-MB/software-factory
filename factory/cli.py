@@ -29,6 +29,7 @@ from . import llm
 from . import escalation, revise, services, tickets
 from . import models as modelnames
 from .llm import ISOLATION_FLAGS, claude_runner
+from .sessionrecords import assumed_note
 from .nodes import (ESCALATION_NODES, JUDGES, MAX_ESCALATION_STEPS, GateRefused, build_graph, limit_probe, cli_version, cli_version_change, commit_operator_edit, fenced, kept_base, line,
                     release_age_days, release_env_of, require_unchanged, run_stack, slugify, tools_problem)
 
@@ -1231,7 +1232,7 @@ def print_status(state: dict, ws: Path) -> None:
     print(f"\n{state['slug']}: {shipped if node == END else where}")
     print(f"  workspace: {ws}")
     cap = state.get("budget_usd")   # the run's own recorded cap (a `--budget` raise included); absent in a state from before it was recorded
-    print(f"  cost:      ${state.get('cost_usd', 0.0):.2f}" + (f" of ${cap:.2f}" if isinstance(cap, (int, float)) and not isinstance(cap, bool) and cap > 0 else ""))
+    print(f"  cost:      ${state.get('cost_usd', 0.0):.2f}" + (f" of ${cap:.2f}" if isinstance(cap, (int, float)) and not isinstance(cap, bool) and cap > 0 else "") + assumed_note(state))
     for text in [] if rec and rec["gate"] == "after_plan_review" else change.changes_lines(state):   # a change run: what its PRD says it alters (the pause lists them itself)
         print(f"  alters:    {line(text)}")
     if node != END:
@@ -1326,9 +1327,17 @@ def main(argv: list[str] | None = None) -> int:
             signal.signal(sig, handler)
 
 
+BEGIN = """first time here:
+  bin/factory init --stack python      write config.local.toml (also: go, kotlin)
+  bin/factory stacks install python    install that language's checking tools
+  bin/factory doctor                   check this machine, and say what to do next
+Step by step: docs/getting-started.md. `new`, `change`, `solve`, `watch`, `resume` and `bench run` start real sessions and spend money."""
+
+
 def build_parser() -> argparse.ArgumentParser:
     """The command line's parser, built apart from running it so that a test can check the commands and flags a document names."""
-    ap = argparse.ArgumentParser(prog="factory", description="Local LLM software factory")
+    ap = argparse.ArgumentParser(prog="factory", description="Builds and changes software unattended: coding-agent sessions write, the factory tests, reviews and commits.",
+                                 epilog=BEGIN, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", action="version", version=f"factory {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
     n = sub.add_parser("new", help="build a new idea")
@@ -1487,9 +1496,9 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--rerun-changed", action="store_true", help="re-run specs whose file contents changed since last run")
     w.add_argument("--profile", default=None, help="config profile to load")
     w.add_argument("--budget", type=float, default=None, help="the budget of each spec that names none, in place of the configuration's")
-    doc = sub.add_parser("doctor", help="verify AFK readiness (sandbox, harnesses, credentials, stacks, skills)")
+    doc = sub.add_parser("doctor", help="check that this machine is ready, and say what to do next")
     doc.add_argument("--profile", default=None, help="config profile to check")
-    ini = sub.add_parser("init", help="generate a starter config.local.toml for AFK runs")
+    ini = sub.add_parser("init", help="write a starter config.local.toml, the settings of this machine")
     ini.add_argument("--preset", choices=doctor.PRESETS, default="claude", help="which models and CLIs to set up (default: claude, the only one tried with real models)")
     ini.add_argument("--stack", choices=("python", "go", "kotlin"), default="python", help="primary language stack")
     ini.add_argument("--harness", choices=tuple(harnesses.HARNESSES), default=None, help="override implementer harness")
@@ -1502,7 +1511,7 @@ def build_parser() -> argparse.ArgumentParser:
     sk_show = sksub.add_parser("show", help="print a skill's resolved path and body")
     sk_show.add_argument("name", help="skill name")
     sksub.add_parser("check", help="validate [skills] configuration")
-    slv = sub.add_parser("solve", help="end-to-end AFK ticket-to-PR solver for any local git repository")
+    slv = sub.add_parser("solve", help="turn a GitHub or GitLab issue into a branch, and with --open-pr a draft pull request")
     slv.add_argument("path", nargs="?", default=".", help="path to the target git repository (default: .)")
     slv.add_argument("--issue", default="", help="GitHub issue number (#123) or full issue URL")
     slv.add_argument("--request", default="", help="feature/bug description or @path/to/spec.md")
@@ -1524,6 +1533,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _main(argv: list[str] | None = None) -> int:
+    if not (sys.argv[1:] if argv is None else argv):
+        build_parser().print_help()
+        return 0
     a = build_parser().parse_args(argv)
 
     if a.cmd == "bench" and a.bench_cmd == "report":
@@ -1670,7 +1682,8 @@ def _main(argv: list[str] | None = None) -> int:
         text = doctor.generate_local_config(preset=a.preset, stack=a.stack, harness=a.harness, skills_dir=a.skills_dir)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         safefs.atomic_write(out_path, text)
-        print(f"wrote {out_path} (preset={a.preset}, stack={a.stack}); run `bin/factory doctor` to verify")
+        print(f"wrote {out_path} (preset={a.preset}, stack={a.stack})\n"
+              f"Next: `bin/factory stacks install {a.stack}`, then `bin/factory doctor`")
         return 0
 
     if a.cmd == "skills":

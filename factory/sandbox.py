@@ -688,6 +688,18 @@ def env(policy: Policy, base: dict[str, str], *, keep: tuple[str, ...] = ()) -> 
     return out
 
 
+HELP_PAGE = "docs/getting-started.md, \"The sandbox does not start\""
+
+
+def _bwrap_help(problem: str) -> str:
+    """`problem`, with what to do about it when it is one a first run meets."""
+    if "nknown option" in problem:
+        return f"{problem} (this bubblewrap is too old: 0.11 or later is needed; {HELP_PAGE})"
+    if "uid map" in problem or "namespace" in problem.lower():
+        return f"{problem} (this system does not let bubblewrap make user namespaces; {HELP_PAGE})"
+    return problem
+
+
 def available() -> str | None:
     """None when bwrap works here (including tmp-overlay) and a process can get a private session keyring,
     otherwise why not."""
@@ -702,12 +714,12 @@ def available() -> str | None:
                                 "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try", "--overlay-src", src, "--tmp-overlay", dst, "true"],
                                capture_output=True, text=True, timeout=20, preexec_fn=pre)
     except FileNotFoundError:
-        return "bwrap not found on PATH"
+        return f"bwrap not found on PATH: install bubblewrap 0.11 or later ({HELP_PAGE})"
     except subprocess.TimeoutExpired:
         return "bwrap timed out"
     except subprocess.SubprocessError:
         return "a private session keyring cannot be created here (keyctl is not permitted)"
-    return None if r.returncode == 0 else (r.stderr.strip()[-300:] or f"bwrap exited {r.returncode}")
+    return None if r.returncode == 0 else _bwrap_help(r.stderr.strip()[-300:] or f"bwrap exited {r.returncode}")
 
 
 def _paths(raw: object, key: str) -> list[Path]:

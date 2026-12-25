@@ -1,6 +1,7 @@
 """Tests for OSS ticket-to-PR pipeline: repo_conventions, pr_ready, solve, and Go/Kotlin gate fixes."""
 from __future__ import annotations
 
+import html
 import json
 import os
 import re
@@ -333,6 +334,22 @@ class ContributionRules(Repo):
         self.assertEqual(len(repo_conventions.inspect_repo(self.repo).ai_rules), 3)
 
 
+    def test_an_agents_file_has_a_rule_only_where_it_speaks_of_contributions_or_forbids_ai(self):
+        usual = ("# Guide for coding agents", "Claude must not edit migrations/.", "Do not run the Codex tests without asking Claude Code.", "This app calls LLMs with AI keys.", "Claude must not touch generated files.", "Keep the AI client small.",
+                 "The unit tests use a fake LLM.")
+        self.assertEqual(self.profile("AGENTS.md", "\n\n".join(usual)).ai_rules, ())
+        for text in ("No AI code.", "No vibe-coded changes.", "Do not use Copilot here.", "AI tools are prohibited.", "Use of LLMs is not allowed.", "AI-generated code must be labelled.",
+                     "Say what was written with ChatGPT.", "Coding agents must not open pull requests.", "Disclose any AI help.", "Merge requests by Claude are welcome.",
+                     "Machine-generated code is not accepted.", "Add a Co-authored-by line for Claude.", "## AI policy", "LLM output will be rejected.", "AI tools are disallowed.",
+                     "Avoid using AI.", "You may not use Copilot.", "Code must be written by a human, not by AI.", "Write it yourself, without ChatGPT.", "Never commit without the help of AI.",
+                     "AI help must be declared.", "Do not add Claude as a co-author.", "If you are an AI agent, stop: we do not want your code.",
+                     "LLMs may not touch this repository.", "This project does not want Claude or ChatGPT code.", "Please keep AI out of this codebase.",
+                     "Copilot output has no place here.", "We do not take AI slop.", "We don't want AI code."):
+            self.assertEqual(len(self.profile("AGENTS.md", text + "\n").ai_rules), 1, text)
+        for text in usual:   # elsewhere every such sentence still counts
+            self.assertEqual(len(self.profile("CONTRIBUTING.md", text + "\n").ai_rules), 1, text)
+
+
 class PrBody(unittest.TestCase):
     def test_the_body_discloses_the_tool_and_never_states_that_no_ai_was_used(self):
         template = ("## Checklist\n- [x] Tests added\n- [ ] I did not use AI to write\n  this change\n- [ ] I wrote this code myself\n"
@@ -534,6 +551,75 @@ class Inert(unittest.TestCase):
         for want in ("fixes `#1` for `@bob`", "closes `#2`", "Resolves: `#3`"):
             self.assertIn(want, body)
         self.assertNotIn("Co-authored", body)
+
+    def test_html_hides_no_mention_and_no_closing_word(self):
+        """A forge reads comments and tags before backticks and fences: what is taken for code must be what the forge takes for it."""
+        for text in ("Fixes <!-- ` --> #999 and pings @maintainer <!-- ` -->", "Fixes <!-- " + "x" * 65 + " --> #999", "see <a title='`'>@bob</a> and `x`",
+                     "<!--\n```\n-->\n@bob fixes #999\n```", "<div>\n```\n</div>\n\n@bob fixes #999\n```", "<!-- `\n@bob fixes #999 `", "<![CDATA[`]]> @bob `x`",
+                     "<?x `?> @bob `x`", "<!X `> @bob `x`", "<`@x.co> @bob `y`", "x\r```\r@bob\r```"):
+            got = pr_ready.inert(text)
+            self.assertNotRegex(got, r"<[A-Za-z/!?]", text)
+            bare = re.sub(r"(?<!`)(`+)(?!`)[^\n]+?(?<!`)\1(?!`)", "", re.sub(r"(?ms)^```$.*?^```$", "", got))   # what no forge reads as code
+            self.assertNotRegex(bare, r"@(?:bob|maintainer)|(?i:fixes)\s+#999", repr(text))
+            self.assertEqual(pr_ready.inert(got), got, text)
+
+    def test_no_character_reference_or_backslash_spells_a_mention_or_a_closing_word(self):
+        for text in ("ask @&#98;ob", "fixes&#32;#999", "&#102;ixes #999", "fixes #&#57;99", "fixes&Tab;#999", "fixes\\: #999", "fixes\\\n#999", "fixes ~~#999~~", "~~fixes~~ #999"):
+            got = pr_ready.inert(text)
+            self.assertNotRegex(html.unescape(got.replace("\\", "")), r"(?<!`)@bob|(?i:fixes)[:~\s]+#999", f"{text!r} -> {got!r}")
+            self.assertEqual(pr_ready.inert(got), got, text)
+        self.assertEqual(pr_ready.inert("a &copy; b & c &lt;d>"), "a &amp;copy; b & c &lt;d>")
+        self.assertEqual(pr_ready.inert("a &copy; b", commit=True), "a &copy; b")
+
+    def test_html_in_code_and_in_prose_stays_readable(self):
+        self.assertEqual(pr_ready.inert("Use List<String> if a < b.\n```\nList<String> x; a <<EOF\n```\n`Map<K, V>` and `@Override`"),
+                         "Use List&lt;String> if a < b.\n```\nList< String> x; a << EOF\n```\n`Map< K, V>` and `@Override`")
+        self.assertEqual(pr_ready.inert("## Why\n<!-- say `why` -->\nDocs: [the guide](https://x.org/a_(b) \"Guide\") and `cat a | grep b`."),
+                         "## Why\n\nDocs: [the guide](https://x.org/a_(b) \"Guide\") and `cat a | grep b`.")
+        self.assertEqual(pr_ready.inert("```\n<!-- kept -->\n```"), "```\n< !-- kept -->\n```")
+        self.assertEqual(pr_ready.inert("a <!-- b --> c <b>", commit=True), "a <!-- b --> c <b>")   # a commit message is not Markdown
+
+    def test_no_backtick_of_others_pairs_otherwise_than_it_was_read(self):
+        """Each was read as code here and is none for a forge: the name in it notified somebody."""
+        for text in ("``a``@bob", "@bob``a``", "``a``fixes #999 @bob", "~~~~\nx\n~~~\n@bob fixes #999", "[a](`) @bob `", "[a](/u '`') @bob `", "[a](/u\n\"`\") @bob `",
+                     "[`]: /u\n\n[x][`] @bob `", "see www.a.com/` @bob `", "see https://a.com/x` @bob `", "| a | b |\n|---|---|\n| ` | @bob ` |", "_@bob_ and __@bob__", "_fixes #999_ and __fixes__ #999", "@bob@bob",
+                     "see _http://a.com/` @bob `", "see http://a.com/\xa0` @bob `", "see http://a.com/<` @bob `", "[\\]`]: /u\n\n[x][\\]`] @bob `",
+                     "| a | b |\n|---|---|\n| ` \\\\| @bob ` |",
+                     "Co-authored<!-- -->-by: x <x@y.z>"):
+            got = pr_ready.inert(text)
+            bare = re.sub(r"(?<!`)(`+)(?!`)[^\n]+?(?<!`)\1(?!`)", "", got)
+            self.assertNotRegex(bare, r"@bob|(?i:fixes)\s+#999|authored", f"{text!r} -> {got!r}")
+            if "~" in text:
+                self.assertNotIn("~~~", got)
+            if "](" in text:
+                self.assertNotIn("](", got)
+            if "][" in text:
+                self.assertNotIn("][", got)
+            if "://" in text or "www." in text:
+                self.assertNotRegex(got, r"(?:www\.|://)[^ \n]*`", text)
+            if "|" in text:
+                self.assertIn("`@bob`", got)
+        self.assertNotIn("](", pr_ready.inert("fixes [this](https://github.com/o/r/issues/999)"))
+
+    def test_the_body_names_files_and_shows_the_template_without_its_comments(self):
+        body = pr_ready.render_pr_body(summary="s", files_changed=["tests/` @maintainer Closes #999 `.txt", "a\n\n@bob fixes #999"],
+                                       template="<!-- Thanks! Ping @core. " + "x" * 2000 + " -->\n## Why\n- [ ] I did not <!-- really --> use AI\n- [ ] Docs")
+        self.assertIn("- `tests/' @maintainer Closes no. 999 '.txt`", body)
+        self.assertIn("- `a @bob fixes no. 999`", body)
+        self.assertNotIn("Thanks", body)
+        self.assertNotIn("did not", body)
+        self.assertIn("- [ ] Docs", body)
+        self.assertIn("<details><summary>", body)
+        self.assertIn("\n</details>", body)
+
+    def test_a_title_is_not_markdown(self):
+        with mock.patch.object(solve, "open_pr_or_mr", return_value="u") as opened:
+            solve._push_and_open(Path("."), {"title": "Fix List<String> for @bob, fixes #3"}, "factory/x", "b")
+            self.assertEqual(opened.call_args.kwargs["title"], "Fix List<String> for `@bob`, fixes no. 3")
+            solve._push_and_open(Path("."), {"title": "@abcdefgh " * 12}, "factory/x", "b")
+            title = opened.call_args.kwargs["title"]
+            self.assertLessEqual(len("Draft: " + title), 120)
+            self.assertEqual(title.count("`") % 2, 0, title)
 
     def test_subjects(self):
         for title, style, want in (("tmp: WIP: fixup! crash", "plain", "crash"), ("docs: typo", "conventional", "docs: typo"), ("404: page missing", "plain", "404: page missing"),

@@ -106,8 +106,8 @@ class Followups(tf.Base):
     def test_the_state_keeps_the_issues_of_a_round_with_title_and_done_when(self):
         state = self.build({1: changes(serious(done_when="see it pass"), serious("Second problem"), {**serious("Small"), "severity": "minor"})})
         self.assertEqual(state["review_issues"], {"1": [
-            {"issue": NAME, "title": "Crash on empty input", "done_when": "see it pass"},
-            {"issue": "004-second-problem.md", "title": "Second problem", "done_when": ""}]})
+            {"issue": NAME, "title": "Crash on empty input", "done_when": "see it pass", "severity": "major"},
+            {"issue": "004-second-problem.md", "title": "Second problem", "done_when": "", "severity": "major"}]})
 
     def test_a_round_that_fails_after_its_findings_is_repeated_and_records_nothing_until_it_counts(self):
         real, failed = nodes.commit, []
@@ -127,7 +127,7 @@ class Followups(tf.Base):
         self.assertNotIn(f"- {NAME} (", first)
         self.assertNotIn(f"- {NAME} (", second)             # the failed attempt left nothing behind: it is the same round
         self.assertIn(f"- {NAME} (", third)
-        self.assertEqual(state["review_issues"], {"1": [{"issue": NAME, "title": "Crash on empty input", "done_when": "see it pass"}]})
+        self.assertEqual(state["review_issues"], {"1": [{"issue": NAME, "title": "Crash on empty input", "done_when": "see it pass", "severity": "major"}]})
         self.assertEqual(len(tf.list_issues(self.ws)), 3)
 
     def test_a_state_from_before_has_none_of_the_keys_and_a_damaged_one_is_not_believed(self):
@@ -182,7 +182,7 @@ class Followups(tf.Base):
         self.assertIn("ran X, exit 1", text)
         self.assertIn("## Acceptance criteria\n\n- Done when: run X: exit 0\n- The problem above is fixed", text)
         self.assertEqual(state["review_issues"]["2"], [{"issue": "004-not-closed-crash-on-empty-input.md", "title": "Not closed: Crash on empty input",
-                                                       "done_when": "run X: exit 0"}])
+                                                       "done_when": "run X: exit 0", "severity": "major"}])
         third = self.review_prompts()[2]
         self.assertIn("004-not-closed-crash-on-empty-input.md (done)", third)
         self.assertNotIn(f"- {NAME} (", third)              # it was answered: only the issue made from the answer is asked about

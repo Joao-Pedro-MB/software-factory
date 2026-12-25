@@ -8,7 +8,8 @@ A spec is a new project unless its first lines say otherwise:
     ---
     The total is wrong when a cart has two coupons...
 
-The other keys are `base`, `test_cmd`, `red_baseline`, `issue` (an issue of the project, read with `gh` or `glab`), `stack` (new) and `budget`.
+The other keys are `base`, `test_cmd`, `red_baseline`, `issue` (an issue of the project, read with `gh` or `glab`), `ai_rules_read` (true: the project's
+rules about AI-written contributions were read, so `--open-pr` may open its pull request), `stack` (new) and `budget`.
 
 What this module promises whoever is away: a spec is judged once and its outcome and reason are kept (`.watch-state.json`); a run that a crash or a reboot
 cut off is taken up where it was, not started again; a fault of the machine (a login, the sandbox, a service, a configuration that is refused) is nobody's
@@ -33,8 +34,8 @@ SPEC_SUFFIXES = (".md", ".markdown", ".txt")
 STATE_FILE = ".watch-state.json"
 LOCK_FILE = ".watch.lock"
 KINDS = ("new", "feature", "bug")
-KEYS = ("kind", "repo", "base", "test_cmd", "red_baseline", "issue", "stack", "budget")
-CHANGE_KEYS = ("repo", "base", "test_cmd", "red_baseline", "issue")   # they say nothing of a new project
+KEYS = ("kind", "repo", "base", "test_cmd", "red_baseline", "issue", "ai_rules_read", "stack", "budget")
+CHANGE_KEYS = ("repo", "base", "test_cmd", "red_baseline", "issue", "ai_rules_read")   # they say nothing of a new project
 OK, PARTIAL, FAILURE, PAUSED, MACHINE, BLOCKED, RUNNING = "ok", "partial", "failed", "paused", "machine", "blocked", "running"
 MAX_ATTEMPTS = 3          # runs of a failed spec under `--retry-failed`, the first included
 MAX_FAULTS = 5            # faults of the machine on one spec, each with another spec that ran since the one before, before it is set aside (`blocked`); also the times the queue may be killed while one spec runs
@@ -56,6 +57,7 @@ class Outcome:
     final: bool = False
     told: bool = False
     done: bool = False        # the change itself is finished: only its pull request is missing, which says nothing of the next spec
+    ai_rules_unread: bool = False   # refused only for its pull request: a queue without `--open-pr` runs it
 
 
 @dataclass(frozen=True)
@@ -96,6 +98,7 @@ class Spec:
     stack: str | None = None
     budget: float | None = None
     queue: str = ""           # the directory the spec was read from
+    ai_rules_read: bool = False
 
 
 def _sha(raw: bytes) -> str:
@@ -174,11 +177,14 @@ def read_spec(path: Path, default_repo: str = "") -> Spec:
             budget = 0.0
         if not 0 < budget < float("inf"):
             raise SpecError(f"budget {keys['budget']!r} is not a positive number of dollars")
-    red = keys.get("red_baseline", "").lower()
-    if red not in ("", "true", "false", "yes", "no"):
-        raise SpecError(f"red_baseline {red!r} is not true or false")
-    return Spec(path.name, body.strip(), _sha(raw), kind, "kind" in keys, repo, keys.get("base") or None, keys.get("test_cmd") or None, red in ("true", "yes"),
-                keys.get("issue", ""), keys.get("stack") or None, budget, str(path.parent))
+    said = {}
+    for key in ("red_baseline", "ai_rules_read"):
+        value = keys.get(key, "").lower()
+        if value not in ("", "true", "false", "yes", "no"):
+            raise SpecError(f"{key} {value!r} is not true or false")
+        said[key] = value in ("true", "yes")
+    return Spec(path.name, body.strip(), _sha(raw), kind, "kind" in keys, repo, keys.get("base") or None, keys.get("test_cmd") or None, said["red_baseline"],
+                keys.get("issue", ""), keys.get("stack") or None, budget, str(path.parent), said["ai_rules_read"])
 
 
 def _clone_mark(spec: Spec, slug: str) -> Path:
@@ -258,6 +264,9 @@ class Runner:
                     ws, state = self.begin(spec, slug, ws, cfg)
                 except change.NotCloned as e:
                     return Outcome(MACHINE, str(e), slug)
+                except solve.AiRulesUnread as e:   # said in the queue's own words: `watch` has no `--ai-rules-read`
+                    return Outcome(FAILURE, f"this project has rules about AI-written contributions ({e.files}): read them, then put `ai_rules_read: true` in the spec's "
+                                   "`---` block, or run the queue without --open-pr; nothing was spent", slug, final=True, ai_rules_unread=True)
                 except (change.Refused, ValueError) as e:   # what was asked cannot be done, whenever it is asked
                     return Outcome(FAILURE, str(e), slug, final=True)
                 except (RuntimeError, OSError, solve.subprocess.TimeoutExpired) as e:   # the forge, the remote, the sandbox's configuration
@@ -293,7 +302,7 @@ class Runner:
         try:
             got = solve.prepare(cfg, Path(spec.repo), request=spec.text, issue_ref=spec.issue, slug=slug, profile_name=self.profile, budget=self._cap(spec, cfg),
                                 test_cmd=spec.test_cmd, base_branch=spec.base, red_baseline=spec.red_baseline, open_pr=self.open_pr,
-                                bug=spec.kind == "bug" if spec.explicit else None)
+                                ai_rules_read=spec.ai_rules_read, bug=spec.kind == "bug" if spec.explicit else None)
             got["state"]["watch"] = mark
             run_dir = sandbox.run_dir(cfg, got["ws"].resolve())   # now, not at the first checkpoint: what is refused or killed before that must find its own clone again
             run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -374,8 +383,10 @@ def pending_specs(
     rerun_changed: bool = False,
     max_attempts: int = MAX_ATTEMPTS,
     settled_before: float | None = None,
+    open_pr: bool = True,
 ) -> list[Path]:
-    """Sorted list of spec files in `queue_dir` eligible to run. `settled_before`: a file changed after this time (epoch seconds) may still be being written."""
+    """Sorted list of spec files in `queue_dir` eligible to run. `settled_before`: a file changed after this time (epoch seconds) may still be being written.
+    `open_pr`: whether pull requests are wanted; without them, what was held for a project's rules about AI is run."""
     if not queue_dir.is_dir():
         return []
     out: list[Path] = []
@@ -390,7 +401,7 @@ def pending_specs(
         rec = done.get(p.name)
         if rec is None or rec.get("status") in (MACHINE, RUNNING):
             out.append(p)
-        elif _written_again(rec, p):
+        elif _written_again(rec, p) or (rec.get("ai_rules_unread") and rec.get("status") == FAILURE and not open_pr):   # not once set aside
             out.append(p)
         elif rerun_changed and rec.get("sha") and rec.get("sha") != _spec_sha(p):
             out.append(p)
@@ -428,7 +439,8 @@ def _record(prev: dict, sha: str, out: Outcome) -> dict:
     same = prev.get("sha") == sha
     return {"status": out.status, "sha": sha, "attempts": (int(prev.get("attempts") or 0) if same or not prev.get("sha") else 0) + (0 if fault else 1),
             "faults": int(prev.get("faults") or 0) + 1 if fault and same else int(fault), "reason": safefs.text(out.reason)[:1000], "slug": out.slug,
-            "result": out.result, "cost_usd": out.cost_usd, "earlier_usd": round(earlier, 4), "final": out.final}
+            "result": out.result, "cost_usd": out.cost_usd, "earlier_usd": round(earlier, 4), "final": out.final,
+            **({"ai_rules_unread": True} if out.ai_rules_unread else {})}
 
 
 def watch_queue(
@@ -446,11 +458,14 @@ def watch_queue(
     webhook_url: str = "",
     sleep_fn: Callable[[float], None] = time.sleep,
     log: Callable[[str], None] = lambda text: None,
+    open_pr: bool | None = None,
 ) -> WatchSummary:
     """Supervise `queue_dir` under an exclusive `flock`. `process_one(path)` runs one spec and says how it ended (`Outcome`, or a bool); an exception of its own fails that
     spec and never the queue. `gc_fn` runs at the start and after a failure. After a fault of the machine the other specs are not tried on the same broken machine: the queue
     waits (`BACKOFF_S`, doubled each time) and goes on with the next one; with `once` it tries each spec at most once and ends after such a fault on two specs in a row. `max_spend` is a ceiling on everything the queue's record says was
-    spent, and `need(path)` the most a spec can still cost."""
+    spent, and `need(path)` the most a spec can still cost. `open_pr`: whether pull requests are wanted; left out, `process_one` says it (`Runner`)."""
+    if open_pr is None:
+        open_pr = bool(getattr(process_one, "open_pr", True))
     say = log
     log = lambda text: say(safefs.text(text))   # a file name need not be text
     queue_dir = Path(queue_dir)
@@ -481,7 +496,7 @@ def watch_queue(
         last = ""
         while not stopped:
             specs = pending_specs(queue_dir, done, retry_failed=retry_failed, rerun_changed=rerun_changed, max_attempts=max_attempts,
-                                  settled_before=None if once else time.time() - SETTLE_S)
+                                  settled_before=None if once else time.time() - SETTLE_S, open_pr=open_pr)
             if once:   # each at most once in a pass, and it ends after two faults in a row: the specs that had one come last, so that they never keep the others from running
                 specs = [p for p in specs if p.name not in ended]
                 specs.sort(key=lambda p: int((done.get(p.name) or {}).get("faults") or 0) if (done.get(p.name) or {}).get("status") == MACHINE else 0)

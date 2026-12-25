@@ -28,6 +28,14 @@ _GITLAB_ISSUE_URL_RE = re.compile(r"^https://([^/]+)/(.+?)/-/issues/(\d+)(?:[/?#
 _REMOTE_RE = re.compile(r"(?:(?:https?|ssh|git)://(?:[^/@]*@)?([^/:]+)(?::\d+)?/|[\w.-]+@([\w.-]+):)(.+?)(?:\.git)?/*$")   # (host, host, path) of a remote's URL
 
 
+class AiRulesUnread(change.Refused):
+    """A pull request is held back for the project's rules about AI, and nothing else is wrong. `files`: the files that say them."""
+
+    def __init__(self, message: str, files: str):
+        super().__init__(message)
+        self.files = files
+
+
 @dataclass(frozen=True)
 class IssueData:
     ref: str
@@ -382,15 +390,15 @@ def prepare(
     or that failed and was resumed, still ends in its pull request. `bug`: None lets the issue's labels say (`is_bug`)."""
     repo = Path(repo).expanduser().resolve()
     profile = repo_conventions.inspect_repo(repo)
-    held = ""   # why the project's rules about AI hold a pull request back
+    held, files = "", ""   # why the project's rules about AI hold a pull request back, and where they stand
     if profile.ai_rules:
         rules = "; ".join(f"{path}: \"{sentence}\"" for path, sentence in profile.ai_rules)
         print(f"solve: this project has rules about AI-written contributions: {rules} -- read them before you publish", flush=True)
         if not ai_rules_read:
-            held = (f"this project has rules about AI-written contributions ({', '.join(dict.fromkeys(p for p, _ in profile.ai_rules))}): read them, "
-                    "then run again with --ai-rules-read, or without --open-pr; nothing was spent")
+            files = ", ".join(dict.fromkeys(p for p, _ in profile.ai_rules))
+            held = f"this project has rules about AI-written contributions ({files}): read them, then run again with --ai-rules-read, or without --open-pr; nothing was spent"
         if open_pr and held and not dry_run:
-            raise change.Refused(held)
+            raise AiRulesUnread(held, files)
     target, unclear = None, ""
     try:
         target = target_of(repo, issue_ref)
@@ -595,7 +603,9 @@ def _push_and_open(repo: Path, todo: dict, branch: str, body: str) -> str:
     target, base = todo.get("target") or None, todo.get("base")
     if base:
         base = base.removeprefix(f"{target['remote'] if target else 'origin'}/")
-    title = pr_ready.inert(_ticket(str(todo.get("title") or ""))[:100]) or branch
+    title = pr_ready.inert(_ticket(str(todo.get("title") or ""))[:100], commit=True) or branch   # not Markdown, and a squash makes a commit subject of it
+    if len(title) > 113:   # 120 with `Draft: `: cut between words, never inside a quoted name
+        title = title[:113].rsplit(" ", 1)[0]
     try:
         return open_pr_or_mr(repo, branch=branch, base=base, title=title, body=body, draft=bool(todo.get("draft", True)), target=target)
     except RuntimeError as e:

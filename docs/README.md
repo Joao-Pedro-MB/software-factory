@@ -1,6 +1,9 @@
 # Documentation map
 
-The front page is the [README](../README.md). The manual is split by topic into the files below.
+New here? Begin with [getting-started.md](getting-started.md): set-up, a first build, a first change to your own project, and what to do when something does not work. The front page is the
+[README](../README.md), and [example specs](../examples/specs/README.md) show what a good request looks like.
+
+The rest of the manual is split by topic into the files below. It is reference material: detailed, and written for looking things up.
 
 ## The manual
 
@@ -19,8 +22,7 @@ The front page is the [README](../README.md). The manual is split by topic into 
 
 ## What is left to do
 
-- [next-steps.md](next-steps.md): the open work in the order it should be taken: verification gaps, known weak
-  points, research not yet built, open decisions.
+- [next-steps.md](next-steps.md): what is not proven yet, the known weak points, and good places to help.
 
 ## Decisions
 

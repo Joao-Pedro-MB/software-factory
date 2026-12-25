@@ -154,7 +154,7 @@ $test_edits
    least 8 in 10 confident it is exploitable and can show the input and the
    path from it to the flaw. For every security finding except secrets, leave
    out denial of service, rate limiting, theoretical races, outdated
-   dependencies, and anything found only in tests or documentation.
+   dependencies, and anything found only in tests or documentation.$idea_check
 
 Severity: `blocker` = PRD not met or the app is broken; `major` = a real bug a
 user will hit; `minor` = everything else. Each finding must be concrete so it

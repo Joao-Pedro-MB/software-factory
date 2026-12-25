@@ -15,6 +15,8 @@ class RunState(TypedDict, total=False):
     steps: int
     cost_usd: float
     cost_by_node: dict[str, float]
+    cost_assumed_usd: float
+    cost_assumed_sessions: int
     retries: dict[str, int]
     infra_retries: dict[str, int]
     infra_waited_s: dict[str, float]
@@ -28,6 +30,9 @@ class RunState(TypedDict, total=False):
     implement_runs: int
     review_rounds: int
     review_extra_rounds: int
+    unfixed_findings: list[dict[str, str]]
+    claim_issues: dict[str, bool]
+    unfixed_total: int
     issue_attempts: dict[str, int]
     gate_failure: dict[str, str]
     gate_failure_kind: dict[str, str]

@@ -19,9 +19,7 @@ base classes included) run first, one after another and alone, then the rest ove
 the last line gives totals and time; the exit status is non-zero for a failure, an error, an unexpected success, a worker that
 died or hung (`--timeout`, 1800 s a class) or a count of tests that differs from what discovery listed. Ctrl-C kills the workers.
 
-Measured on 17 December 2026, 16 cores and 14 GB, on a machine other work was using at the same time: 2892 tests in 388 classes,
-all passing (4 skipped), in 550 s with 3 workers, and 492 s with 4 (a run with one failing test); the serial command takes about
-22 minutes. A worker needed under 600 MB beside its test processes, so the default is 4 workers, fewer when the free memory
+Measured on 24 December 2026 on a laptop with 16 cores and 14 GB: 5,570 tests, none failing (5 skipped), in 1,115 s with 8 workers. A worker needed under 600 MB beside its test processes, so the default is 4 workers, fewer when the free memory
 less 2 GB would not give each 700 MB. The classes that use the real Docker daemon take about two minutes together (the pinned
 Postgres image must be on the machine, else they skip).
 
@@ -56,3 +54,19 @@ every moved name, so `nodes.<name>` still works for every caller and a test may 
 | `refiles.py` | refiled issues and stragglers |
 | `amendment.py` | the PRD amendment's rules |
 | `report.py` | the lines of the ship write-up |
+
+## Repository layout
+
+| Directory | Holds |
+|---|---|
+| `factory/`, `bin/` | the orchestrator (standard-library Python only) and its entry point `bin/factory` |
+| `prompts/` | the prompt of each step, the rules every session reads, and blocks per language and service |
+| `stacks/` | the three languages: definition, guide, pinned files, a fixture project and seeded defects |
+| `services/` | the scripts the Postgres container runs; the other directories are not connected yet |
+| `skills/`, `plugin/`, `plugin-stack/`, `plugin-ops/`, `.claude-plugin/` | skills and Claude Code plugins: those that sessions load, and `plugin-ops`, with which you drive the factory from your own Claude Code |
+| `mcp/` | an example MCP configuration; none is enabled |
+| `examples/` | example specs for `factory new`, `change` and `watch` |
+| `bench/` | ideas with grading scenarios, variants, and reference programs that prove the scenarios |
+| `tests/` | the test suite |
+| `docs/`, `reports/`, `research_notes/` | the manual and design records, reports of real builds, and the notes behind the research |
+| `config.toml` | every setting, with comments; your own values go in `config.local.toml`, which git ignores |

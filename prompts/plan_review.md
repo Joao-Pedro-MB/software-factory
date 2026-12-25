@@ -19,7 +19,8 @@ miss the idea:
 Before you decide, work out every concrete example in the PRD yourself: take its input from the PRD's own fixtures, apply the PRD's own
 rules, and compare your result with the output the PRD states, step by step and without trusting the stated output. Check that two
 criteria never give opposite results for the same situation. An example that does not follow is a problem: name the criterion or example,
-the rule it breaks, and what the rule gives instead.
+the rule it breaks, and what the rule gives instead. Compare each cited example and criterion with `docs/IDEA.md` as well: the order of
+what it prints and the output it states must match what the brief says before you approve, even where the PRD agrees with itself.
 
 When a problem is a contradiction between two lines of `docs/PRD.md`, cite both as
 `docs/PRD.md:<line>`.

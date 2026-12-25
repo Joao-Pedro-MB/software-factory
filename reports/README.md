@@ -11,6 +11,7 @@ are dated and refer to a factory commit. They are records of what happened then,
 | `2026-12-05-builds-on-the-finished-gate.md` | The same three ideas rebuilt after the third hardening and the mutation check, with two review rounds: cost per node, mutation-check numbers, review findings |
 | `2026-12-06-builds-with-postgres.md` | One brief (`orders-pg`) built once per stack against the Postgres service: all three passed the owner's 18 scenarios and shipped `partial`; what the builds and the factory got wrong |
 | `2026-12-19-complete-builds.md` | Builds that ended `complete` with every owner scenario passing: Python, Go with Postgres, Kotlin, and a medium-size product on its second build; what closed the gap between the two medium builds, and what these builds do not show |
+| `2026-12-24-bugs-features-and-new-projects.md` | Fifteen runs with the cheapest models: three bug fixes, six features and six new projects, each judged by separate checks; what went wrong and what was changed because of it |
 
 ## Research reports
 

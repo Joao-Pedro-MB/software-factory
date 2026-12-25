@@ -1,8 +1,8 @@
 """What a model name in the configuration means. The `claude` CLI takes a family alias (`opus`, `sonnet`, `haiku`), a full id
 (`claude-sonnet-5-5`; the families are the keys of `LATEST`), a dated id (`claude-sonnet-5-5-20261001`), the old order (`claude-3-5-haiku-20241022`), a `-latest` id and a
 `[1m]` context suffix; the factory only compares and prices names, so every check and the budget guard go through `resolve` and
-`weight` and judge the model, not the spelling. Another provider's model is written `provider/model` (`deepseek/deepseek-chat`,
-`moonshot/kimi-k2`, `zhipu/glm-4.7`, `openrouter/deepseek/deepseek-chat`): the provider is always named, so a bare `deepseek-chat` is not a name the factory can
+`weight` and judge the model, not the spelling. Another provider's model is written `provider/model` (`deepseek/deepseek-flash`,
+`moonshot/kimi-k3.1-pro`, `zhipu/glm-4.7`, `openrouter/deepseek/deepseek-flash`): the provider is always named, so a bare `deepseek-flash` is not a name the factory can
 place. A name that is none of those forms is unknown: `resolve` says None.
 
 A model has a provider (who serves it: `provider`), a lineage (who trained it, which is what "a judge is not the model it judges" can mean across providers:
@@ -19,7 +19,7 @@ PRICE_UNIT_IN, PRICE_UNIT_OUT = 1.0, 5.0   # weight 1.0 stands for $1 per millio
 MAX_SPEC = 100   # characters of a `provider/model` spec
 MAX_WEIGHT, MAX_PRICE = 10_000, 100_000   # the largest weight and the largest price per million tokens a configuration may state
 MAX_TOKENS = 10 ** 15   # a count above this is not a count of tokens (`cost` keeps the sum finite)
-UNKNOWN_HELP = "a Claude alias (opus, sonnet, haiku) or an id such as claude-sonnet-5-5, with an optional date or [1m], or provider/model such as deepseek/deepseek-chat"
+UNKNOWN_HELP = "a Claude alias (opus, sonnet, haiku) or an id such as claude-sonnet-5-5, with an optional date or [1m], or provider/model such as deepseek/deepseek-flash"
 PRICE_KEYS = ("input", "output", "cache_read", "cache_write")
 _TIER = "|".join(LATEST)
 _NEW = re.compile(rf"claude-({_TIER})-(\d{{1,2}})(?:-(\d{{1,2}}))?(?:-(?:\d{{8}}|latest))?")

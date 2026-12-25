@@ -112,6 +112,29 @@ class SurefireTotals(unittest.TestCase):
         self.assertEqual(run("done 12\n" + self.total(9), test_count_regex=r"done (\d+)").count, 12)
 
 
+class Skips(unittest.TestCase):
+    def test_the_skips_a_runner_reports_are_read(self):
+        for label, out, skipped in (("unittest", "Ran 3 tests in 1s\n\nOK (skipped=1, expected failures=1)\n", 2),
+                                    ("a chain", "Ran 3 tests in 1s\n\nOK (skipped=1)\nRan 4 tests in 1s\n\nOK\nRan 2 tests in 1s\n\nOK (skipped=2)\n", 3),
+                                    ("pytest", "2 passed, 1 skipped, 1 xfailed, 1 warning in 0.01s\n", 2),
+                                    ("pytest with rules", "==== 2 passed, 1 skipped in 75.00s (0:01:15) ====\n", 1),
+                                    ("pytest with subtests", "2 passed, 2 skipped, 2 subtests passed in 0.00s\n", 2),
+                                    ("vitest", " Tests  5 passed | 2 skipped (7)\n", 2), ("jest", "Tests:       1 skipped, 6 passed, 7 total\n", 1),
+                                    ("node", "# pass 6\n# skipped 1\n# todo 1\n", 2), ("go", "--- SKIP: TestA (0.00s)\n--- PASS: TestB (0.00s)\n", 1),
+                                    ("a text of the tests", "Ran 3 tests in 1s\n\nOK\nnote: skipped=3\n", 0), ("none", "ok  pkg 0.1s\n", 0)):
+            with self.subTest(label):
+                self.assertEqual(gate.skips_of(out), skipped)
+
+    def test_a_class_skipped_as_a_whole_takes_no_passing_test_off(self):
+        self.assertEqual(gate.count_tests("Ran 1 test in 0s\n\nOK (skipped=5)\n", None), 1)
+
+    def test_a_long_output_of_blank_lines_is_read_at_once(self):
+        import time
+        start = time.monotonic()
+        gate.skips_of("\n" * 400_000 + " " * 100_000)
+        self.assertLess(time.monotonic() - start, 5)
+
+
 class SurveyPromptAndStop(tc.ChangeBase):
     def test_the_survey_prompt_names_mavens_total_line_without_q_and_without_a_regex(self):
         text = " ".join((Path(tc.__file__).resolve().parent.parent / "prompts" / "survey.md").read_text().split())

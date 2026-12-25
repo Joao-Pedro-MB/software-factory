@@ -1,0 +1,14 @@
+name: Question
+description: Something is unclear, or you are not sure how to do something
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: The [getting-started guide](https://github.com/Joao-Pedro-MB/software-factory/blob/main/docs/getting-started.md) answers the most common questions, and its last section the usual errors.
+  - type: textarea
+    id: question
+    attributes:
+      label: What would you like to know?
+      description: Say what you are trying to do. If a page confused you, name it, so that it can be put right.
+    validations:
+      required: true

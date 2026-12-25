@@ -15,6 +15,7 @@ import shlex
 from pathlib import Path
 
 from . import gitops, nodes
+from .sessionrecords import assumed_note
 
 
 def _change():
@@ -166,14 +167,14 @@ def review_rounds(state: dict, ws: Path, statuses: list[tuple[Path, str]]) -> li
         verdict = re.match(r"# Review round \d+: (\w+)", doc)
         found = re.findall(r"^## \[(blocker|major|minor)\] (.*)$", doc, re.M)
         out.append(f"- Round {n}: {verdict.group(1) if verdict else 'n/a'}, {_plural(len(found), 'finding')}")
-        out += [f"  - [{sev}] {nodes.one_line(title, 140)}" for sev, title in found[:MAX_FINDINGS]]
+        out += [f"  - [{sev}] {nodes.title_line(title, 140)}" for sev, title in found[:MAX_FINDINGS]]
         entries = made.get(str(n)) if isinstance(made.get(str(n)), list) else []
         for e in entries[:MAX_FINDINGS]:
             name = e.get("issue") if isinstance(e, dict) else None
             if isinstance(name, str) and nodes.ISSUE_NAME_RE.fullmatch(name):
                 gone = withdrawn.get(name)
                 end = "withdrawn by the review" if gone else ended.get(name, "no longer in the backlog")
-                out.append(f"  - filed as issues/{name} ({nodes.one_line(e.get('title'), 100)}): {end}")
+                out.append(f"  - filed as issues/{name} ({nodes.title_line(e.get('title'), 100)}): {end}")
     out.append("")
     return out
 
@@ -239,6 +240,9 @@ def build(ctx, state: dict, *, g, results: list[dict] | None, statuses: list[tup
     if partial:
         head += ["> **PARTIAL.** This change is not complete. Read what is not verified before you merge anything.", ""]
         head += [f"> - {nodes.one_line(r, 300)}" for r in reasons[:12]] + [""]
+        found, total = nodes.unfixed_at_ship(state, results, statuses)
+        if found:   # the reason is cut at 300 characters: each is listed here
+            head += ["> Serious findings left unfixed:", ">", *[f"> {line}" for line in nodes.unfixed_lines(found, total)], ""]
     d = ch.get("delivered")
     head += [f"**Outcome:** {state.get('outcome')}", "",
              f"**Request:** {nodes.one_line(state.get('idea'), 600)}", "",
@@ -247,6 +251,6 @@ def build(ctx, state: dict, *, g, results: list[dict] | None, statuses: list[tup
              *_revise().review_lines(state),
              "- Branch: " + (f"`{d['ref'][len('refs/heads/'):]}` (delivered, local)" if isinstance(d, dict) else
                               f"`{ref[len('refs/heads/'):]}` (NOT delivered)"),
-             f"- Cost: ${state.get('cost_usd', 0.0):.2f}", ""]
+             f"- Cost: ${state.get('cost_usd', 0.0):.2f}{assumed_note(state)}", ""]
     return "\n".join([*head, *what_changed(state, ws), *verified(ctx, state, g, results, test_cmd), *review_rounds(state, ws, statuses),
                       *not_verified(state, statuses, reasons), *how_to(state, ws, ref)]) + "\n"

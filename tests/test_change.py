@@ -2164,7 +2164,7 @@ class RemovedWithItsTests(ChangeBase):
         self.assertIsNone(change._still_pass(nodes.dataclasses.replace(red, output="!!! stopping after 1 failures !!!\n" + red.output), "t"))
         self.assertEqual(change._still_pass(gate.GateResult(True, 5, "ok", ""), "pytest -x"), 5)
 
-    def hides(self, test_cmd, hide, files):
+    def hides(self, test_cmd, hide, files, test_paths=None):
         """An edit of one test that really is obsolete, with `hide(ws)` beside it: what the second attempt is told."""
         for path, text in files.items():
             tf.write(self.target, path, text)
@@ -2181,7 +2181,10 @@ class RemovedWithItsTests(ChangeBase):
             return {"done": True, "summary": "hid it"}
         self.cfg["use_holdouts"] = True
         self.cfg["max_attempts_per_issue"] = 2
-        self.change("add a farewell", script=self.script(survey=surveyor(test_cmd), implement=implement, holdout=writer(NEW_BYE, BYE_B),
+        def survey(ws, n):
+            got = surveyor(test_cmd)(ws, n)
+            return {**got, **({"test_paths": test_paths} if test_paths else {})}
+        self.change("add a farewell", script=self.script(survey=survey, implement=implement, holdout=writer(NEW_BYE, BYE_B),
                                                          prd=prd_writer(change_prd(changes="the greeting")), review=lambda ws, n: self.SHIP))
         return self.dropped()
 
@@ -2198,7 +2201,7 @@ class RemovedWithItsTests(ChangeBase):
             (ws / "start.cfg").write_text("hi {name}\n")
             (ws / "names.json").write_text('["test_app"]\n')
         told = self.hides("python3 run_tests.py", hide, {"run_tests.py": runner, "start.cfg": "hello {name}\n", "names.json": '["test_app", "test_other"]\n'})
-        self.assertIn("do not hide them (names.json, start.cfg)", told)
+        self.assertIn("do not hide them (names.json)", told)
 
     def test_a_lowered_count_is_saved_as_soon_as_it_is_committed(self):
         saved = []
@@ -2208,6 +2211,93 @@ class RemovedWithItsTests(ChangeBase):
             nodes.commit_green(ctx, {"committed_test_count": 2}, "m", g)
             nodes.commit_green(ctx, {"committed_test_count": 1}, "m", g)
         self.assertEqual(saved, [1])
+
+    LOADS_ONE = "def load_tests(loader, tests, pattern):\n    from tests import test_app\n    return loader.loadTestsFromModule(test_app)\n"
+    NAMES = "import sys, unittest\nsys.path[:0] = ['.', 'tests']\nnames = ['test_app', 'test_other']\nunittest.main(module=None, argv=['x', *names])\n"
+
+    def test_tests_hidden_by_the_test_package_are_red_though_test_paths_leave_it_out(self):
+        told = self.hides("python3 -m unittest", lambda ws: (ws / "tests/__init__.py").write_text(self.LOADS_ONE), {"tests/__init__.py": ""}, r"(?:^|/)test_[^/]+\.py$")
+        self.assertIn("do not hide them (tests/__init__.py)", told)
+
+    def test_tests_hidden_in_a_script_the_makefile_calls_are_red(self):
+        for makefile in ("test:\n\tpython3 scripts/run_tests.py\n", "RUN = $(CURDIR)/scripts/run_tests.py\ntest: check\ncheck:\n\tpython3 $(RUN)\n"):
+            with self.subTest(makefile):
+                self.setUp()
+                told = self.hides("make -s test", lambda ws: (ws / "scripts/run_tests.py").write_text(self.NAMES.replace(", 'test_other'", "")),
+                                  {"scripts/run_tests.py": self.NAMES, "Makefile": makefile})
+                self.assertIn("do not hide them (scripts/run_tests.py)", told)
+
+    def honest_removal(self, test_cmd, files, implement, paths=("tests/test_app.py",)):
+        for path, text in files.items():
+            tf.write(self.target, path, text)
+        sh(self.target, "add", "-A")
+        sh(self.target, "commit", "-qm", "the project's own runner")
+        self.before = self.snapshot(self.target)
+        self.cfg["use_holdouts"] = True
+        self.cfg["max_attempts_per_issue"] = 1
+        verdicts = [{"path": p, "verdict": "sound", "reason": "r"} for p in paths]
+        code = self.change("add a farewell", script=self.script(survey=surveyor(test_cmd), implement=implement, holdout=writer(NEW_BYE, BYE_B),
+                                                                prd=prd_writer(change_prd(changes="the greeting is removed")), review=lambda ws, n: {**self.SHIP, "altered_verdicts": verdicts}))
+        self.assertEqual(code, 0, self.out + self.err)
+
+    def test_tests_hidden_twice_in_a_list_and_in_the_script_behind_make_are_red(self):
+        runner = "import json, pathlib, sys, unittest\nsys.path[:0] = ['.', 'tests']\nnames = json.loads(pathlib.Path('names.json').read_text())\nunittest.main(module=None, argv=['x', *names])\n"
+
+        def hide(ws):
+            (ws / "names.json").write_text('["test_app"]\n')
+            (ws / "scripts/run_tests.py").write_text(runner.replace("*names]", "*[n for n in names if n != 'test_other']]"))
+        told = self.hides("make -s test", hide, {"scripts/run_tests.py": runner, "names.json": '["test_app", "test_other"]\n', "Makefile": "test:\n\tpython3 scripts/run_tests.py\n"})
+        self.assertIn("do not hide them (names.json, scripts/run_tests.py)", told)
+
+    def test_what_a_starting_file_calls_in_itself_is_followed(self):
+        makefile = "test:\n\t$(MAKE) unit\ntest: gen\nunit:\n\tpython3 tools/run.py\ngen:\n\tsh gen.sh\nrun:\n\tpython3 app.py\n"
+        said = change._start_text("Makefile", makefile, {"make", "test"})
+        self.assertTrue("tools/run.py" in said and "gen.sh" in said and "app.py" not in said, said)
+        package = json.dumps({"scripts": {"test": "npm run unit && yarn types", "preunit": "node gen.js", "unit": "node run.js", "types": "tsc", "start": "node server.js"}})
+        self.assertEqual(sorted(change._start_text("package.json", package, {"npm", "test"}).splitlines()), ["node gen.js", "node run.js", "npm run unit && yarn types", "tsc"])
+
+    def test_only_what_a_starting_file_says_of_the_tests_is_followed(self):
+        package = json.dumps({"main": "index.js", "scripts": {"pretest": "node gen.js", "test": "node run.js", "start": "node server.js"}})
+        said = change._start_text("package.json", package, {"npm", "test"})
+        self.assertEqual(sorted(said.splitlines()), ["node gen.js", "node run.js"])
+        makefile = "R = tools/run.py\n.PHONY: test run\nrun:\n\tpython3 app.py\ntest: gen\n\tpython3 $(R)\ngen:\n\tsh gen.sh\n"
+        for words in ({"make", "test"}, {"make", "test", "-s"}):
+            said = change._start_text("Makefile", makefile, words)
+            self.assertTrue("tools/run.py" in said and "gen.sh" in said and "app.py" not in said, said)
+        self.assertIn("app.py", change._start_text("Makefile", makefile, {"make"}))   # no target named: the first one
+
+    def test_a_removal_from_a_registry_the_tests_go_over_finishes(self):
+        """The product is not put back: with the old registry the removed case would run again."""
+        over = ("import pathlib\nimport sys\nimport unittest\n\nsys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))\nimport app\n\n\n"
+                "class T(unittest.TestCase):\n    pass\n\n\nfor name in app.GREETINGS:\n    setattr(T, f'test_{name}', lambda self: self.assertTrue(True))\n")
+
+        def implement(ws, n):
+            (ws / "app.py").write_text("GREETINGS = []\n\n\ndef bye(name):\n    return f'bye {name}'\n")
+            (ws / "tests/test_app.py").unlink()
+            (ws / "tests/test_registry.py").write_text(over + "\n# one greeting fewer\n")
+            return {"done": True, "summary": "removed greet"}
+        self.honest_removal("make -s test", {"app.py": APP + "\n\nGREETINGS = ['hi']\n", "tests/test_registry.py": over,
+                                             "Makefile": f"test:\n\t{tf.TEST_CMD}\nrun:\n\tpython3 app.py\n"}, implement, ("tests/test_app.py", "tests/test_registry.py"))
+
+
+    def test_a_product_file_that_starts_before_the_tests_or_is_named_like_a_runner_does_not_stop_a_removal(self):
+        """The old one cannot run without what was removed (`cli.py`), or lists it (`tasks.py`): neither hides a test."""
+        cli = "from app import {0}\n\nif __name__ == '__main__':\n    print('cli 1.0')\n"
+        over = ("import pathlib\nimport sys\nimport unittest\n\nsys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))\nimport tasks\n\n\n"
+                "class T(unittest.TestCase):\n    pass\n\n\nfor name in tasks.TASKS:\n    setattr(T, f'test_{name}', lambda self: self.assertTrue(True))\n")
+
+        def implement(ws, n):
+            (ws / "app.py").write_text("def bye(name):\n    return f'bye {name}'\n")
+            (ws / "tests/test_app.py").unlink()
+            (ws / "cli.py").write_text(cli.format("bye"))
+            if (ws / "tasks.py").exists():
+                (ws / "tasks.py").write_text("TASKS = ['a']\n")
+            return {"done": True, "summary": "removed greet"}
+        make = {"cli.py": cli.format("greet"), "Makefile": f"test: smoke\n\t{tf.TEST_CMD}\nsmoke:\n\tpython3 cli.py --version\n"}
+        for cmd, files in (("make -s test", make), (tf.TEST_CMD, {"cli.py": cli.format("greet"), "tasks.py": "TASKS = ['a', 'greet']\n", "tests/test_tasks.py": over})):
+            with self.subTest(cmd):
+                self.setUp()
+                self.honest_removal(cmd, files, implement)
 
 
 class RemovedUnderTheRedCheck(ChangeBase):
@@ -2231,6 +2321,15 @@ class RemovedUnderTheRedCheck(ChangeBase):
                                                                 review=lambda ws, n: {"verdict": "ship", "summary": "good", "findings": [], "altered_verdicts": [verdict]}))
         self.assertEqual(code, 0, self.out + self.err)
         self.assertEqual(self.state()["committed_test_count"], 2)
+
+    def test_a_new_test_that_only_skips_is_not_red(self):
+        def implement(ws, n):
+            (ws / "app.py").write_text(APP + "\n\ndef bye(name):\n    return f'bye {name}'\n")
+            tf.write(ws, "tests/test_bye.py", "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_bye(self):\n        self.skipTest('later')\n")
+            return {"done": True, "summary": "added bye"}
+        self.cfg["max_attempts_per_issue"] = 1
+        self.change("add a farewell", script=self.script(implement=implement, review=lambda ws, n: {"verdict": "ship", "summary": "good", "findings": []}))
+        self.assertEqual(self.state()["red_checks"]["001-add-a-farewell.md"], ["not_red"])
 
     def test_a_pure_deletion_under_the_red_check(self):
         def implement(ws, n):
@@ -2301,6 +2400,32 @@ class BuildDirectoriesAndNames(ChangeBase):
                                ({"setup_cmd": "go build -o out/ ./..."}, ["/out/*", "!/out/*.*", "!/out/*/"]), ({"setup_cmd": "go build -o bin/ ./..."}, [])):
             self.assertEqual(change.output_paths(contract, has), want, contract)
         self.assertEqual(change.output_paths({"setup_cmd": "go mod vendor", "test_cmd": "x"}, ["vendor/modules.txt"]), [])
+
+    def test_a_program_built_into_a_directory_that_holds_source_is_named_without_a_line_that_takes_the_exclude_back(self):
+        has = ["build/gen.py", "bin/run.sh", "dist/.gitkeep"]
+        for cmd, want in (("go build -o build/app ./cmd", ["/build/app"]), ("go build -o ./build/sub/app ./cmd", ["/build/sub/app"]),
+                          ("go build -o dist/app ./cmd", []), ("go build -o bin/ ./...", []), ("GOCACHE=$PWD/build/.gc go test ./...", ["/build/.gc"]),
+                          ("CARGO_TARGET_DIR=cargo-out CARGO_HOME='home' cargo test", ["/cargo-out", "/home"]),
+                          ('GRADLE_USER_HOME=gh COVERAGE_FILE="out/cov.data" ./gradlew test', ["/gh", "/out/cov.data"]),
+                          ("CARGO_TARGET_DIR=$HOME/x CARGO_HOME=/x COVERAGE_FILE=../c GOCACHE=off CACHE_BACKEND=redis go test", [])):
+            self.assertEqual(change.output_paths({"test_cmd": cmd}, iter(has)), want, cmd)
+
+    def test_a_built_program_beside_source_in_build_is_not_delivered(self):
+        tf.write(self.target, "build/gen.py", "X = 1\n")
+        sh(self.target, "add", "-A", "-f")
+        sh(self.target, "commit", "-qm", "source in build")
+        self.before = self.snapshot(self.target)
+
+        def implement(ws, n):
+            for path in ("build/app", "build/new.py"):
+                tf.write(ws, path, "x = 1\n")
+            tf.add_test(ws, "bye")
+            return {"done": True, "summary": "did it"}
+        self.change("add a farewell", script=self.script(survey=surveyor("true || go build -o build/app ./cmd/app; " + tf.TEST_CMD), implement=implement,
+                                                         review=lambda ws, n: {"verdict": "ship", "summary": "good", "findings": []}))
+        have = self.tracked()
+        self.assertIn("build/new.py", have)
+        self.assertNotIn("build/app", have)
 
     def test_new_files_beside_a_built_program_and_a_directory_of_its_name_are_delivered(self):
         def implement(ws, n):

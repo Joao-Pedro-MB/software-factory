@@ -156,7 +156,7 @@ min_release_age_days = 7
 
 # Full model IDs, not aliases: aliases move when a new model ships. The plan is
 # reviewed, and the code is reviewed, by a different model than the one that wrote it.
-# A model of another provider is written provider/model ("deepseek/deepseek-chat", "moonshot/kimi-k2", "zhipu/glm-4.7",
+# A model of another provider is written provider/model ("deepseek/deepseek-flash", "moonshot/kimi-k3.1-pro", "zhipu/glm-4.7",
 # "openrouter/anthropic/claude-sonnet-5.5"); a bare name that is not a Claude one is refused. Who may judge whom is `judge_separation`
 # (a top-level key, so it goes above the first [table] of a file; docs/settings.md, "Model names and who may judge whom"):
 #   judge_separation = "auto"     # the default: "model" (a judge is not the model it judges, as above) while the models named for the judges and the work they
@@ -204,9 +204,9 @@ retro = "claude-sonnet-5-5"     # the retro session (see [retro]); the cheap pro
 # (input / 1 + output / 5) / 2, and `[model_weights]` wins over it.
 # (the figures below are examples, not current prices)
 # [model_weights]
-# "moonshot/kimi-k2" = 0.9
+# "moonshot/kimi-k3.1-pro" = 0.9
 # [model_prices]
-# "deepseek/deepseek-chat" = { input = 0.28, output = 0.42, cache_read = 0.03 }
+# "deepseek/deepseek-flash" = { input = 0.30, output = 1.20, cache_read = 0.006 }
 
 # Operator-configured project skills (`factory skills list` / `factory skills check`).
 # Skills are loaded strictly from operator-trusted directories (never from the untrusted build workspace) and

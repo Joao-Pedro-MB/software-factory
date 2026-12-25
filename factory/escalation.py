@@ -210,25 +210,50 @@ def priced_at(state_model: object, cost: float, model: str | None, cfg: dict | N
     return cost if have is None or want is None or have <= 0 else cost * want / have
 
 
-def session_costs(state: dict, node: str, model: str | None = None, cfg: dict | None = None) -> list[float]:
-    """The costs of the sessions of `node` in this run (the session records), each priced at `model` when given. Every number is data from a file."""
-    ok = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and 0 < v < float("inf")
+def _usable(value: object) -> bool:
+    """A figure of the state that can be priced with: a finite number above zero."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == value and 0 < value < float("inf")
+
+
+def _records(state: dict, node: str) -> list[dict]:
     records = state.get("sessions")
-    return [priced_at(r.get("model"), r["cost_usd"], model, cfg) for r in records if isinstance(r, dict) and r.get("node") == node and ok(r.get("cost_usd"))] \
-        if isinstance(records, list) else []
+    return [r for r in records if isinstance(r, dict) and r.get("node") == node and _usable(r.get("cost_usd"))] if isinstance(records, list) else []
+
+
+def session_costs(state: dict, node: str, model: str | None = None, cfg: dict | None = None) -> list[float]:
+    """The costs the sessions of `node` in this run reported (the session records), each priced at `model` when given. A record of an assumed charge (a session
+    that hung or said no cost: `LLMResult.assumed`) is left out: it is the most the session may have spent, not what one costs. Every number is data from a file."""
+    return [priced_at(r.get("model"), r["cost_usd"], model, cfg) for r in _records(state, node) if r.get("assumed") is not True]
+
+
+def paid_for(state: dict, node: str) -> bool:
+    """Whether this run has paid for a session of `node`, whatever is known of its price (with a model that reports none, every charge is assumed)."""
+    by_node = state.get("cost_by_node")
+    return bool(_records(state, node)) or (isinstance(by_node, dict) and _usable(by_node.get(node)))
 
 
 def dearest_session(state: dict, node: str, model: str | None = None, cfg: dict | None = None) -> float | None:
     """The most one session of `node` has cost in this run, priced at `model` when given (a session on another model is scaled by the relative prices:
     an escalated attempt on a dearer model does not make a cheap one dear, a cheap one does not make a dear one cheap): from the session records; a
-    state without any (from before them, or whose list was cut) has what the node cost altogether, which is at least as much; None when the run has not
-    paid for this node."""
-    ok = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and 0 < v < float("inf")
+    state without any (from before them, or whose list was cut) has what the node cost altogether, which is at least as much. None when the run has not
+    paid for this node, and when the records of it are of assumed charges only (the total of the node holds them: the caller then takes the node's cap)."""
     if costs := session_costs(state, node, model, cfg):
         return max(costs)
+    if _records(state, node):
+        return None
     by_node = state.get("cost_by_node")
     total = by_node.get(node) if isinstance(by_node, dict) else None
-    return total if ok(total) and total > 0 else None
+    return total if _usable(total) else None
+
+
+def average_implement(state: dict) -> float:
+    """What an implement session of this run has cost on average: the node's total over the attempts counted; when a record of it is an assumed charge, the
+    average of the sessions that reported their cost instead (a hung session does not raise the price of the ones to come). With none that did, the former."""
+    records = _records(state, "implement")
+    known = [r["cost_usd"] for r in records if r.get("assumed") is not True]
+    if known and len(known) < len(records):
+        return sum(known) / len(known)
+    return float(state.get("cost_by_node", {}).get("implement", 0) or 0) / max(state.get("implement_runs", 0), 1)
 
 
 def median_session(state: dict, node: str, model: str | None = None, cfg: dict | None = None) -> float | None:
@@ -249,4 +274,5 @@ def review_budget_lines(state: dict) -> list[str]:
     if "review_budget" not in state.get("bounds_hit", []):
         return []
     return ["## The review stopped for budget", "", review_budget_reason(state) + ".", "",
-            "The findings of that round are recorded in its review document and were not filed as issues, as when the review ends at its round cap.", ""]
+            "The findings of that round are recorded in its review document and were not filed as issues, as when the review ends at its round cap."
+            + (' The serious ones are listed under "Serious findings left unfixed".' if state.get("unfixed_findings") else ""), ""]

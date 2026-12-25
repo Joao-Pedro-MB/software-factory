@@ -12,15 +12,22 @@ body:
   - type: input
     id: harness
     attributes:
-      label: Harness & Model(s)
-      placeholder: "e.g., opencode v2.6.6 + deepseek/deepseek-reasoner, or claude 2.1.353 + sonnet/opus"
+      label: Coding CLI and model
+      placeholder: "e.g. Claude Code 2.1.353 with --profile cheap"
     validations:
       required: true
   - type: input
     id: environment
     attributes:
       label: Environment
-      placeholder: "e.g., Ubuntu 24.04, Python 3.12, bwrap 0.9.0"
+      placeholder: "e.g. Ubuntu 26.04, Python 3.14, bubblewrap 0.11.1"
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `bin/factory doctor`
+      render: shell
     validations:
       required: true
   - type: textarea

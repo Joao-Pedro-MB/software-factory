@@ -16,6 +16,10 @@ from . import escalation, harnesses, models, sandbox, skills_config, stacks, too
 
 ROOT = Path(__file__).resolve().parent.parent
 PRESETS = ("claude", "deepseek-kimi", "glm-kimi")
+MIN_GIT = (2, 41)   # `git --attr-source`, which every git call of the orchestrator passes
+MIN_GIT_NOTE = "git 2.41 or later is needed"
+NO_LOGIN = "no Claude login found: run `claude` once and log in, or set CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`)"
+
 
 @dataclass(frozen=True)
 class Check:
@@ -79,14 +83,9 @@ def run_doctor(cfg: dict, root: Path = ROOT) -> list[Check]:
     checks.append(Check("python", "ok" if py_ok else "fail",
                         f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"))
     git_ver = _cmd_version("git")
-    git_ok = bool(git_ver)
-    git_warn = False
-    if git_ver:
-        if m := re.search(r"(\d+)\.(\d+)", git_ver):
-            if (int(m.group(1)), int(m.group(2))) < (2, 38):
-                git_warn = True
-    checks.append(Check("git", "fail" if not git_ok else "warn" if git_warn else "ok",
-                        f"{git_ver} (recommend >= 2.38 for in-memory merge-tree)" if git_warn else (git_ver or "git not found on PATH")))
+    m = re.search(r"(\d+)\.(\d+)", git_ver)
+    git_bad = not git_ver or (m is not None and (int(m.group(1)), int(m.group(2))) < MIN_GIT)
+    checks.append(Check("git", "fail" if git_bad else "ok", (git_ver or "git not found on PATH") + (f": {MIN_GIT_NOTE}" if git_bad else "")))
 
     # 2. Sandbox & host hardening
     sb_mode = (cfg.get("sandbox") or {}).get("mode", "off")
@@ -123,7 +122,7 @@ def run_doctor(cfg: dict, root: Path = ROOT) -> list[Check]:
             if env_keys:
                 checks.append(Check("auth:claude", "ok", f"env var set ({', '.join(env_keys)})"))
             else:
-                prob = sandbox.login_problem(within=300)
+                prob = sandbox.login_problem(within=300) or (NO_LOGIN if sandbox.login_expiry() is None else None)
                 checks.append(Check("auth:claude", "warn" if prob else "ok", prob or "stored Claude OAuth login valid"))
         else:
             problem = harnesses.key_problem(cfg)   # a login the CLI keeps under the home directory is never shown to a session, so only the environment counts
@@ -169,16 +168,30 @@ def format_doctor(checks: list[Check]) -> str:
     fails = sum(c.status == "fail" for c in checks)
     warns = sum(c.status == "warn" for c in checks)
     lines.append(f"\nSummary: {len(checks) - fails - warns} ok, {warns} warn, {fails} fail")
-    return "\n".join(lines)
+    return "\n".join([*lines, *_next_step(checks)])
+
+
+def _next_step(checks: list[Check]) -> list[str]:
+    """What to do after reading the list, the first thing first."""
+    stack_lines = {c.name.removeprefix("stack:"): c.status for c in checks if c.name.startswith("stack:")}
+    ready = [s for s, status in stack_lines.items() if status == "ok"]
+    if any(c.status == "fail" for c in checks):
+        return ["Next: put the FAIL lines right (docs/getting-started.md has the usual causes)."]
+    if any(c.name == "auth:claude" and c.status == "warn" for c in checks):
+        return ["Next: put the login right (the auth:claude line); no session can start without it."]
+    if stack_lines and not ready:
+        return [f"Next: install the tools of one language: bin/factory stacks install {next(iter(stack_lines))}"]
+    stack = f" --stack {ready[0]}" if ready else ""
+    return [f'Next: a small first build, which spends real money, at most $4: bin/factory new --profile cheap{stack} "A CLI that counts words in text files"']
 
 
 JUDGING = ("plan_review", "amend_judge", "review", "holdout", "holdout_arbiter", "holdout_support")   # the nodes that judge or check what another wrote
 PAIRS = {   # preset: (who writes, who implements, who judges, the writer's harness, the judge's harness); the families differ, which is the point
-    "deepseek-kimi": ("deepseek/deepseek-chat", "deepseek/deepseek-reasoner", "moonshot/kimi-k2.5", "opencode", "pi"),
-    "glm-kimi": ("zhipu/glm-5", "zhipu/glm-5", "moonshot/kimi-k2.5", "hermes", "pi"),
+    "deepseek-kimi": ("deepseek/deepseek-flash", "deepseek/deepseek-v4-pro", "moonshot/kimi-k3.1-pro", "opencode", "pi"),
+    "glm-kimi": ("zhipu/glm-5", "zhipu/glm-5", "moonshot/kimi-k3.1-pro", "hermes", "pi"),
 }
-PRICES = {   # US dollars per million tokens: input, output, cached input. Starting values to be checked against the provider's page: the budget guard counts with them
-    "deepseek/deepseek-chat": (0.27, 1.10, 0.07), "deepseek/deepseek-reasoner": (0.55, 2.19, 0.14), "zhipu/glm-5": (0.50, 2.00, 0.10), "moonshot/kimi-k2.5": (0.60, 2.50, 0.15),
+PRICES = {   # US dollars per million tokens: input, output, cached input (DeepSeek's at its peak hours, twice the others). Starting values to be checked against the provider's page: the budget guard counts with them
+    "deepseek/deepseek-flash": (0.30, 1.20, 0.006), "deepseek/deepseek-v4-pro": (1.32, 3.96, 0.044), "zhipu/glm-5": (1.00, 3.20, 0.20), "moonshot/kimi-k3.1-pro": (2.00, 10.00, 0.20),
 }
 
 
@@ -201,7 +214,7 @@ def _pair_blocks(preset: str, harness: str | None) -> tuple[str, str]:
               *(f'{n} = "{judge if n in JUDGING else implementer if n == "implement" else writer}"' for n in nodes), "", "# USD per million tokens: check them, the budget guard counts with them"]
     for m in dict.fromkeys((writer, implementer, judge)):
         i, o, c = PRICES[m]
-        tables += [f'[model_prices."{m}"]', f"input = {i:.2f}", f"output = {o:.2f}", f"cache_read = {c:.2f}", ""]
+        tables += [f'[model_prices."{m}"]', f"input = {i:.2f}", f"output = {o:.2f}", f"cache_read = {c:g}", ""]
     return top, "\n".join(tables).rstrip()
 
 

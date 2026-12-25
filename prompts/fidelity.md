@@ -18,6 +18,9 @@ $units
   criterion id (such as `US-1.2`) and/or PRD line number (a number counted from 1
   in `docs/PRD.md`; read it with `cat -n`) that carries the unit. At least one is
   required and each must exist: an answer that cites what does not exist is refused.
+  Before you answer `carried`, the order and the output of every example you cite must
+  match the brief: a line that repeats the words and prints them in another order, or
+  prints something else, is `contradicted`.
 - `weakened`: the PRD says less than the brief. A requirement the brief states
   generally (for every command, every output, always, in every case) and the PRD
   carries only for one command, path, example or criterion is `weakened`, not

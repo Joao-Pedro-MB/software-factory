@@ -218,7 +218,7 @@ class AttemptNeverBelowTheFloor(unittest.TestCase):
 
 class StopSitesDoNotWalkTheIssues(unittest.TestCase):
     """Item 3c: under "first" a stop prices one issue filed again, so it needs to know only that there is an amendment."""
-    FOUND = [("001-a.md", "x"), ("002-b.md", "y")]
+    FOUND = [("001-a.md", {"verdict": "confirmed"}), ("002-b.md", {"verdict": "confirmed"})]   # records, as `amendable_conflicts` gives them
 
     def ctx(self, stop: str):
         return mock_ctx(budget_stop=stop, max_prd_amendments=2, total_budget_usd=100.0)

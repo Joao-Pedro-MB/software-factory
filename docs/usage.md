@@ -33,7 +33,7 @@ Exit codes of `new`, `resume`, `approve`, `reject`, `another-round` and `stop`: 
 shipped, see below), 3 paused at a gate (waiting for the operator), 4 stopped by the operator at a gate (nothing shipped, nothing
 failed), 1 failed or not finished.
 
-`factory status` prints the cost beside the run's own cap (`cost: $1.71 of $10.00`; a `--budget` raise included). A build ends as
+`factory status` prints the cost beside the run's own cap (`cost: $1.71 of $10.00`; a `--budget` raise included). When a session ended without reporting its cost (it hung, say), the line, like the `Cost:` line of the report, adds `of which $X is assumed`: that session is charged its whole budget, which counts against the cap but prices no later session. A build ends as
 `SHIPPED <tag>` and a change run as `CHANGE READY <branch>`, each with `(partial)` when a reason holds. `factory resume` of a run that waits at a
 gate does not move it: it prints the wait, one line naming `approve`, `reject --feedback` and `another-round`, and exits 3.
 
@@ -178,8 +178,8 @@ orchestrator then checks what the session says:
 - files that a test run of the survey or of this step leaves behind (`.coverage`, a report) are removed and logged: any new file that is no test and no
   protected or factory path. A changed or deleted file of the project still fails the step.
 - the PRD must be `Kind: fix`. The implementer copies the held tests into the project. The attempt that would finish the last issue is red until they are there and, as they
-  were written, pass together with the project's own. They must really be run: the project's tests are run once more without them and fewer must pass. Where the count
-  cannot show it (a runner that counts packages), the files must be read by the test command and still fail on the code before the fix, under the change's own test configuration. A test that an ignore
+  were written, pass together with the project's own. They must really be run: the project's tests are run once more without them and fewer must pass, and none of them may be skipped that was not skipped
+  before the fix (a command that ends at the first failure does not show that). Where the count cannot show it (a runner that counts packages), the files must be read by the test command and still fail on the code before the fix, under the change's own test configuration. A test that an ignore
   list or a filter keeps out is red. Ship checks it again on what is delivered, and a run that fails there is `partial`; when no attempt ever passed the held test,
   the reason says that either the fix or the test may be wrong.
 
@@ -200,7 +200,9 @@ style (`fix:`/`feat:`, `area:` when the changed files share one that recent subj
 
 Before anything is spent, `solve` prints the sentences of the project's files that speak of AI-written contributions (contributing file, pull request template,
 `AGENTS.md`, the README's contributing section, `AI_POLICY.md` and the like); with `--open-pr` it then stops unless you pass `--ai-rules-read`. It does not judge
-what they mean. A closed issue is refused unless `--closed-ok`; an assignee or a linked pull request is a warning. The issue's last five comments go in with their
+what they mean. An `AGENTS.md` is written to agents, so naming them there is no rule: a sentence counts only if it speaks of contributions, disclosure or policy, of AI-made
+work, or forbids AI. In a queue there is no such flag: once you have read the rules, put `ai_rules_read: true` in the spec, or run the queue without `--open-pr`,
+which takes a spec up again that was held only for them. A closed issue is refused unless `--closed-ok`; an assignee or a linked pull request is a warning. The issue's last five comments go in with their
 authors; images are not read. `--dry-run` also lists what the run would refuse of the repository (submodules, a shallow clone, a linked worktree, an oversized
 file, source under `issues/`, a branch named `factory`).
 
@@ -300,6 +302,10 @@ shows a criterion only by that confirmation. The reasons a change run can give a
 
 | reason as printed | what it means | what to do |
 |---|---|---|
+| `N serious finding(s) of the review left unfixed: [blocker] title; [major] title; and N more` | The review found these defects and the run ends with them still there: never filed (round cap or budget, or an issue answered "not closed" that was filed again as often as it may be), or filed and the issue not finished. Always the first reason. | Read "Serious findings left unfixed" in the report and fix them before merging. |
+| `N claim(s) that the PRD disagrees with the idea were not settled: ...` (new builds) | The review said a PRD line says otherwise than a sentence of the idea, and no amendment decided it (given up, no amendment or budget left, or `max_prd_amendments = 0`). | Compare the named PRD line with the quoted sentence; the code and tests follow the PRD. |
+| `N contradiction(s) inside the PRD found by the review were not repaired: ...` (new builds) | Two PRD lines the review says cannot both hold were decided by no amendment (given up, or none or no budget left). With `max_prd_amendments = 0` there is no such record: the finding is filed as an ordinary issue. | Read the lines; fix the PRD and the behaviour. |
+| `N statement(s) of the idea that the PRD contradicts were left open: ...` (new builds) | The fidelity check of the plan stage judged the PRD to contradict the idea, and no decided claim is about it. | Check the built behaviour against the quoted statement. |
 | `N holdout scenario(s) fail: ids` (`(K disputed by the reviewer)`) | A hidden check fails on the final tree. | Read the reason of each failure in `results-ship.json` in the hidden store, then judge whether the scenario or the change is wrong. |
 | `holdout scenarios were switched on but none ran (skipped)` | The writer produced no valid file. | Review the change by hand, or run again. |
 | `N amended criteria have no hidden check: ids` | A PRD amendment changed criteria whose hidden checks could not be written again. | Review those criteria by hand. |
@@ -441,7 +447,8 @@ project, or, when it begins with these lines, work on a project you have:
 ---
 kind: bug                # new, feature or bug
 repo: ~/code/shop        # the project; `--repo PATH` names it for every spec that does not
-budget: 4                # dollars; optional, as are base, test_cmd, red_baseline, issue (a number or a URL) and stack (new projects)
+budget: 4                # dollars; optional, as are base, test_cmd, red_baseline, issue (a number or a URL),
+                         # ai_rules_read (true: you read the project's rules about AI) and stack (new projects)
 ---
 The total is wrong when a cart has two coupons: ...
 ```
@@ -585,7 +592,7 @@ shadow gate is evaluated where the real one would be (`gates.shadow`, the same p
 runner writes one `gate_shadow` event, `{gate, would_pause, n_reasons, reasons}`, then goes on. It is exactly as silent as
 `auto` for the run: no pause, no `paused` record, no intervention, no change of exit code or routing; the event is the only
 difference. Shadow `before_ship` answers as `pause_if_partial` would (it would pause when the build would be partial), and
-shadow `after_plan_review` as `pause` (always would). The reasons are the ones the ship report prints, ids and counts only (G4:
+shadow `after_plan_review` as `pause` (always would). The reasons are the ones the ship report prints: ids, counts, the titles of serious findings left unfixed, and the quoted sentences of the idea that a claim or a fidelity unit is about (G4:
 nothing of a scenario's command is in the event). A gate that cannot be worked out is recorded as would-pause and never stops
 the run. `factory stats` ends its table with one line per gate that ran in shadow, `shadow gate before_ship: N would have
 paused, M would not`, summed over the runs listed (the CSV is unchanged). A bench trial may not stop, so it may not shadow
@@ -607,12 +614,14 @@ plain export of the new HEAD, as every review does) and G6 (the extra review is 
 
 A build that reaches ship is **partial**, not complete, when any of these holds: a holdout scenario fails
 (a disputed one is listed apart but still counts); holdouts are switched on but were skipped; an issue is
-`blocked`, `open` or `deferred`; the review ended at its round cap with a blocker or major finding. A partial
+`blocked`, `open` or `deferred`; the review ended at its round cap with a blocker or major finding; or (a new build, not a change run) a claim that the PRD disagrees with the idea or a contradiction inside the PRD that was sent to amendment was decided by none (with amendments switched off it is an ordinary finding instead), or a statement of the idea the fidelity check marked `contradicted` was left open. When blocker or
+major findings are left unfixed, the first reason counts them and names up to five, blockers first. A partial
 build is tagged `v0.1.N-partial` (`N` counts across both forms, so `v0.1.0-partial` is followed by `v0.1.1`),
 `factory new` and `factory resume` exit 2, `factory status` prints `SHIPPED <tag> (partial)` with each reason, and
 `docs/FACTORY-REPORT.md` opens with `**Outcome:** partial` and the reasons. `state.json` records `outcome`
 and `partial_reasons`. The verdict only reports: routing and the review loop are unchanged. Resuming a partial
 build says `already shipped (partial)` and exits 2. Holdout scenarios appear in the verdict only as ids and counts.
+The report lists every unfixed finding under "Serious findings left unfixed".
 
 Per-run artifacts in the build repo: `docs/` (research → report),
 `issues/` and `.factory/contract.json` (test/run commands). The run's own

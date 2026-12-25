@@ -1,13 +1,15 @@
 """Tests for operator-configurable skills (`factory/skills_config.py`), `factory doctor`, `factory init`, and `[quality] require_pbt`."""
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from factory import cli, doctor, skills_config, stacks
+from factory import cli, doctor, sandbox, skills_config, stacks
 
 
 class SkillsConfigTests(unittest.TestCase):
@@ -71,7 +73,7 @@ class DoctorAndInitTests(unittest.TestCase):
             rc = cli._main(["init", "--preset", "deepseek-kimi", "--stack", "go", "--out", str(out)])
             self.assertEqual(rc, 0)
             content = out.read_text()
-            self.assertIn('implement = "deepseek/deepseek-reasoner"', content)
+            self.assertIn('implement = "deepseek/deepseek-v4-pro"', content)
             self.assertIn('go = ["go-afk"]', content)
             # Refuses overwrite without --force
             with self.assertRaises(SystemExit):
@@ -89,7 +91,7 @@ class DoctorAndInitTests(unittest.TestCase):
         self.assertIn("Summary:", report)
 
     def test_doctor_says_when_a_configured_cli_cannot_be_started_the_way_its_adapter_starts_it(self):
-        cfg = {"harness": "opencode", "models": {"default": "deepseek/deepseek-chat"}}
+        cfg = {"harness": "opencode", "models": {"default": "deepseek/deepseek-flash"}}
         with tempfile.TemporaryDirectory() as d:
             program = Path(d) / "opencode"
             program.write_text("#!/bin/sh\nexit 1\n")
@@ -101,6 +103,61 @@ class DoctorAndInitTests(unittest.TestCase):
                 program.write_bytes(b"\x7fELF")   # what its installer puts there: nothing is started to find out
                 (got,) = [c for c in doctor.run_doctor(cfg) if c.name == "harness:opencode"]
                 self.assertEqual(got.status, "ok", got.detail)
+
+    def test_doctor_says_when_there_is_no_login_at_all(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = {k: v for k, v in os.environ.items() if k not in sandbox.SESSION_ENV_KEEP}
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(sandbox, "REAL_CREDENTIALS", Path(d) / "none.json"):
+                (got,) = [c for c in doctor.run_doctor(cli.load_config()) if c.name == "auth:claude"]
+        self.assertEqual(got.status, "warn")
+        self.assertIn("no Claude login found", got.detail)
+        self.assertIn("claude setup-token", got.detail)
+
+    def test_doctor_refuses_a_git_without_the_option_every_call_uses(self):
+        real = doctor._cmd_version
+        for version, status in (("git version 2.40.1", "fail"), ("git version 2.41.0", "ok"), ("git version 3.0.0", "ok")):
+            with self.subTest(version=version), mock.patch.object(doctor, "_cmd_version", lambda b, v=version: v if b == "git" else real(b)):
+                (got,) = [c for c in doctor.run_doctor(cli.load_config()) if c.name == "git"]
+                self.assertEqual(got.status, status, got.detail)
+        self.assertIn("2.41", doctor.MIN_GIT_NOTE)
+
+    def test_a_sandbox_that_cannot_start_says_what_to_do(self):
+        for stderr, said in (("bwrap: Unknown option --overlay-src", "0.11"), ("bwrap: setting up uid map: Permission denied", "user namespaces"),
+                             ("bwrap: No permissions to create new namespace, likely because the kernel does not allow non-privileged user namespaces.", "user namespaces")):
+            with self.subTest(stderr=stderr), mock.patch.object(sandbox.subprocess, "run", return_value=mock.Mock(returncode=1, stderr=stderr)):
+                got = sandbox.available()
+                self.assertIn(stderr, got)
+                self.assertIn(said, got)
+                self.assertIn("docs/getting-started.md", got)
+        with mock.patch.object(sandbox.subprocess, "run", side_effect=FileNotFoundError):
+            self.assertIn("install bubblewrap 0.11", sandbox.available())
+        with mock.patch.object(sandbox.subprocess, "run", return_value=mock.Mock(returncode=1, stderr="bwrap: something else")):
+            self.assertEqual(sandbox.available(), "bwrap: something else")
+
+    def test_doctor_ends_with_what_to_do_next(self):
+        ok, warn, fail = (doctor.Check("x", s, "d") for s in ("ok", "warn", "fail"))
+        self.assertIn("Next: put the FAIL lines right", doctor.format_doctor([ok, fail, warn]))
+        self.assertIn("bin/factory new --profile cheap", doctor.format_doctor([ok, warn]))
+        self.assertNotIn("bin/factory new", doctor.format_doctor([fail]))
+        python, go = (doctor.Check(f"stack:{s}", "warn", "not installed") for s in ("python", "go"))
+        self.assertIn("bin/factory stacks install python", doctor.format_doctor([ok, python, go]))
+        self.assertIn("--stack go", doctor.format_doctor([ok, python, doctor.Check("stack:go", "ok", "ready")]))
+        login = doctor.Check("auth:claude", "warn", "no login")
+        self.assertNotIn("bin/factory new", doctor.format_doctor([ok, login]))   # a first build could not start
+
+    def test_the_command_alone_shows_how_to_begin(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli._main([]), 0)
+        for said in ("usage: factory", "bin/factory init", "bin/factory doctor", "docs/getting-started.md"):
+            self.assertIn(said, out.getvalue())
+
+    def test_init_names_the_next_steps(self):
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(out):
+            cli._main(["init", "--stack", "go", "--out", str(Path(d) / "c.toml")])
+        self.assertIn("bin/factory stacks install go", out.getvalue())
+        self.assertIn("bin/factory doctor", out.getvalue())
 
     def test_cli_skills_check_and_list(self):
         with mock.patch("builtins.print"):

@@ -30,13 +30,24 @@ _DENIAL_RE = re.compile("|".join((
     r"\b(?:wrote|written)\b[^.]{0,60}?\b(?:myself|by hand|by a human|by me)\b|\bhuman[- ](?:written|authored)\b")), re.IGNORECASE)
 _ASKS_RE = re.compile(r"\?|\by(?:es)?\s*/\s*no?\b|\b(?:if|whether|disclos\w*|describe|indicate|specify|which|please)\b", re.IGNORECASE)
 
-_CLOSING = r"(?i:\b(?:clos(?:e[sd]?|ing)|fix(?:e[sd]|ing)?|resolv(?:e[sd]?|ing)|implement(?:s|ed|ing)?)\b)"
+_CLOSING = r"(?i:(?<![A-Za-z])(?:clos(?:e[sd]?|ing)|fix(?:e[sd]|ing)?|resolv(?:e[sd]?|ing)|implement(?:s|ed|ing)?)(?![A-Za-z0-9]))"   # `_` may be emphasis
 _REF = r"(?:https?://[^\s)\]>`'\"]+?/(?:issues|pull|merge_requests|work_items)/\d+|(?:[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)?#\d+|\bGH-\d+)"
-_CLOSES_RE = re.compile(rf"{_CLOSING}(?:[\s:*_\[(]|<(?:[^<>\n]{{0,60}}>)?)*(?:(?i:issues?|bugs?)\s+)?{_REF}(?:\]?\s*(?:,|and\b|&)[\s\[]*{_REF})*")
-_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])@[A-Za-z0-9][A-Za-z0-9_-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*[A-Za-z0-9_])?")
+_CLOSES_RE = re.compile(rf"{_CLOSING}(?:[\s:*_~\[(]|\[[^\[\]\n]{{0,80}}\]\(|[<\0](?:[^<>\0\n]{{0,60}}>)?)*(?:(?i:issues?|bugs?)\s+)?{_REF}(?:\]?\s*(?:,|and\b|&)[\s\[]*{_REF})*")
+_MENTION_RE = re.compile(r"(?<![A-Za-z0-9])(?:@[A-Za-z0-9][A-Za-z0-9_-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*[A-Za-z0-9_])?)+")   # `@a@b` is one
 # Only at the left margin: a fence inside a list item ends with the item, whatever comes after it.
-_FENCE_RE = re.compile(r"^(`{3,})[^`\n]*\n(?:.*?\n)?? {0,3}\1`*[ \t]*$|^(~{3,})[^\n]*\n(?:.*?\n)?? {0,3}\2~*[ \t]*$", re.MULTILINE | re.DOTALL)
-_SPAN_RE = re.compile(r"(?<!`)(`+)(?!`)[^\n]+?(?<!`)\1(?!`)")
+_FENCE = (r"^(?P<tick>`{3,})[^`\n]*\n(?:.*?\n)?? {0,3}(?P=tick)`*[ \t]*$"
+          r"|^(?P<tilde>~{3,})(?!~)[^\n]*\n(?:.*?\n)?? {0,3}(?P=tilde)~*[ \t]*$")
+_SPAN = r"(?<!`)(?P<q>`+)(?!`)[^\n]+?(?<!`)(?P=q)(?!`)"
+_FENCE_RE = re.compile(_FENCE, re.MULTILINE | re.DOTALL)
+_SPAN_RE = re.compile(_SPAN)
+# A comment, unless it stands in code: whichever begins first.
+_COMMENT_RE = re.compile(rf"(?P<code>{_FENCE}|{_SPAN})|<!--(?:-?>|(?s:.*?)-->)", re.MULTILINE | re.DOTALL)
+# A `<` that can begin HTML or an autolink: after one, a forge may read backticks and fences as no code at all.
+_HTML_RE = re.compile(r"<(?=[A-Za-z/!?]|[^\s<>\0]*@[^\s<>]*>)")
+# What a forge reads before a code span, so that a backtick in it opens none: a link's target, a reference's label, a bare URL.
+_LINKS_RE = re.compile(rf"""(?P<keep>{_SPAN}|\]\([ \t]*(?:[^\s()`<>\\\0]|\([^\s()`\\\0]*\))*(?:[ \t]+(?:"[^"`\n\\]*"|'[^'`\n\\]*'))?[ \t]*\))"""
+                       r"""|(?P<target>\]\()|(?P<label>\](?=\[(?:\\.|[^\]\\])*`))|(?P<url>(?:(?i:www\.)|[A-Za-z][A-Za-z0-9+.-]{0,30}://)(?:[^ \t\n\f\v`]|`@[\w./@-]+`)*)(?=`)""")
+_TABLE_RE = re.compile(r"^(?=.*-)(?=.*[|:])[ \t>|:-]+$", re.MULTILINE)   # a table's delimiter row: its cells are cut at `|` before code is read
 _PEOPLE = r"(?:signed-off|debugged|diagnosed|fixed|found|proposed|inspired|reviewed|acked|tested|reported|suggested|helped|approved|requested|merged|assisted|generated|co-authored|co-developed|(?:reported|reviewed)-and-tested)-by"
 _TRAILER_LINE_RE = re.compile(rf"^[ \t>*-]*(?:(?:{_PEOPLE}|change-id)[ \t]*:.*|(?:[a-z][a-z-]*-by|cc)[ \t]*:.*@.*)(?:\n|$)", re.IGNORECASE | re.MULTILINE)
 _ENTITIES = ((re.compile(r"&(?:#0*35|#x0*23|num);", re.IGNORECASE), "#"), (re.compile(r"&(?:#0*64|#x0*40|commat);", re.IGNORECASE), "@"),
@@ -55,34 +66,67 @@ def _unclosed(text: str) -> str:
 
 
 def _between(rx: re.Pattern, text: str, code, prose) -> str:
-    """`text` with `code` applied to what `rx` matches and `prose` to what lies between."""
-    out, at = [], 0
+    """`text` with `code` applied to what `rx` matches and `prose` to what lies between. Two backticks are never brought together: a run of another
+    length pairs with another one."""
+    pieces, at = [], 0
     for m in rx.finditer(text):
-        out += [prose(text[at:m.start()]), code(m[0])]
+        pieces += [prose(text[at:m.start()]), code(m[0])]
         at = m.end()
-    return "".join([*out, prose(text[at:])])
+    out = ""
+    for piece in (*pieces, prose(text[at:])):
+        out += " " + piece if out.endswith("`") and piece.startswith("`") else piece
+    return out
+
+
+def _uncommented(text: str) -> str:
+    """Markdown without its HTML comments, which are kept in code."""
+    return _COMMENT_RE.sub(lambda m: m["code"] or "", re.sub(r"\r\n?", "\n", text.replace("\0", "")))
 
 
 def inert(text: str, *, commit: bool = False) -> str:
     """Others' words on a forge: no closing word closes anything, no `@name` notifies anybody, no trailer credits anybody. What would act is put
     in backticks, which shows in the text; a mention in code is left as it is, and a closing word's reference in code is spelled out, so that nothing closes
-    even where a forge reads the Markdown otherwise. `commit`: a commit message is not Markdown, so that is done everywhere in it."""
+    even where a forge reads the Markdown otherwise. Markdown loses its HTML: comments are left out and every other `<` that could begin some shows as
+    text. `commit`: a commit message is not Markdown, so references are spelled out everywhere in it and its `<` stay."""
+    if not commit:
+        text = _uncommented(text)
     text = _TRAILER_LINE_RE.sub("", text)
     for rx, char in _ENTITIES:
         text = rx.sub(char, text)
     if commit:
         text = _unclosed(text)
+    else:
+        text = _HTML_RE.sub("\0", text)   # until it is known what is code
+    table = not commit and bool(_TABLE_RE.search(text))
+
+    def mentions(prose: str) -> str:
+        return _MENTION_RE.sub(lambda m: f"`{m[0]}`", prose)
 
     def words(prose: str) -> str:
         prose = re.sub("~{3,}", "~~", prose.replace("`", "'"))   # a backtick or a fence without its pair would pair with what comes after it
-        prose = _CLOSES_RE.sub(lambda m: re.sub(_REF, lambda r: f"`{r[0]}`", m[0]), prose)
-        return _MENTION_RE.sub(lambda m: f"`{m[0]}`", prose)
+        prose = _CLOSES_RE.sub(lambda m: re.sub(_REF, lambda r: f"`{r[0]}`", m[0].replace("](", "] (")), prose)
+        prose = _between(_SPAN_RE, prose, str, mentions)
+        if not commit:   # `fixes&#32;#9` and `@&#98;ob` are read after this
+            prose = re.sub(r"&(?=#|(?!(?:amp|lt|gt|quot);)[A-Za-z][A-Za-z0-9]*;)", "&amp;", prose)
+        return prose.replace("\0", "&lt;")
+
+    def code(text: str) -> str:
+        return _unclosed(text).replace("\0", "< ")   # `< x` is HTML to nobody, so it is safe also where a forge reads no code here
+
+    def span(text: str) -> str:
+        bare = text.replace("\\\\", "").replace("\\|", "")   # a `|` that no backslash keeps in its cell
+        return words(text) if table and "|" in bare else code(text)
+
+    def link(m: re.Match) -> str:
+        return m["keep"] or ("] (" if m["target"] else "] " if m["label"] else m["url"] + " ")
 
     def block(prose: str) -> str:
-        prose = re.sub(r"\\+([@#])", r"\1", prose.replace("\\`", "'"))   # a backslash would take the backtick that is put before the name
-        prose = _between(_SPAN_RE, prose, _unclosed, words)
+        prose = re.sub(r"\\+([@#:\0\n])", r"\1", prose.replace("\\`", "'"))   # a backslash would take the backtick that is put before the name
+        if not commit:
+            prose = _LINKS_RE.sub(link, prose)
+        prose = _between(_SPAN_RE, prose, span, words)
         return prose if commit else _QUICK_RE.sub(r"\1\\/", prose)
-    return _between(_FENCE_RE, text, _unclosed, block)
+    return _between(_FENCE_RE, text, code, block)
 
 
 @dataclass(frozen=True)
@@ -308,13 +352,14 @@ def render_pr_body(
     files = list(files_changed)
     if files:
         shown = files[:25]
-        lines.extend(["", f"## Changed Files ({len(files)})", *(f"- `{f}`" for f in shown)])
+        names = (" ".join(safefs.text(f).split()).replace("`", "'") for f in shown)   # a name from git may hold anything
+        lines.extend(["", f"## Changed Files ({len(files)})", *(f"- {inert(f'`{n}`')}" for n in names)])
         if len(files) > len(shown):
             lines.append(f"- ... and {len(files) - len(shown)} more")
     if notes:
         lines.extend(["", "## Notes", inert(notes.strip()[:1000])])
-    if template.strip():
-        kept, left_out = _without_ai_denials(template.strip())
+    if template := _uncommented(template).strip():   # first: half a comment would show, and one inside a denial would hide it
+        kept, left_out = _without_ai_denials(template)
         kept = re.sub(r"^(\s*[-*+]\s*)\[[xX]\]", r"\1[ ]", kept[:1500], flags=re.MULTILINE)
         safe_tmpl = re.sub(r"</\s*details\s*>", "&lt;/details&gt;", kept, flags=re.IGNORECASE)
         safe_tmpl = inert(safe_tmpl)

@@ -1,5 +1,5 @@
 name: Feature Request
-description: Propose a new harness adapter, language stack, Digital Twin, or orchestrator capability
+description: Propose something the factory should do, such as another language, service or coding CLI
 labels: ["enhancement"]
 body:
   - type: textarea
@@ -13,6 +13,6 @@ body:
     id: proposal
     attributes:
       label: Proposed Design
-      description: Describe the interface, config keys, and how it preserves stdlib-only and sandbox invariants.
+      description: How would you use it? If you know the code: which settings it needs, and how it keeps the sandbox closed and factory/ free of dependencies.
     validations:
       required: true

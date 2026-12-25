@@ -29,6 +29,33 @@ def one_block(value: object, limit: int) -> str:
     return " ".join(text.split())[:limit]
 
 
+_ESCAPE_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-_]?")   # a whole terminal sequence, not its first character only
+# What would act where a reason is shown (Markdown, HTML, a forge, a chat). Each replacement stays inert wherever the line is cut afterwards, which a pair of
+# backticks would not.
+_INERT = ((re.compile("`"), "'"), (re.compile(r"\["), "("), (re.compile(r"\]"), ")"), (re.compile(r"<(?=[A-Za-z!/?])"), "< "), (re.compile(r"&(?=#?\w+;)"), "& "),
+          (re.compile(r"@(?=\S)"), "@ "), (re.compile(r"#(?=\d)"), " no. "), (re.compile(r"(?i)\bGH-(?=\d)"), "GH "), (re.compile("://"), ": //"),
+          (re.compile(r"(?i)www\."), "www ."))
+
+
+def plain_text(value: object, limit: int) -> str:
+    """`one_block` with the terminal sequences taken out whole."""
+    return one_block(_ESCAPE_RE.sub(" ", value) if isinstance(value, str) else "", limit)
+
+
+def idea_claims_on(state: dict) -> bool:
+    """Whether a review may claim that the PRD disagrees with the idea, and what is left unsettled of it makes the run partial (`idea_quote`, the amendment, the
+    issue filed after it, the partial reasons and the prompts' words). New builds only: a change run is as it was. The one place that switches it."""
+    return not state.get("change")
+
+
+def title_line(value: object, limit: int = 120) -> str:
+    """A session's title as it may stand in a partial reason: one printable line that opens no heading, link, image, tag, mention or closing reference."""
+    text = plain_text(value, 4 * limit)
+    for rx, new in _INERT:
+        text = rx.sub(new, text)
+    return " ".join(text.split())[:limit].rstrip()
+
+
 def fenced(text: str) -> str:
     """Text as a code fence that its own backticks cannot close."""
     fence = "`" * max(3, max((len(m) for m in re.findall(r"`+", text)), default=0) + 1)

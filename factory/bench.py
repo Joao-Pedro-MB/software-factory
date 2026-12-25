@@ -309,7 +309,9 @@ factory_commit = revision.factory_commit   # moved to `revision`, which the CLI 
 
 
 # What `nodes.partial_reasons` says, by the start of each sentence, as the short code a row keeps (a row never holds the sentence).
-PARTIAL_CODES = (("holdout_fail", r"\d+ holdout scenario\(s\) fail"), ("holdout_skipped", r"holdout scenarios were switched on but none ran"),
+PARTIAL_CODES = (("unfixed_findings", r"\d+ serious finding\(s\) of the review left unfixed"), ("idea_claim_unsettled", r"\d+ claim\(s\) that the PRD disagrees with the idea"),
+                 ("prd_contradiction_unsettled", r"\d+ contradiction\(s\) inside the PRD"), ("idea_contradicted", r"\d+ statement\(s\) of the idea that the PRD contradicts"),
+                 ("holdout_fail", r"\d+ holdout scenario\(s\) fail"), ("holdout_skipped", r"holdout scenarios were switched on but none ran"),
                  ("amended_unchecked", r"\d+ amended criteria have no hidden check"),
                  ("spec_conflict", r"\d+ issue\(s\) blocked by a claimed spec conflict"), ("dependency", r"\d+ issue\(s\) blocked by a dependency"),
                  ("blocked", r"\d+ issue\(s\) blocked$"), ("open", r"\d+ issue\(s\) open$"), ("deferred", r"\d+ issue\(s\) deferred$"),

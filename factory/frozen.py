@@ -118,6 +118,19 @@ class NotClosed(dict):
     review's result cannot claim to be one: it is what may carry the hidden checks of an issue that was made for them only (`hidden_ids`)."""
 
 
+class RepeatedClaim(dict):
+    """A serious finding that repeats a claim against the idea which was answered by leaving the PRD, and no issue was made for it (`take_idea_claims`): it is filed
+    as any finding, and no round's scope holds it back (`hold_to_scope`): the code it is about need not have changed. `claims` are the records it repeats. A type of
+    its own, so that a review's result cannot claim to be one."""
+    claims: list[dict] = []
+
+
+class ClaimCheck(dict):
+    """The finding the orchestrator makes of a serious claim against the idea that no amendment will decide: the code is checked against the PRD as it stands.
+    `claims` are the claims' records. A type of its own, so that a review's result cannot claim to be one."""
+    claims: list[dict] = []
+
+
 def hidden_ids(state: dict, name: str, also: dict | None = None) -> list[str]:
     """The hidden checks the issue `name` stands for when it is, or follows (`state["follows"]`, through any number of "not closed" findings), an issue
     the orchestrator made only for failing hidden checks (`state["hidden_only"]`; `also`: this round's, not in the state yet): their ids, else []."""

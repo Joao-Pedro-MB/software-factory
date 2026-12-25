@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 from typing import Iterable
+from .claims import idea_claims_on
 from . import experiments, stacks
 
 
@@ -83,6 +84,10 @@ REVIEW = {
                            "prd_lines": {"type": "array", "items": {"type": "string"}, "description": "only when the finding's subject is docs/PRD.md itself: two or "
                                          "more `docs/PRD.md:<line>` references to lines of the PRD that cannot both hold. The finding is then repaired by amending the PRD "
                                          "from the brief and no issue is filed for it"},
+                           "idea_quote": {"type": "string", "description": "only when docs/PRD.md disagrees with the brief (never for a defect of the code): one whole "
+                                          "sentence or line of docs/IDEA.md, copied exactly, with at least one `docs/PRD.md:<line>` in `prd_lines` that disagrees "
+                                          "with it (one is enough here). At any severity the finding is then decided by the amendment of the PRD and no implement "
+                                          "issue is filed for it"},
                            "done_when": {"type": "string", "description": "one line, at most 600 characters: what can be run or read to see this "
                                          "finding closed (asked for on a blocker or major)"},
                            "reopens": {"type": "string", "description": "the file name of an earlier issue (shown to you) that this finding reports "
@@ -124,9 +129,11 @@ def review_schema(state: dict, frozen: bool = False, kinds: bool = False) -> dic
     `revises`: the done issues whose tests the issue made from the finding may change, and `tests`: the test ids or files it means to change (`review_revises`
     grants only the issues that froze one of those), and the review is asked for
     `frozen_verdicts`: one `sound` or `weakened` per attempt whose earlier tests could not all be run again (`frozen_cases`)."""
-    if not state.get("stack") and not state.get("change"):
+    if not state.get("stack") and idea_claims_on(state):
         return REVIEW
     schema = copy.deepcopy(REVIEW)
+    if not idea_claims_on(state):
+        schema["properties"]["findings"]["items"]["properties"].pop("idea_quote")
     if state.get("change"):   # a change run's review also says which criteria it confirmed itself (`change.confirmed_ids`); a build's schema is as it was
         schema["properties"]["criteria_confirmed"] = {"type": "array", "items": {
             "type": "object", "properties": {"id": {"type": "string"}, "evidence": {"type": "string"}}, "required": ["id", "evidence"]}}

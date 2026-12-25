@@ -272,9 +272,10 @@ def result(o: Outcome, returncode: int, budget: float, *, stderr: str, spec: "Se
     fault, status = fault_of(o) if not o.ended else ("", None)
     refused = bool(fault) or status is not None
     reported = 0.0 if o.claimed and used and models.price(spec.model, spec.cfg) is not None else o.cost
-    cost = 0.0 if refused and not used and not o.cost else compute_cost(reported, meta, spec.model, budget, spec.cfg)[0]
-    if cost and (returncode < 0 or returncode >= 128):   # killed: a request may have been under way that nothing reports
-        cost = max(cost, budget)
+    cost, assumed = (0.0, False) if refused and not used and not o.cost else compute_cost(reported, meta, spec.model, budget, spec.cfg)
+    if cost and (returncode < 0 or returncode >= 128) and budget > cost:   # killed: a request may have been under way that nothing reports
+        cost, assumed = budget, True
+    kw["assumed"] = assumed and cost > 0   # a process that died as it started (`most_spent`: no budget) is charged nothing, and marks no repair turn's sum
 
     def failed(why: str, **more):
         return llm.LLMResult(ok=False, cost_usd=cost, error=why, **{"ran": used or bool(o.text), **kw, **more})
@@ -382,6 +383,6 @@ class Harness:
         fault, _ = fault_of(o)
         if fault and not any(o.tokens.values()):
             return llm.LLMResult(ok=False, error=f"{why}: {llm.FAULT_WORDS[fault]}", infra=fault in ("limit", "outage"), fault=fault, retry_after_s=o.retry_after)
-        cost = compute_cost(o.cost, o.tokens, spec.model, budget, spec.cfg)[0]
-        return llm.LLMResult(ok=False, cost_usd=max(cost, budget), error=f"{why}: {llm.FAULT_WORDS[fault]}" if fault else why, infra=True, fault=fault if fault in ("limit", "outage") else "",
+        cost, guessed = compute_cost(o.cost, o.tokens, spec.model, budget, spec.cfg)
+        return llm.LLMResult(ok=False, cost_usd=max(cost, budget), assumed=guessed or budget > cost, error=f"{why}: {llm.FAULT_WORDS[fault]}" if fault else why, infra=True, fault=fault if fault in ("limit", "outage") else "",
                              retry_after_s=o.retry_after, meta={k: v for k, v in o.tokens.items() if v})

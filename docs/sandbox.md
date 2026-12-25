@@ -251,7 +251,7 @@ Also on the orchestrator's side, with the sandbox on or off: git runs with
 `--ignore-submodules=all` on `status` and `diff` (the comparison of the gated tree with the tree about to be committed
 uses `=none`, so a gitlink difference shows) and `--attr-source=<empty tree>` (a committed
 `.gitattributes` with `filter=`, `working-tree-encoding=` or `eol=` is ignored by
-every orchestrator git call; needs git 2.40+), and a 300 s timeout per call (the
+every orchestrator git call; needs git 2.41+), and a 300 s timeout per call (the
 process group is killed; the node fails and is retried, except that a staging timeout inside a gate is a red gate, as above). Every read, write, delete
 and listing the orchestrator does on the workspace or the private home goes through
 `factory/safefs.py`, which never follows a symlink in any path component below its

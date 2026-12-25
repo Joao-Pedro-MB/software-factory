@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Iterable
 from . import evidence, gitops
 from .claims import MAX_CONFLICT_EVIDENCE, MAX_REFILES, fenced, lineage_full, one_block
-from .frozen import NotClosed
+from .frozen import NotClosed, RepeatedClaim, hidden_ids
 from .issuefiles import MAX_SHOWN_IDS
 
 
@@ -61,13 +61,16 @@ def read_followups(out: dict, shown: set[str]) -> dict[str, tuple[bool | None, s
     return got
 
 
-def review_followups(ctx, state: dict, out: dict, shown: list[dict]) -> tuple[set[str], list[str], dict[str, dict]]:
+def review_followups(ctx, state: dict, out: dict, shown: list[dict], stuck: list[dict] | None = None,
+                     fixed: list[str] | None = None) -> tuple[set[str], list[str], dict[str, dict]]:
     """What the review said about the issues it was shown (`shown`, `tracked_issues`): (the names that are answered, the lines for the review
     document, the judgements of the issues shown with `corrected`), and, in place, a `major` finding appended to `out["findings"]` for each one that is not
     closed, with evidence, unless a serious finding of the round names it in `reopens`. One without an answer, or not closed without evidence, is noted and
     nothing is made of it. An issue shown with `corrected` (a finding of a review whose hidden check the arbiter found wrong and rewrote) is judged by the
     answer: `closed` with evidence means it no longer stands (`{"result": "withdrawn", "evidence": ...}`: the caller takes it out of every count), `not closed`
-    with evidence, or reported again by a finding of the round, means it stands (`{"result": "stands"}`: it keeps counting, and is not asked about again)."""
+    with evidence, or reported again by a finding of the round, means it stands (`{"result": "stands"}`: it keeps counting, and is not asked about again).
+    `stuck` gets ({severity, title}) each "not closed" one that is filed no more (`lineage_full`), unless it stands for hidden checks: a finding left unfixed.
+    `fixed` gets the title of each one answered closed with evidence."""
     names = {r["issue"] for r in shown}
     for f in out["findings"]:   # a name that was not shown is not an issue anybody can reopen
         if not isinstance(f.get("reopens"), str) or f["reopens"] not in names:
@@ -99,8 +102,12 @@ def review_followups(ctx, state: dict, out: dict, shown: list[dict]) -> tuple[se
         elif closed is True:
             answered.add(name)
             lines.append(f"- {name}: closed")
+            if fixed is not None and proof:
+                fixed.extend((r["title"], not_closed_title(r["title"] or Path(name).stem)))   # a finding kept as "Not closed" goes with it
         elif closed is False and proof and lineage_full(state, name):
             lines.append(f"- {name}: not closed, but it was filed again {MAX_REFILES} times already; nothing was filed")
+            if stuck is not None and not hidden_ids(state, name):
+                stuck.append({"severity": r.get("severity", "major"), "title": not_closed_title(r["title"] or Path(name).stem)})
             if r.get("corrected"):
                 judged[name] = {"result": "stands"}
         elif closed is False and proof:
@@ -109,7 +116,7 @@ def review_followups(ctx, state: dict, out: dict, shown: list[dict]) -> tuple[se
                 judged[name] = {"result": "stands"}
             lines.append(f"- {name}: not closed, filed again")
             out["findings"].append(NotClosed({
-                "severity": "major", "title": not_closed_title(r['title'] or Path(name).stem),
+                "severity": r.get("severity", "major"), "title": not_closed_title(r['title'] or Path(name).stem),
                 "detail": f"issues/{name} was made from an earlier review finding and the review finds that it is not closed. "
                           f"It was to be done when: {r['done_when'] or '(no criterion was given)'}. Finish what it asked for.",
                 "evidence": proof, "done_when": r["done_when"], "reopens": name}))
@@ -170,7 +177,7 @@ def hold_to_scope(ctx, tree: str, findings: list[dict], scope: tuple[str, set[st
     if scope is None:
         return []
     paths = scope[1]
-    held = [f for f in findings if f["severity"] in ("blocker", "major")
+    held = [f for f in findings if f["severity"] in ("blocker", "major") and not isinstance(f, RepeatedClaim)
             and not (isinstance(f.get("reopens"), str) and f["reopens"] in shown)
             and not (isinstance(f.get("holdout_ids"), list) and any(x in failing for x in f["holdout_ids"] if isinstance(x, str)))]
     seen = {id(f): evidence.relative(f["evidence"], roots) for f in held}

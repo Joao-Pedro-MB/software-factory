@@ -146,9 +146,9 @@ The settings in `config.toml` and how to tune the prompts.
   named, even when `default` is set, and a judge's list may not contain the model of the work it judges (`plan_review`
   judges `prd`; `amend_judge` judges `amend`; `holdout` and `review` judge `implement`): such a config is refused at load. When a session's result
   shows a model other than the one asked for, the run log says so (`answered by X, asked for Y`).
-- **Model names and who may judge whom.** A model is a Claude name as above, or `provider/model` (`deepseek/deepseek-chat`, `deepseek/deepseek-reasoner`, `moonshot/kimi-k2`, `zhipu/glm-4.7`, `zai/glm-5`,
+- **Model names and who may judge whom.** A model is a Claude name as above, or `provider/model` (`deepseek/deepseek-flash`, `deepseek/deepseek-v4-pro`, `moonshot/kimi-k3.1-pro`, `zhipu/glm-4.7`, `zai/glm-5`,
   `openrouter/anthropic/claude-sonnet-5.5`; the provider is lower case letters, digits, `.`, `_` and `-`, the rest may hold more `/`, with no space, printable, at most 100 characters in all). The provider is always named: a
-  bare `deepseek-chat` or `gpt-5` is refused at load. Everything after the model's name is part of the spec (`#variant`, `:high`, `:free`), which is compared as written, lower-cased. `anthropic/<a Claude name>` is that Claude model
+  bare `deepseek-flash` or `gpt-5` is refused at load. Everything after the model's name is part of the spec (`#variant`, `:high`, `:free`), which is compared as written, lower-cased. `anthropic/<a Claude name>` is that Claude model
   (`sonnet` and `anthropic/claude-sonnet-5-5` are one model); `openrouter/anthropic/claude-...` is another route and is *not* the same model as the native one (it is of the same lineage, below). The factory does nothing with a
   spec but compare and price it; how a session runs on it is for the harness (`factory/models.py`).
   - **Lineage.** Each model has a family: who trained it. `claude` for every Claude model on any route; `deepseek`, `kimi` (names starting `kimi` or `moonshot`), `glm`, `gpt` (`gpt`, `o1`, `o3`, `o4`), `gemini`, `qwen`, `grok`, `mistral` (also `codestral`,
@@ -287,7 +287,7 @@ provider that is not known, `[max_turns]` on Pi and `[max_completion_tokens]` on
 What is weaker than with Claude Code:
 
 - None of them stops at a sum of dollars. The factory adds up what a session reports, by `[model_prices]`, and charges the whole of it, so one session can pass its own budget; the time limit
-  ends it. A session that reports no use is charged its whole budget. Set the prices from the provider's own page.
+  ends it. A session that reports no use is charged its whole budget (an assumed charge: it counts against the cap, and no later session is priced from it, so a model without a price is estimated at the node's cap). Set the prices from the provider's own page.
 - The lists of allowed commands (`Bash(...)`) are not enforced there. The sandbox and the egress proxy are the boundary, and a session that is only to read has its workspace mounted read-only.
 - `research` has no web search.
 - Pi has no limit on the number of turns, and OpenCode waits out a long `Retry-After` by itself, until the session's time limit.

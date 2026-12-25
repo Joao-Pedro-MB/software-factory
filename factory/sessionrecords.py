@@ -37,11 +37,16 @@ def remedy(fault: str, model: str) -> str:
     return FAULT_REMEDY[fault]
 
 
+def unreadable(cost: object) -> bool:
+    """A reported cost that is no finite number: `spent` then charges an assumed figure."""
+    return isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(cost)
+
+
 def spent(cost: object, budget: float, capped: bool = True) -> float:
     """What a session is charged: its reported cost clamped to [0, budget]; anything that is not a finite number
     (NaN would switch every budget comparison off) is charged the whole budget, the most it could have spent. Not `capped`: a session of a CLI that does
     not stop at a budget is charged all it spent."""
-    if isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(cost):
+    if unreadable(cost):
         return budget
     return min(max(float(cost), 0.0), budget) if capped else max(float(cost), 0.0)
 
@@ -107,9 +112,26 @@ def add_seconds(state: dict, kind: str, seconds: float, node: str | None = None)
         per[kind] = round(per.get(kind, 0.0) + max(seconds, 0.0), 1)
 
 
-def record_session(state: dict, node: str, issue: str, model: str, res, cost: float, seconds: float) -> None:
+def note_assumed(state: dict, cost: float) -> None:
+    """Add a session charged an assumed figure to the run's totals of them (the report says them). The charge itself is the caller's."""
+    state["cost_assumed_usd"] = round(state.get("cost_assumed_usd", 0.0) + cost, 4)
+    state["cost_assumed_sessions"] = state.get("cost_assumed_sessions", 0) + 1
+
+
+def assumed_note(state: dict) -> str:
+    """What a cost line adds when part of the run's cost is assumed; "" (the line as ever) when none is."""
+    usd, n = state.get("cost_assumed_usd"), state.get("cost_assumed_sessions")
+    if isinstance(usd, bool) or not isinstance(usd, (int, float)) or not math.isfinite(usd) or usd < 0.005:
+        return ""
+    one = not (isinstance(n, int) and n > 1)
+    return (f", of which ${usd:.2f} is assumed: " + ("1 session ended without reporting its cost and is charged its whole budget" if one
+            else f"{n} sessions ended without reporting their cost and are charged their whole budget"))
+
+
+def record_session(state: dict, node: str, issue: str, model: str, res, cost: float, seconds: float, assumed: bool = False) -> None:
     """One bounded record of what a session used. Everything taken from the result is sanitised again here, whatever
-    produced it. Nothing routes on these numbers; the budget guard reads the cost and the model (`session_costs`)."""
+    produced it. Nothing routes on these numbers; the budget guard reads the cost and the model (`session_costs`). `assumed`: the caller already knows the
+    charge is not a reported one (the result says so for its own: `LLMResult.assumed`)."""
     models = [line(m) for m in (getattr(res, "models", ()) or ()) if isinstance(m, str)]
     rec = {"step": state.get("steps", 0), "node": line(node), "issue": line(issue), "model": line(model),
            "models": [m for m in models if m][:llm_mod.MAX_MODELS],
@@ -121,6 +143,9 @@ def record_session(state: dict, node: str, issue: str, model: str, res, cost: fl
         for key in ("turns", *llm_mod._USAGE_KEYS.values()):
             if (n := llm_mod._count(meta.get(key))) is not None:
                 rec[key] = n
+    if cost > 0 and (assumed or getattr(res, "assumed", False) is True):
+        rec["assumed"] = True
+        note_assumed(state, cost)   # before the list's bound: a record that is dropped was paid for all the same
     sessions = state.setdefault("sessions", [])
     if len(sessions) >= MAX_SESSION_RECORDS:
         state["sessions_dropped"] = state.get("sessions_dropped", 0) + 1

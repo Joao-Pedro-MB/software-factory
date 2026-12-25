@@ -209,6 +209,30 @@ class QueueRules(unittest.TestCase):
         self.assertEqual(ran, ["1.md"])   # the one that cost something waits for --rerun-changed
         self.assertIn("1.md: its text has changed since it was refused: taken up again", self.said)
 
+    def test_a_spec_held_for_the_rules_about_ai_runs_again_only_without_pull_requests(self):
+        self.spec("1.md")
+        held = Outcome(watch.FAILURE, "rules", "one", final=True, ai_rules_unread=True)
+        self.watch(lambda p: held, open_pr=True)
+        for kw in ({"open_pr": True}, {"open_pr": True, "retry_failed": True}, {}):   # a plain function says nothing of pull requests
+            self.assertEqual(self.watch(lambda p: True, **kw).processed, (), kw)
+        self.assertEqual(self.watch(lambda p: True, open_pr=False).succeeded, ("1.md",))
+        self.assertEqual(self.watch(lambda p: True, open_pr=False).processed, ())
+
+    def test_a_spec_that_was_held_and_then_kills_the_queue_stays_set_aside(self):
+        class Killed(BaseException):
+            pass
+
+        def die(p):
+            raise Killed
+        self.spec("1.md")
+        self.watch(lambda p: Outcome(watch.FAILURE, "rules", "one", final=True, ai_rules_unread=True), open_pr=True)
+        for _ in range(watch.MAX_FAULTS):
+            with self.assertRaises(Killed):
+                self.watch(die, open_pr=False)
+        self.watch(die, open_pr=False)   # set aside now: not run
+        self.assertEqual(self.record()["1.md"]["status"], watch.BLOCKED)
+        self.assertEqual(self.watch(die, open_pr=False).processed, ())
+
     def test_a_spec_that_kills_the_queue_again_and_again_is_set_aside(self):
         class Killed(BaseException):
             """Nothing catches it: what a kill of the process leaves in the record."""
@@ -364,6 +388,15 @@ class SpecFiles(unittest.TestCase):
         self.assertIs(said("GraphQL: Could not resolve to an issue or pull request with the number of 999."), ValueError)
         self.assertIs(said("gh: not logged in"), RuntimeError)
 
+    def test_a_spec_says_that_the_rules_about_ai_were_read(self):
+        self.assertFalse(self.read("add tags", str(self.q / "shop")).ai_rules_read)
+        for value, want in (("true", True), ("Yes", True), ("false", False), ("", False)):
+            self.assertIs(self.read(f"---\nrepo: shop\nai-rules-read: {value}\n---\nx\n").ai_rules_read, want, value)
+        for text, why in (("---\nrepo: shop\nai_rules_read: ok\n---\nx", "ai_rules_read 'ok' is not true or false"), ("---\nkind: new\nai_rules_read: true\n---\nx", "ai_rules_read")):
+            with self.assertRaises(watch.SpecError) as e:
+                self.read(text)
+            self.assertIn(why, str(e.exception))
+
     def test_front_matter_of_the_document_itself_is_text(self):
         text = "---\ntitle: Shop\n---\nBuild a shop"
         self.assertEqual(self.read(text).text, text)
@@ -418,6 +451,41 @@ class WholeQueue(tsr.SolveBase):
         self.assertIn("def bye", tc.sh(self.target, "show", "factory/1-farewell:app.py"))
         self.assertIn("strip()", tc.sh(self.target, "show", "factory/2-spaces:app.py"))
         self.assertTargetUntouched()
+
+    def project_file(self, name: str, text: str) -> None:
+        tf.write(self.target, name, text)
+        tc.sh(self.target, "add", "-A")
+        tc.sh(self.target, "commit", "-q", "-m", "rules")
+        tc.sh(self.target, "push", "-q", "origin", "HEAD")
+
+    def test_an_ordinary_agents_file_does_not_hold_a_pull_request_back(self):
+        self.project_file("AGENTS.md", "# Guide for coding agents\n\nRun `python3 -m unittest` before finishing. Claude must not edit migrations/.\n")
+        (self.q / "1-farewell.md").write_text("add a farewell\n")
+        self.assertEqual(self.queue("--repo", str(self.target), "--open-pr"), 0, self.out + self.err)
+        self.assertEqual(self.record()["1-farewell.md"]["result"], tsr.URL)
+
+    def test_a_spec_held_for_the_rules_is_taken_up_once_it_says_that_they_were_read(self):
+        self.project_file("AI_POLICY.md", "Pull requests made with AI tools must say so.\n")
+        (self.q / "1-farewell.md").write_text("add a farewell\n")
+        self.assertEqual(self.queue("--repo", str(self.target), "--open-pr"), 1, self.out + self.err)
+        reason = self.record()["1-farewell.md"]["reason"]
+        self.assertIn("AI_POLICY.md", reason)
+        self.assertIn("ai_rules_read: true", reason)
+        self.assertNotIn("--ai-rules-read", reason)
+        self.assertEqual((self.llm.calls, self.asked()), ([], []))
+        (self.q / "1-farewell.md").write_text("---\nai_rules_read: true\n---\nadd a farewell\n")
+        self.assertEqual(self.queue("--repo", str(self.target), "--open-pr"), 0, self.out + self.err)
+        self.assertEqual((self.record()["1-farewell.md"]["result"], len(self.asked())), (tsr.URL, 1))
+
+    def test_a_spec_held_for_the_rules_runs_without_pull_requests_and_not_again_with_them(self):
+        self.project_file("AI_POLICY.md", "Pull requests made with AI tools must say so.\n")
+        (self.q / "1-farewell.md").write_text("add a farewell\n")
+        self.queue("--repo", str(self.target), "--open-pr")
+        held = self.record()
+        self.assertEqual(self.queue("--repo", str(self.target), "--open-pr", "--retry-failed"), 0, self.out + self.err)
+        self.assertEqual(self.record(), held)
+        self.assertEqual(self.queue("--repo", str(self.target)), 0, self.out + self.err)
+        self.assertEqual((self.record()["1-farewell.md"]["result"], self.asked()), ("factory/1-farewell", []))
 
     def test_a_failed_spec_is_taken_up_where_it_stopped(self):
         (self.q / "1-farewell.md").write_text("add a farewell\n")
