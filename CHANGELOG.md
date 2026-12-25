@@ -1,10 +1,15 @@
 # Changelog
 
 All notable changes to software-factory are recorded here, in the form of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
-The version is `factory.__version__` (also in `pyproject.toml`). There has been no release; this entry says what the
-code does at the tip.
+The version is `factory.__version__` (also in `pyproject.toml`).
 
-## [0.1.0] - unreleased
+## [Unreleased]
+
+Nothing yet.
+
+## [0.1.0] - 2026-12-24
+
+The first release, and an experimental one: settings, commands and file formats may still change.
 
 ### Added
 
